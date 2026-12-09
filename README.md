@@ -1,22 +1,21 @@
-# spark-auto-remediation
+# job-remediator
 
-Classifies why a Spark job failed, adjusts the one setting that matches the cause, and
-re-runs it through Airflow.
+Classifies why a job failed, changes the one setting that matches the cause, and re-runs
+it. Today it handles Spark jobs on Kubernetes (spark-operator) scheduled by Airflow.
 
-> Experimental. Not run in production.
+> Experimental. Runs on a local k3d cluster; not run in production yet.
 
-## Features
+## Why
 
-- Classifies failures from outside the job: SparkApplication CR, pod exit codes, driver
-  log, Spark History Server
-- 14 error types and 15 remediation rules, stored in Postgres
-- One lever, one step per attempt — no blind memory doubling
-- Does not retry failures that configuration cannot fix
-- Automatic re-run through Airflow (`retry_policy`), no human involvement
-- Works on jobs it did not submit and failures it does not recognise
-- Six failure-reproduction jobs for development and testing
+A batch job fails at 3 a.m. Nobody looks at it until morning. Then someone reads the
+driver log, guesses, and doubles the memory. If the guess was wrong, the job fails again;
+if it was right, the job now holds more memory than it needs.
 
-## Architecture
+Most of these failures have a known cause and a known fix. This project makes that
+decision from the evidence the failure leaves behind, and records every failure and fix
+so later decisions can build on them.
+
+## How it works
 
 ```mermaid
 flowchart LR
@@ -28,98 +27,80 @@ flowchart LR
   F -->|override| A
 ```
 
-Airflow runs on the host and creates the `SparkApplication` CR through the Kubernetes API;
-the cluster's spark-operator runs the job. On failure the judgment runs inside Airflow's
-`retry_policy`, writes one override to Postgres, and the next attempt submits with it.
+1. **Collect** signals from outside the job: the `SparkApplication` CR, pod exit codes
+   (137 vs 52), the driver log, and the Spark History Server.
+2. **Classify** the failure into an error type.
+3. **Change one setting by one step**, following rules stored in Postgres.
+4. **Re-run** through Airflow's `retry_policy`.
+5. **Stop** when configuration cannot fix it, the setting reached its ceiling, the same
+   suggestion comes back, or the new value would not fit on any node.
 
-## Requirements
+Every failure, its evidence and the outcome of each attempt are stored, so a change to the
+classifier can be replayed against past failures (`make reclassify`).
 
-| | |
-|---|---|
-| Docker | ~8 GiB available to containers |
-| [k3d](https://k3d.io) | 5.9+ |
-| kubectl, helm | |
-| Python | 3.10–3.14 (3.13 pinned) |
-| Disk | ~10 GiB free |
+## What it handles
 
-## Installation
+| Error type | Evidence | Setting changed |
+|---|---|---|
+| `heap` | executor exit 52, OutOfMemoryError | `executor.memory` ↑ |
+| `jvm_overhead` | executor OOMKilled (137), no Python in the plan | `executor.memoryOverhead` ↑ |
+| `python_mem` | Python MemoryError, or OOMKilled with a Python operator | `pyspark.memory` ↑ or Arrow batch size ↓ |
+| `driver` | broadcast build failed, `maxResultSize` exceeded | `driver.memory` ↑ |
+| `jdbc_partition` | failed stage has one task and a JDBC scan | JDBC partition count ↑ |
+| `skew_partition` | large task max/median spread with spill | `spark.sql.shuffle.partitions` ↑ |
+| `non_resource` | ANSI error class, `AnalysisException`, … | none — not retried |
+
+14 error types and 15 rules in total; see [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql).
+Rules live in Postgres, not in code:
+
+```sql
+UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
+```
+
+## Quick start
+
+Requires Docker (~8 GiB for containers), k3d 5.9+, kubectl, helm and Python 3.13.
 
 ```sh
 cp .env.example .env
-make up
-```
+make up                 # k3d cluster, MinIO, Postgres, spark-operator, History Server
 
-`make up` creates the k3d cluster and deploys MinIO, Postgres, spark-operator, the Spark
-History Server, and the `ops` schema.
-
-Then install Airflow and the project dependencies into a single venv:
-
-```sh
 python3.13 -m venv .venv
 .venv/bin/pip install "apache-airflow[cncf-kubernetes,postgres]==3.3.2" \
   --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
-.venv/bin/pip install duckdb        # for data generation only
-make airflow-up
+.venv/bin/pip install duckdb
+make airflow-up         # Airflow UI at http://localhost:8081
+make data               # TPC-DS (SF=1) and synthetic source data
 ```
 
-The Airflow UI is at `http://localhost:8081`. Full setup, including the metadata database
-and the Kubernetes connection: [`infra/airflow/README.md`](infra/airflow/README.md).
-
-Finally generate the source data the jobs read:
-
-```sh
-make data           # TPC-DS (SF=1) and synthetic data
-```
-
-This writes Parquet and CSV to MinIO `landing/` and a table to Postgres `source`. It takes
-a few minutes and is idempotent — pass `SF=` for a different TPC-DS scale factor.
-
-## Usage
-
-Trigger a DAG from the Airflow UI, or from the command line:
+Trigger one of the failure-reproduction DAGs:
 
 ```sh
 . infra/airflow/env.sh
 .venv/bin/airflow dags trigger spark_udf_oom_killed
 ```
 
-The job fails, is classified, and is re-run with an adjusted setting until it succeeds or
-until a stop condition is reached.
+Full Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). `make help` lists
+every target.
 
-### Make targets
+## Roadmap
 
-```
-make up                  cluster and base services
-make down                delete the cluster
-make status              cluster and service status
-make airflow-up          start Airflow on the host
-make airflow-down        stop Airflow
-make airflow-status       Airflow processes and API
-make job JOB=<name>      submit one job by hand, without a DAG
-make classify [APP=...]  collect and classify failures
-make reclassify          re-classify stored failures, print differences only
-make failures            list stored failures and suggestions
-make data                generate source data (TPC-DS + synthetic)
-make image               build the Spark image and load it into the cluster
-```
+- [ ] Split a scheduler-independent core (collect → classify → rules → stop → history)
+      from scheduler adapters: Airflow first, then others such as Dagster, Argo or Prefect
+- [ ] Pluggable job types: add collectors and levers for other jobs (Kubernetes pods, SQL
+      engines, external sources)
+- [ ] Attach to every Airflow task through a cluster policy, with no DAG changes
+- [ ] Streaming jobs (Spark Structured Streaming, Flink): detect lag before failure and
+      restart from the checkpoint
+- [ ] Use history: try the value that fixed the same job before
+- [ ] Hand failures no rule matches to an AI agent, suggest-only at first
+- [ ] Build a knowledge graph of failures, causes, fixes and outcomes
 
-`make help` lists every target, including the sub-steps of `make up`.
+## Limitations
 
-## Configuration
-
-| File | Contents |
-|---|---|
-| `.env` | credentials (MinIO, Postgres, Airflow metadata DB) |
-| `faults/jobs.yaml` | failure-reproduction job settings |
-| `infra/airflow/env.sh` | Airflow environment variables |
-| `infra/k3d/cluster.yaml` | cluster shape and node memory |
-| `infra/sql/02-ops-seed.sql` | error types and remediation rules |
-
-Remediation rules are in Postgres, not in code. Edit them with SQL:
-
-```sql
-UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
-```
+- Cluster context, History Server and database addresses are fixed for the local setup.
+- Only one override per job is kept; a second lever replaces the first.
+- Tested only against the six failure-reproduction jobs in [`faults/`](faults/).
 
 ## Project structure
 
@@ -143,3 +124,7 @@ data/           source data generation (DuckDB)
 | k3s / k3d | v1.34.12-k3s1 / 5.9.0 |
 | PostgreSQL | 18 (cluster) / 16.15 (Airflow metadata) |
 | Python | 3.13.13 |
+
+## License
+
+[Apache License 2.0](LICENSE)
