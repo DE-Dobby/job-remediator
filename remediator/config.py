@@ -9,6 +9,15 @@ the value the local k3d stack uses.
     REMEDIATOR_MAX_ASIS_RETRIES   re-runs without any change (retry, retry_after) per run
     REMEDIATOR_NODE_HEADROOM_MB   node memory left to the system
     REMEDIATOR_ENV_FILE       path of the .env file (default: <repo>/.env)
+    REMEDIATOR_SCHEDULER      name of this scheduler deployment, e.g. airflow:prod-a
+    REMEDIATOR_ENV            'reproduction' or 'production'; outcomes are counted apart
+    REMEDIATOR_OBSERVE_WINDOW_S   how long after a decision "no result" becomes final
+    REMEDIATOR_INCIDENT_WINDOW_S  how far back commit conflicts on one table are grouped
+    REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
+    REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
+
+The Jev API key is the one exception: it is read from the process environment only
+(JEV_API_KEY), never from .env. Without it nothing is sent to Jev.
 """
 from __future__ import annotations
 
@@ -52,6 +61,23 @@ MAX_ASIS_RETRIES = int(get("REMEDIATOR_MAX_ASIS_RETRIES", "2"))
 # An executor pod stays Pending forever if the container total exceeds the node's free
 # memory. This much of allocatable is left to the system.
 NODE_HEADROOM_MB = int(get("REMEDIATOR_NODE_HEADROOM_MB", "600"))
+# One scheduler deployment. Two deployments writing to one ledger must not share a name.
+SCHEDULER = get("REMEDIATOR_SCHEDULER", "airflow:local")
+# The only setup this repo knows is the local stack running reproduction jobs.
+ENV = get("REMEDIATOR_ENV", "reproduction")
+# Placeholders, not measured values (docs/ontology.md, open questions 8 and 12).
+OBSERVE_WINDOW_S = int(get("REMEDIATOR_OBSERVE_WINDOW_S", "21600"))
+INCIDENT_WINDOW_S = int(get("REMEDIATOR_INCIDENT_WINDOW_S", "600"))
+OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
+
+JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")
+JEV_ENDPOINT = get("REMEDIATOR_JEV_ENDPOINT", "https://api.typesafe.ai/v1/systemone")
+JEV_TIMEOUT_S = float(get("REMEDIATOR_JEV_TIMEOUT_S", "3"))
+
+
+def jev_api_key() -> str | None:
+    """Return the Jev API key from the process environment, or None. .env is not read."""
+    return os.environ.get("JEV_API_KEY") or None
 
 
 def db_credentials() -> tuple[str, str]:
