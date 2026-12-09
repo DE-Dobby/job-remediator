@@ -1,0 +1,111 @@
+"""Evidence as facts under keys from a fixed vocabulary.
+
+    extract(ev) -> [(key, kind, value, source)]
+
+A key is `<name>=<value>` or a bare flag, e.g. `exit_code=137`,
+`exception=CommitFailedException`, `pod.waiting_reason=ImagePullBackOff`, `log.jvm_oom`.
+The sorted set of keys is a failure's signature.
+
+Every key and value is either a number, or a string written in this file or in the
+classifier's own tables. Nothing a job wrote is copied: no message, no path, no table,
+pod or class name the job chose. That is what lets these keys be sent to a model
+(docs/ontology.md, 6.1). An exception class is a signal only if patterns.SIGNATURES
+names it; a Spark error condition only if it has the shape of one.
+"""
+from __future__ import annotations
+
+import re
+
+from remediator.jobtypes.spark import classifier, patterns
+
+# Container termination reasons Kubernetes itself sets.
+POD_REASONS = ("OOMKilled", "Error", "Completed", "ContainerCannotRun", "DeadlineExceeded",
+               "StartError", "Evicted")
+WAITING_REASONS = classifier.IMAGE_REASONS + (
+    "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError",
+    "ContainerCreating", "PodInitializing")
+# Boolean findings of collector.parse_log(); each is a phrase the collector looked for.
+LOG_FLAGS = ("python_memory_error", "jvm_oom", "offheap_alloc", "gc_overhead",
+             "broadcast_build", "max_result_size", "no_space", "s3_pool", "kryo_buffer",
+             "fetch_failed", "heartbeat_timeout", "broadcast_timeout", "exit137", "exit52")
+# Physical plan operators the classifier reads. Other operator names are left out: a
+# scan or a write command can carry a table or a path in its name.
+PLAN_OPS = ("Exchange", "HashAggregate", "SortAggregate", "ObjectHashAggregate", "Sort",
+            "SortMergeJoin", "BroadcastHashJoin", "ShuffledHashJoin", "BroadcastExchange",
+            "BroadcastNestedLoopJoin", "Window", "MapInPandas", "ArrowEvalPython",
+            "BatchEvalPython", "FlatMapGroupsInPandas", "PythonUDTF")
+# Exception names from the signature table: a needle that is a class name, not a phrase.
+_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+EXCEPTIONS = tuple(dict.fromkeys(
+    n for _code, _mode, kind, needles in patterns.SIGNATURES if kind in ("exc", "py")
+    for n in needles if _CLASS.match(n) and n.split(".")[-1][:1].isupper()))
+# Spark error conditions are upper-case constants, optionally with a sub-condition.
+_CONDITION = re.compile(r"^[A-Z][A-Z0-9_]{2,60}(\.[A-Z][A-Z0-9_]{2,60})?$")
+
+
+def extract(ev: dict) -> list[tuple[str, str, str | None, str]]:
+    """Return the fixed-vocabulary facts of one collected failure.
+
+    Args:
+        ev: collector.collect() output.
+
+    Returns:
+        (key, kind, value, source) rows, unique by key, sorted by key.
+    """
+    out: dict[str, tuple[str, str, str | None, str]] = {}
+
+    def add(key: str, kind: str, value=None, source: str = "pod") -> None:
+        out[key] = (key, kind, None if value is None else str(value), source)
+
+    pods = [p for p in [ev.get("driver"), *(ev.get("executors") or [])] if p]
+    for p in pods:
+        role = "driver" if p.get("role") == "driver" else "executor"
+        code = p.get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            add(f"exit_code={code}", "exit_code", code)
+            add(f"{role}.exit_code={code}", "exit_code", code)
+        if p.get("reason") in POD_REASONS:
+            add(f"pod.reason={p['reason']}", "pod_status", p["reason"])
+        if p.get("waiting_reason") in WAITING_REASONS:
+            add(f"pod.waiting_reason={p['waiting_reason']}", "pod_status", p["waiting_reason"])
+        if p.get("pod_reason") == "Evicted":
+            add("pod.reason=Evicted", "pod_status", "Evicted")
+        if p.get("disruption") in classifier.DISRUPTIONS:
+            add(f"pod.disruption={p['disruption']}", "pod_status", p["disruption"])
+        if p.get("unschedulable"):
+            add(f"pod.unschedulable={role}", "pod_status", role)
+    if ev.get("oom_killed"):
+        add("pod.oom_killed", "pod_status")
+
+    log = ev.get("log") or {}
+    for flag in LOG_FLAGS:
+        if log.get(flag) is True:
+            add(f"log.{flag}", "log_flag", source="log")
+    texts = [f"{e.get('class') or ''}: {e.get('message') or ''}"
+             for e in (log.get("exceptions") or [])]
+    py_class = ((log.get("python_exc") or {}).get("class") or "").split(".")[-1]
+    for name in EXCEPTIONS:
+        if any(name in t for t in texts) or (py_class and py_class.endswith(name)):
+            short = name.split(".")[-1]
+            add(f"exception={short}", "exception", short, "log")
+    for cond in log.get("error_classes") or []:
+        if isinstance(cond, str) and _CONDITION.match(cond):
+            add(f"error_condition={cond}", "error_condition", cond, "log")
+
+    hist = ev.get("history") or {}
+    for op in hist.get("sql_ops") or []:
+        if op in PLAN_OPS:
+            add(f"plan_op={op}", "plan_op", op, "history")
+    if hist.get("sql_has_python"):
+        add("plan.python", "plan_op", source="history")
+    for st in hist.get("failed_stages") or []:
+        if st.get("num_tasks") == 1:
+            add("stage.single_task", "stage_shape", source="history")
+        if st.get("spill"):
+            add("stage.spill", "stage_shape", source="history")
+        if st.get("shuffle_read"):
+            add("stage.shuffle_read", "stage_shape", source="history")
+        mx, med = st.get("task_max_ms"), st.get("task_median_ms")
+        if mx and med and mx / med >= classifier.SKEW_RATIO:
+            add("stage.skew", "stage_shape", source="history")
+    return [out[k] for k in sorted(out)]

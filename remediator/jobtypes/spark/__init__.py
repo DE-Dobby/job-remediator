@@ -4,26 +4,34 @@
     classifier.py   signals -> error_code / failure_mode
     patterns.py     failure signatures told apart by exception or error-condition name
     capacity.py     would the changed setting still fit on a node
+    signals.py      evidence -> facts under keys from a fixed vocabulary
 """
 from __future__ import annotations
 
 import hashlib
 
-from remediator.jobtypes.spark import collector, classifier, capacity  # noqa: I001
+from remediator.jobtypes.spark import collector, classifier, capacity, signals  # noqa: I001
 
 
 class SparkJobType:
     """JobType implementation for Spark on Kubernetes. See jobtypes.JobType."""
 
     name = "spark"
+    # Stored with every classification. Bump it when a classifier branch changes what
+    # an existing failure would be labelled.
+    classifier_version = "1"
 
     def unit_name(self, run) -> str:
         """Build the SparkApplication name prefix for one attempt.
 
         The operator appends eight random characters to it. A scheduler's own labels do
-        not reach the driver pod, so attempts are told apart by this prefix instead.
+        not reach the driver pod, so attempts are told apart by this prefix instead. The
+        token covers the whole identity of the run, so the same job name in two DAGs,
+        two map indexes or two deployments never share a prefix.
         """
-        token = hashlib.sha1(run.run_key.encode()).hexdigest()[:8]
+        ident = "\x1f".join((run.scheduler, run.workflow_id, run.task_id or run.job,
+                             run.run_key or "", str(run.map_index), str(run.generation)))
+        token = hashlib.sha1(ident.encode()).hexdigest()[:8]
         return f"{run.job.replace('_', '-')}-{token}-t{run.attempt}"
 
     def find(self, run) -> str | None:
@@ -42,6 +50,9 @@ class SparkJobType:
 
     def classify(self, ev: dict) -> dict:
         return classifier.classify(ev)
+
+    def signals(self, ev: dict, cls: dict) -> list[tuple[str, str, str | None, str]]:
+        return signals.extract(ev)
 
     def current_value(self, path: str, cfg: dict):
         return classifier.current_value(path, cfg)

@@ -373,6 +373,9 @@ def collect(app_name: str) -> dict:
         history_app_name(app_id) if app_id else None, app_name)
     return {
         "app_name": app_name,
+        # The name is unique only inside one namespace and can be reused; the uid cannot.
+        "unit": {"cluster": config.KUBE_CONTEXT or "default", "namespace": NAMESPACE,
+                 "uid": cr["metadata"].get("uid")},
         "job_name": job_name,
         # run_id equals the app name by convention; for external jobs it is the only id.
         "run_id": labels.get("run-id") or app_name,

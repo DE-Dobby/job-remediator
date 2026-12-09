@@ -29,9 +29,11 @@ class JobType(Protocol):
         state       'FAILED' when the attempt failed
         failed_at   end time, or None
         config      the configuration it ran with; must hold `conf` and `env` dicts
+        unit        {cluster, namespace, uid} of the failed unit, if the collector has it
     """
 
     name: str
+    classifier_version: str
 
     def unit_name(self, run: RunIdentity) -> str:
         """Return the name (or name prefix) to submit this attempt under."""
@@ -44,6 +46,10 @@ class JobType(Protocol):
 
     def classify(self, ev: dict) -> dict:
         """Return error_code, failure_mode, evidence, error_class and error_text."""
+
+    def signals(self, ev: dict, cls: dict) -> list[tuple[str, str, str | None, str]]:
+        """Return the failure's facts as (key, kind, value, source), every key from the job
+        type's fixed vocabulary. No free text: these are what may leave for a model."""
 
     def current_value(self, path: str, cfg: dict):
         """Return the value a rule's target_path has in a config snapshot, or None."""
