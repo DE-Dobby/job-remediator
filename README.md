@@ -120,12 +120,11 @@ in `error_types` and `remediation_rules`.
 ## What it handles
 
 Memory and shuffle-shape failures, told apart by weighing exit codes, the failed stage's
-shape and the SQL plan. Six of the nine reproduction jobs in [`faults/`](faults/) cover
-`python_mem` (two modes), `driver`, `jdbc_partition`, `heap` and `non_resource`;
-`skew_partition` and `jvm_overhead` are the other outcomes of the same two branches
-(exit 52, exit 137) and have no job of their own (see
-[Limitations](#limitations) on `skew_agg`). The other three jobs are the writers that
-[reproduce a commit conflict](#reproducing-a-commit-conflict).
+shape and the SQL plan. Seven of the ten reproduction jobs in [`faults/`](faults/) cover
+`python_mem` (two modes), `driver`, `jdbc_partition`, `skew_partition`
+(`few_partitions`), `heap` (`skew_agg`) and `non_resource`; `jvm_overhead` is the other
+outcome of the exit-137 branch and has no job of its own. The other three jobs are the
+writers that [reproduce a commit conflict](#reproducing-a-commit-conflict).
 
 | Error type | Evidence | Action |
 |---|---|---|
@@ -134,7 +133,7 @@ shape and the SQL plan. Six of the nine reproduction jobs in [`faults/`](faults/
 | `driver` | broadcast build failed, `maxResultSize` exceeded | `adjust` `driver.memory` ↑ |
 | `driver` | driver container OOMKilled (137) | `adjust` `driver.memoryOverhead` ↑ |
 | `jdbc_partition` | failed stage has one task and a JDBC scan | `adjust` JDBC partition count ↑ |
-| `skew_partition` | executor exit 52, one partition read 5x the shuffle bytes of the others, with spill | `adjust` `spark.sql.shuffle.partitions` ↑ |
+| `skew_partition` | executor exit 52 in a stage reading a shuffle whose partitions are too big: the input per partition is ≥ ¼ of a task's heap, or one partition read 5x the others' bytes | `adjust` `spark.sql.shuffle.partitions` ↑ |
 | `heap` | executor exit 52, OutOfMemoryError | `adjust` `executor.memory` ↑ |
 | `non_resource` | ANSI error class, `AnalysisException`, … | `escalate` |
 
@@ -249,7 +248,7 @@ whole runs through the core on an in-memory ledger: identity, repeated judgments
 outcomes, grouping, and shadow scoring with a fake Jev, including that no raw text
 leaves.
 
-Fixtures: six are cluster captures, one per original reproduction job. Fourteen, for the
+Fixtures: seven are cluster captures, one per reproduction job that is not a writer. Fourteen, for the
 types detected by name, are the collector's output over hand-written pod objects and
 driver-log text in the cited source's message format. One is the commit-conflict writer:
 its log is the real driver log of the Docker run, the rest of it is hand-built.
@@ -304,21 +303,34 @@ when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` a
   memory less `REMEDIATOR_NODE_HEADROOM_MB`. It does not look at what is free now, so a
   value that fits no node at the moment is submitted and waits Pending until other
   pods finish.
-- `skew_agg` does not reproduce `skew_partition`. Its hot key is collected into one
-  row per key (`collect_list`), and no partition count splits a row: on the cluster the
-  job failed 3 of 3 times with `shuffle.partitions=200` at 640m and completed 3 of 3
-  times with `executor.memory=1g` at 8 partitions. It is classified `heap` every time,
-  whichever stage dies. `skew_partition` is now read from the bytes each partition of
-  the failed stage read from the shuffle, not from task times, and is covered by unit
-  tests only; the shipped `skew_agg` fixture predates that and still carries task times.
-  A partition whose failing task died before it had read most of its input can be
-  missed, and is then `heap`.
+- `skew_partition` means the shuffle partitions are too big for a task, and the lever is
+  more of them. `few_partitions` reproduces it: 200 even keys, 1.1GB of shuffle, two
+  partitions, a 640m heap. On the cluster it failed, was given
+  `spark.sql.shuffle.partitions=200` and completed on the second attempt, every time.
+  The evidence is the shuffle bytes the earlier stages wrote divided by the failed
+  stage's partitions (the tasks that die report nothing of their own), against a
+  quarter of the heap one task has; the quarter is a starting value. What several
+  unfinished stages are waiting for is not told apart.
+- Raising `spark.sql.shuffle.partitions` only goes as far as adaptive execution lets it:
+  small partitions are merged back up to 64MB of shuffle bytes (or to as few as the
+  cluster has cores, when the whole shuffle is small). `few_partitions` uses data that
+  does not compress so that 64MB of shuffle is about 64MB of rows; data that compresses
+  well can be merged back into partitions that are again too big.
+- A single hot key is not `skew_partition`: all its rows land in one task whatever the
+  partition count. `skew_agg` is that case (its hot key is collected into one row): it
+  failed 3 of 3 times with 200 partitions at 640m, completed 3 of 3 times with
+  `executor.memory=1g`, and is classified `heap` whichever stage dies. There is no
+  type or lever of its own for a hot key (adaptive skew-join splitting for joins,
+  salting or a two-step aggregation for aggregates); more memory only works while the
+  key's rows fit. The `skew_hot_key` mode (one partition 5x the others, rows not wider)
+  keeps the partition lever and has no reproduction job; the shipped `skew_agg` fixture
+  predates the byte measures and is still classified by task times.
 - A driver OOMKill is told from exit 137 on the driver pod. The lever is
   `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
   on a deliberately small driver; the rule's steps are starting values.
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
-- Tested end to end on the cluster only with the nine reproduction jobs in
+- Tested end to end on the cluster only with the ten reproduction jobs in
   [`faults/`](faults/). The other types detected by name (see
   [What it handles](#what-it-handles)) were never produced on a cluster: the names are from source and documentation, the fixtures are hand-written,
   and the delays and retry caps are starting values, not measured ones.
