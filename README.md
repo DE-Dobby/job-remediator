@@ -71,7 +71,7 @@ in `error_types` and `remediation_rules`.
 | `python_mem` | Python MemoryError, or OOMKilled with a Python operator | `pyspark.memory` ↑ or Arrow batch size ↓ |
 | `driver` | broadcast build failed, `maxResultSize` exceeded | `driver.memory` ↑ |
 | `jdbc_partition` | failed stage has one task and a JDBC scan | JDBC partition count ↑ |
-| `skew_partition` | large task max/median spread with spill | `spark.sql.shuffle.partitions` ↑ |
+| `skew_partition` | executor exit 52, large task max/median spread with spill | `spark.sql.shuffle.partitions` ↑ |
 | `non_resource` | ANSI error class, `AnalysisException`, … | none — not retried |
 
 14 error types and 15 rules in total; see [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql).

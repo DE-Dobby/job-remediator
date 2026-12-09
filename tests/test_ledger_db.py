@@ -19,6 +19,7 @@ from remediator.jobtypes.spark import JOB_TYPE as SPARK
 
 DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
+PARTITIONS = "conf.spark.sql.shuffle.partitions"
 SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 
 
@@ -110,7 +111,7 @@ def test_failure_and_run_rows(conn, evidence):
     cls = SPARK.classify(ev)
     sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
                         SPARK.current_value)
-    assert (sug["suggest_path"], sug["suggest_to"]) == ("executor.memory", "1g")
+    assert (sug["suggest_path"], sug["suggest_to"]) == (PARTITIONS, "200")
 
     fid = ledger.store_failure(conn, ev, cls, sug, run, SPARK.store_details)
     assert fid and ledger.is_stored(conn, ev["app_name"])
@@ -118,11 +119,11 @@ def test_failure_and_run_rows(conn, evidence):
     nxt = RunIdentity("skew_agg", "r1", 2, scheduler="airflow")
     assert ledger.previous_attempt(conn, run) is None
     assert ledger.previous_attempt(conn, nxt) == {
-        "error_code": "heap", "suggest_path": "executor.memory", "suggest_to": "1g"}
+        "error_code": "skew_partition", "suggest_path": PARTITIONS, "suggest_to": "200"}
     assert ledger.previous_attempt(conn, RunIdentity("skew_agg", "other", 2)) is None
 
     ledger.record_run(conn, run, ev["app_name"], "FAILED", *SPARK.usage(ev))
-    ledger.start_run(conn, nxt, "skew-agg-t2", {"executor.memory": "1g"}, fid)
+    ledger.start_run(conn, nxt, "skew-agg-t2", {PARTITIONS: "200"}, fid)
     ledger.record_run(conn, nxt, "skew-agg-t2", "COMPLETED", 60.0, 0.0667)
     with conn.cursor() as cur:
         cur.execute("""SELECT attempt, state, parent_failure_id, applied_overrides,
@@ -130,11 +131,11 @@ def test_failure_and_run_rows(conn, evidence):
                        FROM runs WHERE run_key = 'r1' ORDER BY attempt""")
         assert cur.fetchall() == [
             (1, "FAILED", None, None, "airflow", "spark", "batch"),
-            (2, "COMPLETED", fid, {"executor.memory": "1g"}, "airflow", "spark", "batch")]
+            (2, "COMPLETED", fid, {PARTITIONS: "200"}, "airflow", "spark", "batch")]
         cur.execute("SELECT count(*) FROM failure_executors WHERE failure_id = %s", (fid,))
         assert cur.fetchone() == (2,)
         cur.execute("SELECT run_key, attempt, job_type, job_kind FROM failures")
         assert cur.fetchall() == [("r1", 1, "spark", "batch")]
 
     [row] = ledger.stored_failures(conn)
-    assert SPARK.classify(row["raw"])["error_code"] == row["error_code"] == "heap"
+    assert SPARK.classify(row["raw"])["error_code"] == row["error_code"] == "skew_partition"

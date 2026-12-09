@@ -8,7 +8,7 @@ EXPECTED = {
     "udf_oom_killed": ("python_mem", "container_sigkill"),
     "udf_pyspark_memory": ("python_mem", "rlimit_memoryerror"),
     "jdbc_single_partition": ("jdbc_partition", "jdbc_unpartitioned"),
-    "skew_agg": ("heap", "skew_hot_key"),
+    "skew_agg": ("skew_partition", "skew_hot_key"),
     "ansi_error": ("non_resource", "DIVIDE_BY_ZERO"),
     "driver_broadcast": ("driver", "broadcast_build"),
 }
@@ -81,6 +81,33 @@ def test_heap_modes(healthy, evidence):
     ev["history"]["failed_stages"][0]["spill"] = 0
     ev["history"]["sql_ops"].append("BroadcastExchange")
     assert classify(ev)["failure_mode"] == "broadcast_exchange"
+
+
+def test_skew_needs_both_a_task_spread_and_spill(evidence):
+    cls = classify(evidence("skew_agg"))
+    assert cls["evidence"][2:] == [
+        "failed stage 2.0 task max 48700ms is 16x the median 3100ms · spill 900MB",
+        "shuffle.partitions=8 · executor memory=640m"]
+
+    ev = evidence("skew_agg")                                  # spread, no spill
+    ev["history"]["failed_stages"][0]["spill"] = 0
+    assert classify(ev)["error_code"] == "heap"
+
+    ev = evidence("skew_agg")                                  # spill, even tasks
+    ev["history"]["failed_stages"][0].update(task_max_ms=15400, task_median_ms=3100)
+    cls = classify(ev)
+    assert (cls["error_code"], cls["failure_mode"]) == ("heap", "shuffle_spill")
+    ev["history"]["failed_stages"][0]["task_max_ms"] = 15500   # 5x the median
+    assert classify(ev)["error_code"] == "skew_partition"
+
+
+def test_skew_is_only_read_from_an_executor_heap_failure(evidence):
+    """The same stage shape with a container kill stays a container-memory failure."""
+    ev = evidence("skew_agg")
+    for e in ev["executors"]:
+        e.update(exit_code=137, reason="OOMKilled")
+    ev["oom_killed"], ev["jvm_oom_exit"] = list(ev["executors"]), []
+    assert classify(ev)["error_code"] == "jvm_overhead"
 
 
 def test_single_task_stage_without_jdbc_has_no_lever(evidence):

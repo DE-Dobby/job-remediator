@@ -25,12 +25,22 @@ def _heap_mode(stages: list[dict], ops: list[str], log: dict) -> str:
     if _plan_has(ops, "BroadcastExchange") and spill == 0:
         return "broadcast_exchange"
     if spill > 0:
-        for s in stages:
-            mx, md = s.get("task_max_ms") or 0, s.get("task_median_ms") or 0
-            if md and mx >= SKEW_RATIO * md:
-                return "skew_hot_key"
         return "shuffle_spill"
     return "generic_heap"
+
+
+def _skewed_stage(stages: list[dict]) -> dict | None:
+    """Return the first failed stage that spilled and whose slowest task took at least
+    SKEW_RATIO times the median, or None.
+
+    Both are needed: a long task alone may be a slow source, and spill alone is an
+    evenly large shuffle.
+    """
+    for s in stages:
+        mx, md = s.get("task_max_ms") or 0, s.get("task_median_ms") or 0
+        if (s.get("spill") or 0) > 0 and md and mx >= SKEW_RATIO * md:
+            return s
+    return None
 
 
 def classify(ev: dict) -> dict:
@@ -116,6 +126,19 @@ def classify(ev: dict) -> dict:
                     return out("jdbc_partition", "jdbc_unpartitioned")
                 why.append("no JDBC scan in the plan: no verified lever")
                 return out("unknown", "unsplit_source")
+        # A few partitions hold most of the rows. More heap only helps until the hot
+        # partition grows again, so the lever is the partition count. Checked after the
+        # single-task read: one task has no spread to measure.
+        s = _skewed_stage(stages)
+        if s:
+            why.append(f"failed stage {s['stage_id']}.{s['attempt_id']} task max "
+                       f"{s['task_max_ms']}ms is {s['task_max_ms'] / s['task_median_ms']:.0f}x "
+                       f"the median {s['task_median_ms']}ms · spill "
+                       f"{(s['spill'] or 0) / 2**20:.0f}MB")
+            why.append("shuffle.partitions="
+                       f"{cfg['conf'].get('spark.sql.shuffle.partitions', 'unset')}"
+                       f" · executor memory={cfg.get('executor_memory')}")
+            return out("skew_partition", "skew_hot_key")
         if stages:
             s = max(stages, key=lambda x: x["shuffle_read"] or 0)
             why.append(f"failed stage {s['stage_id']} shuffle read "

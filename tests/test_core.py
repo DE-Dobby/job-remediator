@@ -226,6 +226,7 @@ def world(monkeypatch, evidence, ruleset):
 
 
 ARROW = "conf.spark.sql.execution.arrow.maxBytesPerBatch"
+PARTITIONS = "conf.spark.sql.shuffle.partitions"
 
 
 def test_same_lever_moves_one_step_per_attempt(world):
@@ -238,16 +239,16 @@ def test_same_lever_moves_one_step_per_attempt(world):
 
 def test_decision_carries_the_one_changed_setting(world):
     _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
-    assert d == core.Decision(True, "retrying with the adjustment", "heap", 1,
-                              {"executor.memory": "1g"})
+    assert d == core.Decision(True, "retrying with the adjustment", "skew_partition", 1,
+                              {PARTITIONS: "200"})
 
 
 def test_a_second_lever_keeps_the_first(world):
     """Two different causes in one run: both settings reach the third attempt."""
     _, submitted, _ = world["play"](
         "job", "r1", {1: "skew_agg", 2: "jdbc_single_partition", 3: None})
-    assert submitted[1] == {"executor.memory": "1g"}
-    assert submitted[2] == {"executor.memory": "1g", "env.JDBC_NUM_PARTITIONS": "4"}
+    assert submitted[1] == {PARTITIONS: "200"}
+    assert submitted[2] == {PARTITIONS: "200", "env.JDBC_NUM_PARTITIONS": "4"}
 
 
 def test_non_retryable_failure_stops_at_once_and_writes_nothing(world):
@@ -267,7 +268,7 @@ def test_stops_at_the_attempt_cap(world):
 def test_blocked_value_stops_and_is_not_written(world):
     _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None},
                             blocked=lambda path, value: f"{path}={value} does not fit")
-    assert (d.retry, d.reason) == (False, "executor.memory=1g does not fit")
+    assert (d.retry, d.reason) == (False, f"{PARTITIONS}=200 does not fit")
     assert world["ledger"].overrides == []
 
 
@@ -281,15 +282,15 @@ def test_override_of_a_run_that_stopped_is_not_applied_to_the_next_run(world):
 def test_override_of_a_run_that_succeeded_is_applied_to_the_next_run(world):
     world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
     _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: None})
-    assert submitted == [{"executor.memory": "1g"}]
+    assert submitted == [{PARTITIONS: "200"}]
 
 
 def test_next_run_steps_on_from_the_verified_value(world):
     world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
     _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: "skew_agg", 2: None})
-    assert submitted == [{"executor.memory": "1g"}, {"executor.memory": "1280m"}]
+    assert submitted == [{PARTITIONS: "200"}, {PARTITIONS: "400"}]
     _, submitted, _ = world["play"]("skew_agg", "wednesday", {1: None})
-    assert submitted == [{"executor.memory": "1280m"}]
+    assert submitted == [{PARTITIONS: "400"}]
 
 
 def test_overrides_are_kept_per_job(world):
@@ -304,7 +305,7 @@ def test_runs_record_what_they_ran_with_and_the_failure_they_respond_to(world):
     first, second = runs["skew_agg-r1-t1"], runs["skew_agg-r1-t2"]
     assert (first["state"], first["applied"], first["parent"]) == ("FAILED", None, None)
     assert (second["state"], second["applied"], second["parent"]) == (
-        "COMPLETED", {"executor.memory": "1g"}, 1)
+        "COMPLETED", {PARTITIONS: "200"}, 1)
     assert second["run"].scheduler == "test" and second["core_hours"] is not None
 
 
@@ -324,7 +325,7 @@ def test_an_unjudged_earlier_attempt_is_picked_up(world, monkeypatch, evidence):
     core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
     stored = world["ledger"].failures
     assert [(f["app_name"], f["error_code"], f["run"].attempt) for f in stored] == [
-        ("skew_agg-r1-t1", "heap", 1)]
+        ("skew_agg-r1-t1", "skew_partition", 1)]
     assert any("safety net" in line for line in lines)
     core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
     assert len(world["ledger"].failures) == 1

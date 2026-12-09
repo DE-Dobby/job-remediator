@@ -15,7 +15,7 @@ FIRST_STEP = {
     "udf_oom_killed": ("conf.spark.sql.execution.arrow.maxBytesPerBatch", "1g", "256m"),
     "udf_pyspark_memory": ("conf.spark.executor.pyspark.memory", "256m", "512m"),
     "jdbc_single_partition": ("env.JDBC_NUM_PARTITIONS", "1", "4"),
-    "skew_agg": ("executor.memory", "640m", "1g"),
+    "skew_agg": ("conf.spark.sql.shuffle.partitions", "8", "200"),
     "driver_broadcast": ("driver.memory", "1g", "1536m"),
 }
 
