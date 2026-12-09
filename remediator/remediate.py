@@ -217,31 +217,70 @@ def node_free_mb() -> int:
     return max(0, best - NODE_HEADROOM_MB)
 
 
-def exceeds_node(cfg: dict, path: str, value: str) -> bool:
-    """Return True if applying this value would push the container total past the node.
+def _spark_mib(v) -> int:
+    """Spark memory setting ('640m', '1g', '512') → MiB. A bare number is MiB."""
+    if v in (None, ""):
+        return 0
+    t = str(v).strip().lower()
+    try:
+        return int(float(t))
+    except ValueError:
+        n = classifier._num(t)
+        return int(n / 2**20) if n else 0
+
+
+def default_overhead_mb(cfg: dict, memory_mb: int) -> int:
+    """Return the memoryOverhead Spark uses when the job does not set one.
+
+    Spark takes max(minMemoryOverhead, factor x executor memory). The floor is 384MiB.
+    The factor is 0.1, or 0.4 on Kubernetes for a non-JVM (Python, R) application,
+    unless the job sets a factor itself.
+    """
+    conf = cfg.get("conf") or {}
+    factor = (conf.get("spark.executor.memoryOverheadFactor")
+              or conf.get("spark.kubernetes.memoryOverheadFactor"))
+    try:
+        factor = float(factor)
+    except (TypeError, ValueError):
+        factor = 0.4 if cfg.get("app_type") in ("Python", "R") else 0.1
+    floor = _spark_mib(conf.get("spark.executor.minMemoryOverhead")) or 384
+    return max(floor, int(memory_mb * factor))
+
+
+def executor_total_mb(cfg: dict, path: str, value: str) -> int:
+    """Return the executor container's memory request in MiB once the value is applied.
+
+    The container asks for memory + memoryOverhead + pyspark.memory.
 
     Args:
         cfg: the failed run's config snapshot.
         path: the lever's target_path.
         value: the value the suggestion would set.
     """
+    conf = cfg.get("conf") or {}
     parts = {
-        "executor_memory": cfg.get("executor_memory"),
-        "executor_overhead": cfg.get("executor_overhead"),
-        "pyspark": cfg["conf"].get("spark.executor.pyspark.memory"),
+        "executor.memory": cfg.get("executor_memory") or conf.get("spark.executor.memory"),
+        "executor.memoryOverhead": (cfg.get("executor_overhead")
+                                    or conf.get("spark.executor.memoryOverhead")),
+        "conf.spark.executor.pyspark.memory": conf.get("spark.executor.pyspark.memory"),
     }
-    key = {"executor.memory": "executor_memory",
-           "executor.memoryOverhead": "executor_overhead",
-           "conf.spark.executor.pyspark.memory": "pyspark"}.get(path)
-    if key:
-        parts[key] = value
-    total_mb = 0
-    for v in parts.values():
-        n = classifier._num(v) if v else None
-        if n:
-            total_mb += int(n / 2**20)
+    if path in parts:
+        parts[path] = value
+    memory = _spark_mib(parts["executor.memory"]) or 1024      # Spark's default is 1g
+    overhead = parts["executor.memoryOverhead"]
+    overhead_mb = _spark_mib(overhead) if overhead else default_overhead_mb(cfg, memory)
+    return memory + overhead_mb + _spark_mib(parts["conf.spark.executor.pyspark.memory"])
+
+
+def exceeds_node(cfg: dict, path: str, value: str) -> int | None:
+    """Return the node's free MiB if applying this value would not fit, else None.
+
+    A free value of 0 means the nodes could not be read; nothing is concluded from it.
+    """
     free = node_free_mb()
-    return bool(free and total_mb > free)
+    if free and executor_total_mb(cfg, path, value) > free:
+        return free
+    return None
 
 
 def stop_reason(conn, job: str, try_number: int, cls: dict, sug: dict,
@@ -251,9 +290,10 @@ def stop_reason(conn, job: str, try_number: int, cls: dict, sug: dict,
         return f"reached the maximum of {MAX_TRIES} attempts"
     if "suggest_path" not in sug:
         return sug.get("no_suggest_reason", "no suggestion")
-    if exceeds_node(cfg, sug["suggest_path"], sug["suggest_to"]):
+    free = exceeds_node(cfg, sug["suggest_path"], sug["suggest_to"])
+    if free:
         return (f"{sug['suggest_path']}={sug['suggest_to']} exceeds the node's free memory "
-                f"({node_free_mb()}MiB): the pod would stay Pending forever")
+                f"({free}MiB): the pod would stay Pending forever")
     # A repeated cause is normal: the lever moves one step at a time. Stop only when
     # there is no progress, i.e. the same suggestion comes back.
     if (prev and prev["error_code"] == cls["error_code"]

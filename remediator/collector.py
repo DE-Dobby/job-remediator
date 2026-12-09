@@ -361,6 +361,8 @@ def collect(app_name: str) -> dict:
         "duration_s": _elapsed(status.get("lastSubmissionAttemptTime"),
                                status.get("terminationTime")),
         "config": {
+            # Python or R changes Spark's default memoryOverhead factor on Kubernetes
+            "app_type": spec.get("type"),
             "driver_memory": (spec.get("driver") or {}).get("memory"),
             "driver_cores": (spec.get("driver") or {}).get("cores"),
             "executor_memory": (spec.get("executor") or {}).get("memory"),
