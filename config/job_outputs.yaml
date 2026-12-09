@@ -29,4 +29,16 @@
 #         write_mode: merge
 #         rerun_safe: "yes"
 
+# The six failure-reproduction jobs (faults/jobs.yaml) are deliberately not listed: none
+# of them writes a table or a path. Each one ends in faults/jobs/_common.run(), whose
+# sink is Spark's "noop" format (the plan runs, nothing is stored):
+#
+#   udf_oom_killed, udf_pyspark_memory, jdbc_single_partition, skew_agg, ansi_error,
+#   driver_broadcast                      -> no output -> not declared
+#
+# The Spark event log every job writes (spark.eventLog.dir) is the platform's, not a
+# job output. Not being listed means re-run safety "unknown" in the ledger, although a
+# re-run of these jobs repeats nothing. tests/test_outputs.py fails if one of them
+# starts writing somewhere, so that this note is then replaced by a declaration.
+
 jobs: []
