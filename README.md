@@ -206,6 +206,7 @@ format. The SQL itself is tested only when
         job before a re-run, which it does not do today
 - [ ] Hand failures no rule matches to an AI agent, suggest-only at first
 - [ ] Build a knowledge graph of failures, causes, fixes and outcomes
+      (design draft: [`docs/ontology.md`](docs/ontology.md))
 
 ## Limitations
 
