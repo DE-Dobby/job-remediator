@@ -1,0 +1,117 @@
+{
+ "app_name": "orders-daily-db7bb4de-t1-a7130b8c",
+ "job_name": "orders_daily",
+ "run_id": "orders-daily-db7bb4de-t1-a7130b8c",
+ "spark_app_id": "spark-db7bb4dea7130b8ce5bad88d7a1b93f6",
+ "state": "FAILED",
+ "error_message": "driver container failed",
+ "failed_at": "2026-11-20T03:14:05Z",
+ "started_at": "2026-11-20T03:11:38Z",
+ "duration_s": 147.0,
+ "config": {
+  "app_type": "Python",
+  "driver_memory": "1g",
+  "driver_cores": 1,
+  "executor_memory": "1g",
+  "executor_cores": 1,
+  "executor_instances": 2,
+  "executor_overhead": null,
+  "conf": {
+   "spark.eventLog.enabled": "true",
+   "spark.eventLog.dir": "s3a://spark-events/",
+   "spark.kubernetes.executor.deleteOnTermination": "false",
+   "spark.sql.catalog.polaris": "org.apache.iceberg.spark.SparkCatalog",
+   "spark.sql.catalog.polaris.type": "rest",
+   "spark.sql.catalog.polaris.uri": "http://polaris.catalog.svc:8181/api/catalog"
+  },
+  "env": {
+   "AWS_REGION": "us-east-1"
+  }
+ },
+ "executors": [
+  {
+   "pod_name": "orders-daily-db7bb4de-t1-a7130b8c-exec-1",
+   "executor_id": "1",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  },
+  {
+   "pod_name": "orders-daily-db7bb4de-t1-a7130b8c-exec-2",
+   "executor_id": "2",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  }
+ ],
+ "driver": {
+  "pod_name": "orders-daily-db7bb4de-t1-a7130b8c-driver",
+  "executor_id": "driver",
+  "role": "driver",
+  "exit_code": 1,
+  "reason": "Error",
+  "phase": "Failed",
+  "pod_reason": null,
+  "pod_message": null,
+  "waiting_reason": null,
+  "unschedulable": null,
+  "disruption": null
+ },
+ "oom_killed": [],
+ "jvm_oom_exit": [],
+ "log": {
+  "exceptions": [
+   {
+    "class": "py4j.protocol.Py4JJavaError",
+    "message": "An error occurred while calling o44.table."
+   },
+   {
+    "class": "org.apache.iceberg.exceptions.NotAuthorizedException",
+    "message": "Not authorized: Unauthorized"
+   }
+  ],
+  "error_classes": [],
+  "error_class": "py4j.protocol.Py4JJavaError",
+  "error_text": "An error occurred while calling o44.table.",
+  "python_exc": {
+   "class": "py4j.protocol.Py4JJavaError",
+   "message": "An error occurred while calling o44.table."
+  },
+  "python_memory_error": false,
+  "jvm_oom": false,
+  "offheap_alloc": false,
+  "gc_overhead": false,
+  "broadcast_build": false,
+  "max_result_size": false,
+  "no_space": false,
+  "s3_pool": false,
+  "kryo_buffer": false,
+  "fetch_failed": false,
+  "heartbeat_timeout": false,
+  "broadcast_timeout": false,
+  "exit137": false,
+  "exit52": false,
+  "non_resource_class": null,
+  "non_resource_exception": null,
+  "first_error": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.",
+  "excerpt": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.\n: org.apache.iceberg.exceptions.NotAuthorizedException: Not authorized: Unauthorized\n\tat org.apache.iceberg.rest.ErrorHandlers$DefaultErrorHandler.accept(ErrorHandlers.java)"
+ },
+ "history": {
+  "failed_stages": [],
+  "executor_peaks": [],
+  "sql_ops": [],
+  "sql_has_python": false
+ }
+}

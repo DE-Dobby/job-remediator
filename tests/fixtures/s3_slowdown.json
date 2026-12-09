@@ -1,0 +1,111 @@
+{
+ "app_name": "orders-compact-645a65c7-t1-092fb763",
+ "job_name": "orders_compact",
+ "run_id": "orders-compact-645a65c7-t1-092fb763",
+ "spark_app_id": "spark-645a65c7092fb7639aa1d9b7dad37365",
+ "state": "FAILED",
+ "error_message": "driver container failed",
+ "failed_at": "2026-11-20T03:14:05Z",
+ "started_at": "2026-11-20T03:11:38Z",
+ "duration_s": 147.0,
+ "config": {
+  "app_type": "Scala",
+  "driver_memory": "1g",
+  "driver_cores": 1,
+  "executor_memory": "1g",
+  "executor_cores": 1,
+  "executor_instances": 2,
+  "executor_overhead": null,
+  "conf": {
+   "spark.eventLog.enabled": "true",
+   "spark.eventLog.dir": "s3a://spark-events/",
+   "spark.kubernetes.executor.deleteOnTermination": "false"
+  },
+  "env": {
+   "AWS_REGION": "us-east-1"
+  }
+ },
+ "executors": [
+  {
+   "pod_name": "orders-compact-645a65c7-t1-092fb763-exec-1",
+   "executor_id": "1",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  },
+  {
+   "pod_name": "orders-compact-645a65c7-t1-092fb763-exec-2",
+   "executor_id": "2",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  }
+ ],
+ "driver": {
+  "pod_name": "orders-compact-645a65c7-t1-092fb763-driver",
+  "executor_id": "driver",
+  "role": "driver",
+  "exit_code": 1,
+  "reason": "Error",
+  "phase": "Failed",
+  "pod_reason": null,
+  "pod_message": null,
+  "waiting_reason": null,
+  "unschedulable": null,
+  "disruption": null
+ },
+ "oom_killed": [],
+ "jvm_oom_exit": [],
+ "log": {
+  "exceptions": [
+   {
+    "class": "org.apache.hadoop.fs.s3a.AWSServiceThrottledException",
+    "message": "getFileStatus on s3a://lake-raw/orders/dt=2026-11-19/part-00012.parquet: software.amazon.awssdk.services.s3.model.S3Exception: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 6Z2K0V1Q8M3T4HXA):SlowDown: Please reduce your request rate. (Service: S3, Status Code: 503, Req"
+   },
+   {
+    "class": "org.apache.spark.SparkException",
+    "message": "Job aborted due to stage failure: Task 7 in stage 3.0 failed 4 times, most recent failure: Lost task 7.3 in stage 3.0 (TID 211) (10.42.1.17 executor 2): org.apache.hadoop.fs.s3a.AWSServiceThrottledException: getFileStatus on s3a://lake-raw/orders/dt=2026-11-19/part-00012.parquet: software.amazon.aws"
+   }
+  ],
+  "error_classes": [],
+  "error_class": "org.apache.hadoop.fs.s3a.AWSServiceThrottledException",
+  "error_text": "getFileStatus on s3a://lake-raw/orders/dt=2026-11-19/part-00012.parquet: software.amazon.awssdk.services.s3.model.S3Exception: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 6Z2K0V1Q8M3T4HXA):SlowDown: Please reduce your request rate. (Service: S3, Status Code: 503, Req",
+  "python_exc": {},
+  "python_memory_error": false,
+  "jvm_oom": false,
+  "offheap_alloc": false,
+  "gc_overhead": false,
+  "broadcast_build": false,
+  "max_result_size": false,
+  "no_space": false,
+  "s3_pool": false,
+  "kryo_buffer": false,
+  "fetch_failed": false,
+  "heartbeat_timeout": false,
+  "broadcast_timeout": false,
+  "exit137": false,
+  "exit52": false,
+  "non_resource_class": null,
+  "non_resource_exception": null,
+  "first_error": "org.apache.hadoop.fs.s3a.AWSServiceThrottledException: getFileStatus on s3a://lake-raw/orders/dt=2026-11-19/part-00012.parquet: software.amazon.awssdk.services.s3.model.S3Exception: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 6Z2K0V1Q8M3T4HXA):SlowDown: Please reduce your request rate. (Service: S3, Status Code: 503, Req",
+  "excerpt": "26/11/20 03:13:40 WARN TaskSetManager: Lost task 7.2 in stage 3.0 (TID 198) (10.42.1.17 executor 2): org.apache.hadoop.fs.s3a.AWSServiceThrottledException: getFileStatus on s3a://lake-raw/orders/dt=2026-11-19/part-00012.parquet: software.amazon.awssdk.services.s3.model.S3Exception: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 6Z2K0V1Q8M3T4HXA):SlowDown: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 6Z2K0V1Q8M3T4HXA)\norg.apache.spark.SparkException: Job aborted due to stage failure: Task 7 in stage 3.0 failed 4 times, most recent failure: Lost task 7.3 in stage 3.0 (TID 211) (10.42.1.17 executor 2): org.apache.hadoop.fs.s3a.AWSServiceThrottledException: getFileStatus on s3a://lake-raw/orders/dt=2026-11-19/part-00012.parquet: software.amazon.awssdk.services.s3.model.S3Exception: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 9B1C7D2E5F3A4G6H):SlowDown: Please reduce your request rate. (Service: S3, Status Code: 503, Request ID: 9B1C7D2E5F3A4G6H)\n\tat org.apache.hadoop.fs.s3a.S3AUtils.translateException(S3AUtils.java)"
+ },
+ "history": {
+  "failed_stages": [],
+  "executor_peaks": [],
+  "sql_ops": [],
+  "sql_has_python": false
+ }
+}

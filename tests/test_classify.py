@@ -1,7 +1,10 @@
 """classify(): collected signals -> error_code / failure_mode."""
 import pytest
 
-from remediator.jobtypes.spark.classifier import classify
+from remediator import rules
+from remediator.jobtypes.spark import collector, patterns
+from remediator.jobtypes.spark.classifier import classify, current_value
+from tests.conftest import NAMED
 
 # What each failure-reproduction job must keep classifying as.
 EXPECTED = {
@@ -161,3 +164,187 @@ def test_no_signal_is_unknown_and_keeps_the_exceptions(healthy):
     cls = classify(healthy)
     assert (cls["error_code"], cls["failure_mode"]) == ("unknown", None)
     assert "exception java.io.IOException: boom" in cls["evidence"]
+
+
+# ---------------------------------------------------------------- types detected by name
+
+@pytest.mark.parametrize("fixture", NAMED)
+def test_named_types(evidence, ruleset, fixture):
+    code, mode, action = NAMED[fixture]
+    ev = evidence(fixture)
+    cls = classify(ev)
+    assert (cls["error_code"], cls["failure_mode"]) == (code, mode)
+    assert cls["evidence"], "a classification must say what it matched"
+    sug = rules.choose(code, *ruleset(code), ev["config"], mode, current_value)
+    assert sug["action"] == action
+
+
+def test_every_seeded_named_type_has_a_fixture(ruleset):
+    seeded = {s[0] for s in patterns.SIGNATURES} | {
+        "image_pull", "pod_unschedulable", "quota_exceeded", "pod_evicted"}
+    assert seeded == {code for code, _, _ in NAMED.values()}
+    assert all(ruleset(code)[1] for code in seeded)
+
+
+@pytest.mark.parametrize("fixture", NAMED)
+def test_named_fixtures_hold_what_the_collector_would_extract(evidence, fixture):
+    """The excerpt is the log's error lines; parsing it again must give the same content."""
+    log = evidence(fixture)["log"]
+    again = collector.parse_log(log["excerpt"])
+    assert again["exceptions"] == log["exceptions"]
+    assert again["error_classes"] == log["error_classes"]
+
+
+def test_python_import_error_is_read_from_the_traceback():
+    log = collector.parse_log(
+        "Traceback (most recent call last):\n"
+        '  File "/opt/spark/work-dir/job.py", line 6, in <module>\n'
+        "    import pyarrow.dataset as ds\n"
+        "ModuleNotFoundError: No module named 'pyarrow'\n")
+    assert log["python_exc"] == {"class": "ModuleNotFoundError",
+                                 "message": "No module named 'pyarrow'"}
+    assert patterns.find(log) == {"dependency_missing": (
+        "python_import", "ModuleNotFoundError: No module named 'pyarrow'")}
+
+
+def _with(ev, cls, message):
+    ev["log"]["exceptions"].append({"class": cls, "message": message})
+    return ev
+
+
+@pytest.mark.parametrize("cls,message,expected", [
+    ("java.lang.NoSuchMethodError", "'void org.apache.iceberg.Foo.bar()'",
+     ("dependency_missing", "binary_incompatible")),
+    ("org.apache.spark.SparkException", "Job aborted: java.lang.NoClassDefFoundError: a/B",
+     ("dependency_missing", "class_not_found")),
+    ("org.apache.iceberg.exceptions.ValidationException",
+     "Found conflicting files that can contain records matching true",
+     ("commit_conflict", "validation_conflict")),
+    ("org.apache.iceberg.exceptions.ForbiddenException", "Forbidden: not allowed",
+     ("auth_expired", "rest_403")),
+    ("software.amazon.awssdk.services.s3.model.S3Exception",
+     "The provided token has expired. (Service: S3, Status Code: 400)",
+     ("auth_expired", "storage_token_expired")),
+    ("org.apache.iceberg.exceptions.ServiceUnavailableException", "Service unavailable",
+     ("catalog_unavailable", "rest_503")),
+    ("org.apache.iceberg.exceptions.NotFoundException", "File does not exist: s3a://w/t/d.parquet",
+     ("data_format", "missing_data_file")),
+    ("java.io.FileNotFoundException", "No such file or directory: s3a://lake/orders/dt=2026-11-20",
+     ("source_missing", "path_not_found")),
+    ("java.net.SocketException", "Connection reset", ("network_transient", "connection_reset")),
+    ("io.fabric8.kubernetes.client.KubernetesClientException",
+     'pods "x-exec-1" is forbidden: exceeded quota: spark-quota, requested: limits.memory=1433Mi',
+     ("quota_exceeded", "executor")),
+])
+def test_named_modes(healthy, cls, message, expected):
+    got = classify(_with(healthy, cls, message))
+    assert (got["error_code"], got["failure_mode"]) == expected
+
+
+def test_a_validation_error_that_is_not_a_conflict_is_left_alone(healthy):
+    ev = _with(healthy, "org.apache.iceberg.exceptions.ValidationException",
+               "Cannot find field 'amount' in struct")
+    assert classify(ev)["error_code"] == "unknown"
+
+
+def test_a_lost_local_file_is_not_a_missing_source(healthy):
+    """A shuffle file that vanished with its executor is a consequence, not an input."""
+    ev = _with(healthy, "java.io.FileNotFoundException",
+               "/var/data/spark-1f/blockmgr-7a/0c/shuffle_0_41_0.index (No such file or directory)")
+    assert classify(ev)["error_code"] == "unknown"
+
+
+@pytest.mark.parametrize("fixture", ["commit_conflict", "network_unknown_host",
+                                     "path_not_found", "class_not_found"])
+def test_a_memory_signal_wins_over_every_named_type(evidence, fixture):
+    """A dying executor leaves resets, lost files and failed commits behind it."""
+    ev = evidence(fixture)
+    ev["executors"] = ev["executors"] or [{"pod_name": "x-exec-1", "executor_id": "1"}]
+    assert classify(_exit52(ev))["error_code"] == "heap"
+    ev = _oom_killed(evidence(fixture))
+    if ev["executors"]:
+        assert classify(ev)["error_code"] in ("jvm_overhead", "python_mem")
+
+
+def test_a_deterministic_cause_wins_over_a_transient_one(evidence):
+    ev = _with(evidence("commit_conflict"), "java.lang.ClassNotFoundException", "a.B")
+    assert classify(ev)["error_code"] == "dependency_missing"
+    ev = _with(evidence("s3_slowdown"), "org.apache.iceberg.exceptions.CommitStateUnknownException",
+               "Service failed: 504")
+    assert classify(ev)["error_code"] == "commit_state_unknown"
+
+
+def test_catalog_error_is_not_read_as_a_bare_network_error(evidence):
+    """The catalog fixture also says 'Connection refused'; the more specific type wins."""
+    found = patterns.find(evidence("catalog_unavailable")["log"])
+    assert {"catalog_unavailable", "network_transient"} <= set(found)
+
+
+def test_network_error_next_to_a_fetch_failure_keeps_the_shuffle_lever(evidence):
+    ev = evidence("network_unknown_host")
+    ev["log"]["fetch_failed"] = True
+    assert classify(ev)["error_code"] == "shuffle_fetch"
+
+
+def test_eviction_is_not_read_as_a_container_oom(evidence):
+    """An evicted pod exits 137 too. Without the eviction it is the old reading."""
+    ev = evidence("executor_evicted")
+    assert ev["oom_killed"] and ev["log"]["fetch_failed"]
+    assert classify(ev)["error_code"] == "pod_evicted"
+    for e in ev["executors"] + ev["oom_killed"]:
+        e.update(pod_reason=None, disruption=None)
+    assert classify(ev)["error_code"] == "jvm_overhead"
+
+    ev = evidence("executor_evicted")                 # the kernel did kill it for its limit
+    ev["oom_killed"][0]["reason"] = "OOMKilled"
+    assert classify(ev)["error_code"] == "jvm_overhead"
+
+
+def test_driver_eviction_and_preemption(healthy):
+    healthy["driver"].update(disruption="PreemptionByScheduler")
+    cls = classify(healthy)
+    assert (cls["error_code"], cls["failure_mode"]) == ("pod_evicted", "driver_evicted")
+
+
+def test_one_pending_executor_did_not_stop_the_job(evidence, healthy):
+    msg = "0/3 nodes are available: 3 Insufficient memory."
+    healthy["executors"][0]["unschedulable"] = msg
+    assert classify(healthy)["error_code"] == "unknown"
+    healthy["executors"][1]["unschedulable"] = msg
+    cls = classify(healthy)
+    assert (cls["error_code"], cls["failure_mode"]) == ("pod_unschedulable", "executor_pending")
+
+
+def test_python_import_error_is_no_longer_read_as_a_driver_memory_problem(evidence):
+    """The driver failed with no executors; that alone used to mean driver/driver_only."""
+    ev = evidence("python_module_not_found")
+    assert not ev["executors"] and ev["driver"]["exit_code"] == 1
+    assert classify(ev)["error_code"] == "dependency_missing"
+    ev["log"]["python_exc"] = {}
+    assert (classify(ev)["error_code"], classify(ev)["failure_mode"]) == ("driver", "driver_only")
+
+
+def test_pod_signal_reads_why_a_pod_never_ran():
+    def pod(status):
+        return {"metadata": {"name": "p", "labels": {"spark-role": "driver"}}, "status": status}
+    sig = collector.pod_signal(pod({"phase": "Pending", "conditions": [
+        {"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+         "message": "0/3 nodes are available: 3 Insufficient memory."}]}))
+    assert sig["unschedulable"] == "0/3 nodes are available: 3 Insufficient memory."
+    assert (sig["phase"], sig["exit_code"], sig["waiting_reason"]) == ("Pending", None, None)
+
+    sig = collector.pod_signal(pod({"phase": "Pending", "containerStatuses": [
+        {"state": {"waiting": {"reason": "ErrImagePull"}}}]}))
+    assert (sig["waiting_reason"], sig["unschedulable"]) == ("ErrImagePull", None)
+
+    sig = collector.pod_signal(pod({"phase": "Failed", "reason": "Evicted",
+                                    "message": "The node was low on resource: memory.",
+                                    "conditions": [{"type": "DisruptionTarget", "status": "True",
+                                                    "reason": "TerminationByKubelet"},
+                                                   {"type": "PodScheduled", "status": "True"}]}))
+    assert (sig["pod_reason"], sig["disruption"], sig["unschedulable"]) == (
+        "Evicted", "TerminationByKubelet", None)
+
+    sig = collector.pod_signal(pod({"phase": "Succeeded", "containerStatuses": [
+        {"state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]}))
+    assert (sig["exit_code"], sig["pod_reason"], sig["disruption"]) == (0, None, None)

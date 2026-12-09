@@ -1,0 +1,110 @@
+{
+ "app_name": "orders-daily-3d1e5318-t1-9e7efd5d",
+ "job_name": "orders_daily",
+ "run_id": "orders-daily-3d1e5318-t1-9e7efd5d",
+ "spark_app_id": "spark-3d1e53189e7efd5dcb36bf275669a005",
+ "state": "FAILED",
+ "error_message": "driver container failed",
+ "failed_at": "2026-11-20T03:14:05Z",
+ "started_at": "2026-11-20T03:11:38Z",
+ "duration_s": 147.0,
+ "config": {
+  "app_type": "Scala",
+  "driver_memory": "1g",
+  "driver_cores": 1,
+  "executor_memory": "1g",
+  "executor_cores": 1,
+  "executor_instances": 2,
+  "executor_overhead": null,
+  "conf": {
+   "spark.eventLog.enabled": "true",
+   "spark.eventLog.dir": "s3a://spark-events/",
+   "spark.kubernetes.executor.deleteOnTermination": "false",
+   "spark.sql.catalog.polaris": "org.apache.iceberg.spark.SparkCatalog",
+   "spark.sql.catalog.polaris.type": "rest",
+   "spark.sql.catalog.polaris.uri": "http://polaris.catalog.svc:8181/api/catalog"
+  },
+  "env": {
+   "AWS_REGION": "us-east-1"
+  }
+ },
+ "executors": [
+  {
+   "pod_name": "orders-daily-3d1e5318-t1-9e7efd5d-exec-1",
+   "executor_id": "1",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  },
+  {
+   "pod_name": "orders-daily-3d1e5318-t1-9e7efd5d-exec-2",
+   "executor_id": "2",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  }
+ ],
+ "driver": {
+  "pod_name": "orders-daily-3d1e5318-t1-9e7efd5d-driver",
+  "executor_id": "driver",
+  "role": "driver",
+  "exit_code": 1,
+  "reason": "Error",
+  "phase": "Failed",
+  "pod_reason": null,
+  "pod_message": null,
+  "waiting_reason": null,
+  "unschedulable": null,
+  "disruption": null
+ },
+ "oom_killed": [],
+ "jvm_oom_exit": [],
+ "log": {
+  "exceptions": [
+   {
+    "class": "org.apache.iceberg.exceptions.CommitStateUnknownException",
+    "message": "Service failed: 504: Gateway Timeout"
+   }
+  ],
+  "error_classes": [],
+  "error_class": "org.apache.iceberg.exceptions.CommitStateUnknownException",
+  "error_text": "Service failed: 504: Gateway Timeout",
+  "python_exc": {},
+  "python_memory_error": false,
+  "jvm_oom": false,
+  "offheap_alloc": false,
+  "gc_overhead": false,
+  "broadcast_build": false,
+  "max_result_size": false,
+  "no_space": false,
+  "s3_pool": false,
+  "kryo_buffer": false,
+  "fetch_failed": false,
+  "heartbeat_timeout": false,
+  "broadcast_timeout": false,
+  "exit137": false,
+  "exit52": false,
+  "non_resource_class": null,
+  "non_resource_exception": null,
+  "first_error": "org.apache.iceberg.exceptions.CommitStateUnknownException: Service failed: 504: Gateway Timeout",
+  "excerpt": "org.apache.iceberg.exceptions.CommitStateUnknownException: Service failed: 504: Gateway Timeout\n\tat org.apache.iceberg.rest.ErrorHandlers$CommitErrorHandler.accept(ErrorHandlers.java)"
+ },
+ "history": {
+  "failed_stages": [],
+  "executor_peaks": [],
+  "sql_ops": [],
+  "sql_has_python": false
+ }
+}

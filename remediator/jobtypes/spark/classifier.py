@@ -1,12 +1,45 @@
 """Turn the signals collected for a failed SparkApplication into an error_code and a
 failure_mode.
 
-error_code is the lever unit, failure_mode is for aggregation.
+error_code is the unit a rule acts on, failure_mode is for aggregation.
 Classification lives in code; remediation rules live in Postgres (see rules.py).
+
+Two kinds of branch. The memory and shuffle branches weigh several signals against each
+other (exit codes, stage shape, the plan) and were checked against reproduction jobs.
+The branches after them go by a name alone: a pod status field, or an exception class or
+error condition listed in patterns.py. Those were not reproduced on a cluster.
 """
 from __future__ import annotations
 
+from remediator.jobtypes.spark import patterns
+
 SKEW_RATIO = 5          # task max / median at or above this counts as skew
+# Container waiting reasons that mean the image cannot be had (Kubernetes "Images" doc)
+IMAGE_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrImageNeverPull")
+# DisruptionTarget condition reasons (Kubernetes "Pod disruption conditions")
+DISRUPTIONS = ("PreemptionByScheduler", "TerminationByKubelet", "EvictionByEvictionAPI",
+               "DeletionByTaintManager")
+
+
+def _evicted(pod: dict) -> bool:
+    """Return True if the pod was taken away by the cluster, not ended by the job."""
+    return pod.get("pod_reason") == "Evicted" or pod.get("disruption") in DISRUPTIONS
+
+
+def _never_started(ev: dict, test) -> tuple[str, dict] | None:
+    """Return ('driver' | 'executor', pod) if the job could not start for `test`'s reason.
+
+    The driver counts on its own. Executors count only when it holds for every one of
+    them: a job that ran on three executors while a fourth stayed Pending did not fail
+    because of the fourth.
+    """
+    driver = ev.get("driver") or {}
+    if test(driver):
+        return "driver", driver
+    executors = ev["executors"]
+    if executors and all(test(e) for e in executors):
+        return "executor", executors[0]
+    return None
 
 
 def _plan_has(ops: list[str], needle: str) -> bool:
@@ -54,7 +87,10 @@ def classify(ev: dict) -> dict:
     """
     log, hist, cfg = ev["log"], ev["history"], ev["config"]
     stages, ops = hist["failed_stages"], hist["sql_ops"]
-    oom_killed = bool(ev["oom_killed"])
+    # A pod evicted under node pressure can also exit 137, with no OOMKilled reason.
+    # That kill is the node's doing, not this container's limit.
+    killed = [e for e in ev["oom_killed"] if e.get("reason") == "OOMKilled" or not _evicted(e)]
+    oom_killed = bool(killed)
     exec_jvm_oom = bool(ev["jvm_oom_exit"]) or log["exit52"]
     jvm_oom = exec_jvm_oom or log["jvm_oom"]
     # The error content is the first evidence line, so it survives a wrong branch.
@@ -76,7 +112,7 @@ def classify(ev: dict) -> dict:
     # 2) The kernel killed the container (137), so the memory was outside the JVM heap.
     #    An OOMKilled executor reports no peaks, so the plan decides Python or not.
     if oom_killed:
-        why.append(f"{len(ev['oom_killed'])} executor pods OOMKilled (exit 137)")
+        why.append(f"{len(killed)} executor pods OOMKilled (exit 137)")
         if hist["sql_has_python"]:
             why.append("Python operator in the failed SQL plan")
             return out("python_mem", "container_sigkill")
@@ -147,8 +183,65 @@ def classify(ev: dict) -> dict:
         why.append(f"executor memory={cfg.get('executor_memory')}")
         return out("heap", _heap_mode(stages, ops, log))
 
-    # 6) Non-memory failures. FetchFailed and heartbeat timeouts are also logged as
-    #    consequences of an OOM, so this must stay after the memory branches.
+    # ---- From here on nothing is a memory failure. Every branch below must stay after
+    # the memory branches: a dying executor also leaves connection resets, lost files
+    # and fetch failures in the log.
+
+    # 6) The job never started: nothing ran, so there is no other signal to weigh.
+    hit = _never_started(ev, lambda p: p.get("waiting_reason") in IMAGE_REASONS)
+    if hit:
+        why.append(f"{hit[0]} pod {hit[1]['pod_name']} is waiting: {hit[1]['waiting_reason']}")
+        return out("image_pull", f"{hit[0]}_image")
+    hit = _never_started(ev, lambda p: bool(p.get("unschedulable")))
+    if hit:
+        why.append(f"{hit[0]} pod {hit[1]['pod_name']} is Pending, unschedulable: "
+                   f"{hit[1]['unschedulable']}")
+        return out("pod_unschedulable", f"{hit[0]}_pending")
+    found = patterns.find(log)
+    quota = next((t for t in [ev.get("error_message") or "",
+                              *(e["message"] for e in log.get("exceptions") or [])]
+                  if "exceeded quota" in t), None)
+    if quota:
+        why.append(f"pod creation refused: {quota[quota.index('exceeded quota'):][:240]}")
+        return out("quota_exceeded",
+                   "submission" if "exceeded quota" in (ev.get("error_message") or "")
+                   else "executor")
+
+    def named(*codes: str) -> dict | None:
+        for code in codes:
+            if code in found:
+                mode, text = found[code]
+                why.append(f"matched {code}/{mode}: {text}")
+                return out(code, mode)
+        return None
+
+    # 7) Deterministic causes first: if the build or the data is wrong, a transient
+    #    error seen in the same log does not make a re-run worth it.
+    #    commit_state_unknown is here for a different reason: the commit may have
+    #    happened, so a re-run could write the data twice.
+    res = named("dependency_missing", "data_format", "source_missing", "commit_state_unknown")
+    if res:
+        return res
+
+    # 8) A pod was evicted or preempted. After the deterministic causes (an evicted
+    #    executor is replaced; it rarely is why the job failed) and before the log
+    #    patterns it causes itself (fetch failures, heartbeat timeouts, resets).
+    gone = [p for p in [ev.get("driver") or {}, *ev["executors"]] if _evicted(p)]
+    if gone:
+        p = gone[0]
+        why.append(f"{len(gone)} pod(s) evicted or preempted; {p['pod_name']}: "
+                   f"{p.get('pod_reason') or p.get('disruption')}"
+                   f"{' - ' + p['pod_message'] if p.get('pod_message') else ''}")
+        return out("pod_evicted", "driver_evicted" if p.get("role") == "driver"
+                   else "executor_evicted")
+
+    # 9) Transient causes named by an exception.
+    res = named("commit_conflict", "s3_slowdown", "auth_expired", "catalog_unavailable")
+    if res:
+        return res
+
+    # 10) Non-memory failures with a setting to move. FetchFailed and heartbeat timeouts
+    #     are also logged as consequences of an OOM (see above).
     for flag, code, mode in (
         ("kryo_buffer", "serializer_buffer", "kryo_buffer_overflow"),
         ("broadcast_timeout", "broadcast_timeout", "broadcast_wait"),
@@ -161,14 +254,20 @@ def classify(ev: dict) -> dict:
             why.append(f"driver log signal: {flag}")
             return out(code, mode)
 
-    # 7) No resource signal but an error class or known exception: config cannot fix it.
-    #    Every exception is extracted, so this must stay last or it catches broadcast OOM.
+    # 11) A bare network error. Last of the retry kinds: when a fetch failure or a
+    #     heartbeat timeout is also there, the reset is their echo.
+    res = named("network_transient")
+    if res:
+        return res
+
+    # 12) No resource signal but an error class or known exception: config cannot fix it.
+    #     Every exception is extracted, so this must stay last or it catches broadcast OOM.
     if log.get("non_resource_class") or log.get("non_resource_exception"):
         mode = log.get("non_resource_class") or log.get("non_resource_exception")
         why.append("no resource signal: not OOMKilled, exit 52, MemoryError, disk or broadcast")
         return out("non_resource", mode)
 
-    # 8) The driver failed with no executors at all.
+    # 13) The driver failed with no executors at all.
     if (ev.get("driver") or {}).get("exit_code") not in (0, None) and not ev["executors"]:
         why.append("the driver failed with no executors")
         return out("driver", "driver_only")

@@ -1,0 +1,113 @@
+{
+ "app_name": "orders-daily-8f86d2b8-t1-e4c9d5dd",
+ "job_name": "orders_daily",
+ "run_id": "orders-daily-8f86d2b8-t1-e4c9d5dd",
+ "spark_app_id": "spark-8f86d2b8e4c9d5dd9eb6289313f640bb",
+ "state": "FAILED",
+ "error_message": "driver container failed",
+ "failed_at": "2026-11-20T03:14:05Z",
+ "started_at": "2026-11-20T03:11:38Z",
+ "duration_s": 147.0,
+ "config": {
+  "app_type": "Scala",
+  "driver_memory": "1g",
+  "driver_cores": 1,
+  "executor_memory": "1g",
+  "executor_cores": 1,
+  "executor_instances": 2,
+  "executor_overhead": null,
+  "conf": {
+   "spark.eventLog.enabled": "true",
+   "spark.eventLog.dir": "s3a://spark-events/",
+   "spark.kubernetes.executor.deleteOnTermination": "false"
+  },
+  "env": {
+   "AWS_REGION": "us-east-1"
+  }
+ },
+ "executors": [
+  {
+   "pod_name": "orders-daily-8f86d2b8-t1-e4c9d5dd-exec-1",
+   "executor_id": "1",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  },
+  {
+   "pod_name": "orders-daily-8f86d2b8-t1-e4c9d5dd-exec-2",
+   "executor_id": "2",
+   "role": "executor",
+   "exit_code": 143,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": null,
+   "pod_message": null,
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": null
+  }
+ ],
+ "driver": {
+  "pod_name": "orders-daily-8f86d2b8-t1-e4c9d5dd-driver",
+  "executor_id": "driver",
+  "role": "driver",
+  "exit_code": 1,
+  "reason": "Error",
+  "phase": "Failed",
+  "pod_reason": null,
+  "pod_message": null,
+  "waiting_reason": null,
+  "unschedulable": null,
+  "disruption": null
+ },
+ "oom_killed": [],
+ "jvm_oom_exit": [],
+ "log": {
+  "exceptions": [
+   {
+    "class": "org.apache.spark.SparkException",
+    "message": "[FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH] Error while reading file s3a://lake-raw/orders/dt=2026-11-19/part-00003.parquet. Data type mismatches when reading Parquet column <amount>. Expected Spark type decimal(18,2), actual Parquet type DOUBLE. SQLSTATE: KD001"
+   },
+   {
+    "class": "org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException",
+    "message": "column: [amount], physicalType: DOUBLE, logicalType: decimal(18,2)"
+   }
+  ],
+  "error_classes": [
+   "FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH"
+  ],
+  "error_class": "FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH",
+  "error_text": "[FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH] Error while reading file s3a://lake-raw/orders/dt=2026-11-19/part-00003.parquet. Data type mismatches when reading Parquet column <amount>. Expected Spark type decimal(18,2), actual Parquet type DOUBLE. SQLSTATE: KD001",
+  "python_exc": {},
+  "python_memory_error": false,
+  "jvm_oom": false,
+  "offheap_alloc": false,
+  "gc_overhead": false,
+  "broadcast_build": false,
+  "max_result_size": false,
+  "no_space": false,
+  "s3_pool": false,
+  "kryo_buffer": false,
+  "fetch_failed": false,
+  "heartbeat_timeout": false,
+  "broadcast_timeout": false,
+  "exit137": false,
+  "exit52": false,
+  "non_resource_class": "FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH",
+  "non_resource_exception": null,
+  "first_error": "org.apache.spark.SparkException: [FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH] Error while reading file s3a://lake-raw/orders/dt=2026-11-19/part-00003.parquet. Data type mismatches when reading Parquet column <amount>. Expected Spark type decimal(18,2), actual Parquet type DOUBLE. SQLSTATE: KD001",
+  "excerpt": "26/11/20 03:13:21 WARN TaskSetManager: Lost task 3.0 in stage 1.0 (TID 9) (10.42.2.14 executor 1): org.apache.spark.SparkException: [FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH] Error while reading file s3a://lake-raw/orders/dt=2026-11-19/part-00003.parquet. Data type mismatches when reading Parquet column <amount>. Expected Spark type decimal(18,2), actual Parquet type DOUBLE. SQLSTATE: KD001\n\tat org.apache.spark.sql.errors.QueryExecutionErrors$.parquetColumnDataTypeMismatchError(QueryExecutionErrors.scala)\nCaused by: org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException: column: [amount], physicalType: DOUBLE, logicalType: decimal(18,2)\n\tat org.apache.spark.sql.execution.datasources.parquet.ParquetVectorUpdaterFactory.constructConvertNotSupportedException(ParquetVectorUpdaterFactory.java)"
+ },
+ "history": {
+  "failed_stages": [],
+  "executor_peaks": [],
+  "sql_ops": [],
+  "sql_has_python": false
+ }
+}

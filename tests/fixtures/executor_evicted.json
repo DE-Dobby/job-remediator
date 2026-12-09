@@ -1,0 +1,134 @@
+{
+ "app_name": "orders-daily-d8ca3591-t1-f5f89006",
+ "job_name": "orders_daily",
+ "run_id": "orders-daily-d8ca3591-t1-f5f89006",
+ "spark_app_id": "spark-d8ca3591f5f8900658b40b5731e57edf",
+ "state": "FAILED",
+ "error_message": "driver container failed",
+ "failed_at": "2026-11-20T03:14:05Z",
+ "started_at": "2026-11-20T03:11:38Z",
+ "duration_s": 147.0,
+ "config": {
+  "app_type": "Scala",
+  "driver_memory": "1g",
+  "driver_cores": 1,
+  "executor_memory": "1g",
+  "executor_cores": 1,
+  "executor_instances": 2,
+  "executor_overhead": null,
+  "conf": {
+   "spark.eventLog.enabled": "true",
+   "spark.eventLog.dir": "s3a://spark-events/",
+   "spark.kubernetes.executor.deleteOnTermination": "false"
+  },
+  "env": {
+   "AWS_REGION": "us-east-1"
+  }
+ },
+ "executors": [
+  {
+   "pod_name": "orders-daily-d8ca3591-t1-f5f89006-exec-1",
+   "executor_id": "1",
+   "role": "executor",
+   "exit_code": 137,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": "Evicted",
+   "pod_message": "The node was low on resource: memory. Threshold quantity: 100Mi, available: 62Mi. Container spark-kubernetes-executor was using 1310Mi, request is 1433Mi, has larger consumption of memory.",
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": "TerminationByKubelet"
+  },
+  {
+   "pod_name": "orders-daily-d8ca3591-t1-f5f89006-exec-2",
+   "executor_id": "2",
+   "role": "executor",
+   "exit_code": 137,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": "Evicted",
+   "pod_message": "The node was low on resource: memory. Threshold quantity: 100Mi, available: 62Mi. Container spark-kubernetes-executor was using 1310Mi, request is 1433Mi, has larger consumption of memory.",
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": "TerminationByKubelet"
+  }
+ ],
+ "driver": {
+  "pod_name": "orders-daily-d8ca3591-t1-f5f89006-driver",
+  "executor_id": "driver",
+  "role": "driver",
+  "exit_code": 1,
+  "reason": "Error",
+  "phase": "Failed",
+  "pod_reason": null,
+  "pod_message": null,
+  "waiting_reason": null,
+  "unschedulable": null,
+  "disruption": null
+ },
+ "oom_killed": [
+  {
+   "pod_name": "orders-daily-d8ca3591-t1-f5f89006-exec-1",
+   "executor_id": "1",
+   "role": "executor",
+   "exit_code": 137,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": "Evicted",
+   "pod_message": "The node was low on resource: memory. Threshold quantity: 100Mi, available: 62Mi. Container spark-kubernetes-executor was using 1310Mi, request is 1433Mi, has larger consumption of memory.",
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": "TerminationByKubelet"
+  },
+  {
+   "pod_name": "orders-daily-d8ca3591-t1-f5f89006-exec-2",
+   "executor_id": "2",
+   "role": "executor",
+   "exit_code": 137,
+   "reason": "Error",
+   "phase": "Failed",
+   "pod_reason": "Evicted",
+   "pod_message": "The node was low on resource: memory. Threshold quantity: 100Mi, available: 62Mi. Container spark-kubernetes-executor was using 1310Mi, request is 1433Mi, has larger consumption of memory.",
+   "waiting_reason": null,
+   "unschedulable": null,
+   "disruption": "TerminationByKubelet"
+  }
+ ],
+ "jvm_oom_exit": [],
+ "log": {
+  "exceptions": [
+   {
+    "class": "org.apache.spark.shuffle.FetchFailedException",
+    "message": "Failed to connect to /10.42.2.9:7079"
+   }
+  ],
+  "error_classes": [],
+  "error_class": "org.apache.spark.shuffle.FetchFailedException",
+  "error_text": "Failed to connect to /10.42.2.9:7079",
+  "python_exc": {},
+  "python_memory_error": false,
+  "jvm_oom": false,
+  "offheap_alloc": false,
+  "gc_overhead": false,
+  "broadcast_build": false,
+  "max_result_size": false,
+  "no_space": false,
+  "s3_pool": false,
+  "kryo_buffer": false,
+  "fetch_failed": true,
+  "heartbeat_timeout": false,
+  "broadcast_timeout": false,
+  "exit137": true,
+  "exit52": false,
+  "non_resource_class": null,
+  "non_resource_exception": null,
+  "first_error": "org.apache.spark.shuffle.FetchFailedException: Failed to connect to /10.42.2.9:7079",
+  "excerpt": "26/11/20 03:13:02 WARN TaskSetManager: Lost task 3.0 in stage 2.0 (TID 41) (10.42.2.9 executor 2): ExecutorLostFailure (executor 2 exited caused by one of the running tasks) Reason: The executor with id 2 exited with exit code 137(SIGKILL, possible container OOM).\n26/11/20 03:13:40 WARN TaskSetManager: Lost task 1.0 in stage 3.0 (TID 52) (10.42.1.6 executor 3): FetchFailed(BlockManagerId(2, 10.42.2.9, 7079, None), shuffleId=0, mapIndex=3, mapId=41, reduceId=1, message=\norg.apache.spark.shuffle.FetchFailedException: Failed to connect to /10.42.2.9:7079\n\tat org.apache.spark.storage.ShuffleBlockFetcherIterator.throwFetchFailedException(ShuffleBlockFetcherIterator.scala)"
+ },
+ "history": {
+  "failed_stages": [],
+  "executor_peaks": [],
+  "sql_ops": [],
+  "sql_has_python": false
+ }
+}

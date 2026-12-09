@@ -76,9 +76,9 @@ def test_migration_keeps_old_rows_and_can_run_twice(base):
     assert settings(base, "pending", "any-run") == {}
     with base.cursor() as cur:
         cur.execute("SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') FROM error_types")
-        assert cur.fetchone() == (14 + 1, 14 + 1)
+        assert cur.fetchone() == (27 + 1, 27 + 1)
         cur.execute("SELECT count(*) FROM remediation_rules")
-        assert cur.fetchone() == (17 + 1,)
+        assert cur.fetchone() == (30 + 1,)
         cur.execute("SELECT action FROM remediation_rules WHERE error_code = 'old'")
         assert cur.fetchone() == ("adjust",)      # a rule from before the migration
 

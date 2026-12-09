@@ -2,6 +2,7 @@
 
     collector.py    signals from the CR, pods, driver log and History Server
     classifier.py   signals -> error_code / failure_mode
+    patterns.py     failure signatures told apart by exception or error-condition name
     capacity.py     would the changed setting still fit on a node
 """
 from __future__ import annotations

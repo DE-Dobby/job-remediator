@@ -134,3 +134,126 @@ INSERT INTO remediation_rules (error_code, priority, action) VALUES
   ('non_resource', 1, 'escalate'),
   ('unknown',      1, 'escalate')
 ON CONFLICT (error_code, priority) DO NOTHING;
+
+
+-- ------------------------------------------------------------------
+-- Failures that are not a configuration problem. Detection is by name: the exception
+-- class, Spark error condition or Kubernetes status field cited on each row
+-- (jobtypes/spark/patterns.py and classifier.py). None of these was reproduced on a
+-- cluster; the names are from the sources below.
+--   Spark 4.1      common/utils/src/main/resources/error/error-conditions.json
+--   Iceberg 1.x    org.apache.iceberg.exceptions.*, org.apache.iceberg.rest.ErrorHandlers
+--   Hadoop 3.4     hadoop-aws "Troubleshooting" and "Retrying and recovery" docs,
+--                  org.apache.hadoop.fs.s3a.S3AUtils.translateException
+--   Kubernetes     Pod status fields: "Pod Lifecycle", "Images", "Node-pressure Eviction",
+--                  "Resource Quotas", "Pod disruption conditions"
+-- retryable=false marks the types whose rule is escalate.
+-- ------------------------------------------------------------------
+INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
+  -- Iceberg: org.apache.iceberg.exceptions.CommitFailedException ("Commit failed: ...",
+  -- "Cannot commit: stale table metadata"); ValidationException from the conflict
+  -- checks of MergingSnapshotProducer ("Found conflicting files ...")
+  ('commit_conflict',      'Iceberg commit lost to a concurrent writer',
+   'CommitFailedException, or ValidationException naming conflicting files, in the driver log',
+   true),
+  -- Iceberg: org.apache.iceberg.exceptions.CommitStateUnknownException. Its own message
+  -- says "Retrying an already successful operation will result in duplicate records".
+  ('commit_state_unknown', 'Iceberg commit outcome unknown',
+   'CommitStateUnknownException in the driver log: the commit may or may not have happened',
+   false),
+  -- Hadoop S3A: org.apache.hadoop.fs.s3a.AWSServiceThrottledException, which
+  -- translateException raises for S3 503 "SlowDown: Please reduce your request rate"
+  ('s3_slowdown',          'S3 throttled the requests',
+   'AWSServiceThrottledException, SlowDown or Status Code: 503 in the driver log',
+   true),
+  -- Iceberg REST (Polaris): ErrorHandlers maps HTTP 401 to NotAuthorizedException and
+  -- 403 to ForbiddenException. AWS S3/STS error code ExpiredToken for vended credentials.
+  ('auth_expired',         'catalog or storage credentials expired',
+   'NotAuthorizedException (401), ForbiddenException (403) or ExpiredToken in the driver log',
+   true),
+  -- Iceberg REST: ErrorHandlers maps 503 to ServiceUnavailableException and other 5xx to
+  -- ServiceFailureException; HTTPClient wraps I/O errors in RESTException ("Error
+  -- occurred while processing <METHOD> request"). Apache HttpClient 5:
+  -- org.apache.hc.client5.http.HttpHostConnectException, ConnectTimeoutException.
+  ('catalog_unavailable',  'REST catalog did not answer',
+   'ServiceUnavailableException, ServiceFailureException, RESTException or an Apache HttpClient connect/timeout error in the driver log',
+   true),
+  -- JDK: java.net.UnknownHostException, java.net.ConnectException ("Connection
+  -- refused"), java.net.SocketException ("Connection reset"),
+  -- java.net.SocketTimeoutException, java.net.NoRouteToHostException
+  ('network_transient',    'network error',
+   'UnknownHostException, connection reset or refused, or a socket timeout, with no fetch failure or heartbeat timeout',
+   true),
+  -- Spark: error conditions PATH_NOT_FOUND ("Path does not exist: <path>") and
+  -- FAILED_READ_FILE.FILE_NOT_EXIST. Hadoop: java.io.FileNotFoundException on a URI
+  -- (S3A: "No such file or directory: s3a://..."), mapred InvalidInputException
+  -- ("Input path does not exist").
+  ('source_missing',       'input path or partition is not there',
+   'PATH_NOT_FOUND, FAILED_READ_FILE.FILE_NOT_EXIST, or FileNotFoundException on a URI in the driver log',
+   true),
+  -- Spark: error conditions FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH,
+  -- FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER, CANNOT_MERGE_SCHEMAS,
+  -- INCOMPATIBLE_DATA_FOR_TABLE, MALFORMED_RECORD_IN_PARSING; class
+  -- SchemaColumnConvertNotSupportedException. Parquet: ParquetDecodingException,
+  -- "... is not a Parquet file". Iceberg: exceptions.NotFoundException (a data file the
+  -- table metadata points at is gone).
+  ('data_format',          'schema mismatch or unreadable file',
+   'a Spark read/schema error condition, ParquetDecodingException or Iceberg NotFoundException in the driver log',
+   false),
+  -- JDK: java.lang.ClassNotFoundException, NoClassDefFoundError, and the LinkageErrors
+  -- NoSuchMethodError, NoSuchFieldError, AbstractMethodError,
+  -- IncompatibleClassChangeError, UnsupportedClassVersionError. Spark: error condition
+  -- DATA_SOURCE_NOT_FOUND. Python: ModuleNotFoundError, ImportError (builtins).
+  ('dependency_missing',   'missing or incompatible class or module',
+   'ClassNotFoundException, NoSuchMethodError and its kin, or a Python ImportError in the driver log',
+   false),
+  -- Kubernetes: container state.waiting.reason ImagePullBackOff / ErrImagePull /
+  -- InvalidImageName ("Images" doc)
+  ('image_pull',           'container image cannot be pulled',
+   'the driver pod, or every executor pod, is waiting with ImagePullBackOff or ErrImagePull',
+   false),
+  -- Kubernetes: Pod condition PodScheduled=False with reason Unschedulable; the
+  -- scheduler''s message reads "0/N nodes are available: N Insufficient memory."
+  ('pod_unschedulable',    'pod does not fit on any node',
+   'the driver pod, or every executor pod, is Pending with PodScheduled=False / Unschedulable',
+   false),
+  -- Kubernetes: the API server''s 403 on pod creation, "pods \"x\" is forbidden: exceeded
+  -- quota: <name>, requested: ..., used: ..., limited: ..." ("Resource Quotas" doc). It
+  -- reaches the SparkApplication errorMessage (driver) or the driver log (executors).
+  ('quota_exceeded',       'namespace resource quota exceeded',
+   '"exceeded quota" in the SparkApplication error message or the driver log',
+   true),
+  -- Kubernetes: Pod status.reason Evicted ("Node-pressure Eviction"), or condition
+  -- DisruptionTarget=True with reason PreemptionByScheduler, TerminationByKubelet,
+  -- EvictionByEvictionAPI or DeletionByTaintManager ("Pod disruption conditions")
+  ('pod_evicted',          'pod evicted or preempted',
+   'a driver or executor pod has status.reason Evicted or a DisruptionTarget condition, and no memory or deterministic signal',
+   true)
+ON CONFLICT (error_code) DO NOTHING;
+
+-- delay_s and max_retries are starting values, not measured ones.
+INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
+  -- The re-run reads the table's new state, so the same conflict does not repeat.
+  ('commit_conflict',      1, 'retry',       NULL, NULL),
+  -- A re-run could commit the same data twice. Someone has to look at the table first.
+  ('commit_state_unknown', 1, 'escalate',    NULL, NULL),
+  -- S3 asks for a lower request rate; going again at once is the opposite.
+  ('s3_slowdown',          1, 'retry_after', 120,  NULL),
+  -- A new attempt is a new driver with a new token. Once: if the fresh token is refused
+  -- too, it is a permission, not an expiry.
+  ('auth_expired',         1, 'retry',       NULL, 1),
+  ('catalog_unavailable',  1, 'retry',       NULL, NULL),
+  ('network_transient',    1, 'retry',       NULL, NULL),
+  -- The usual cause at night is an upstream job that has not finished writing.
+  ('source_missing',       1, 'retry_after', 600,  NULL),
+  ('data_format',          1, 'escalate',    NULL, NULL),
+  ('dependency_missing',   1, 'escalate',    NULL, NULL),
+  -- The kubelet already retried the pull with back-off before this was collected.
+  ('image_pull',           1, 'escalate',    NULL, NULL),
+  -- The Pending pod of the failed attempt is still there (the CR is kept for evidence).
+  -- A re-run would queue a second one behind it, so this is not retried.
+  ('pod_unschedulable',    1, 'escalate',    NULL, NULL),
+  -- Quota frees up when other jobs in the namespace finish.
+  ('quota_exceeded',       1, 'retry_after', 300,  NULL),
+  ('pod_evicted',          1, 'retry',       NULL, NULL)
+ON CONFLICT (error_code, priority) DO NOTHING;

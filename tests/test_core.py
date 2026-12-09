@@ -395,3 +395,60 @@ def test_an_unjudged_earlier_attempt_is_picked_up(world, monkeypatch, evidence):
     assert any("safety net" in line for line in lines)
     core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
     assert len(world["ledger"].failures) == 1
+
+
+# ---------------------------------------------------------------- flows without a setting
+
+def test_transient_failure_is_rerun_as_is(world):
+    _, submitted, d = world["play"]("orders_daily", "r1", {1: "commit_conflict", 2: None})
+    assert submitted == [{}, {}] and d is None
+    led = world["ledger"]
+    assert led.overrides == []
+    assert (led.failures[0]["action"], led.failures[0]["decision"]) == ("retry", "retry")
+    # The second attempt still answers to the failure it re-ran.
+    assert led.runs["orders_daily-r1-t2"]["parent"] == 1
+
+
+def test_retry_decision(world):
+    _, _, d = world["play"]("orders_daily", "r1", {1: "commit_conflict"})
+    assert d == core.Decision(True, "retrying as-is", "commit_conflict", 1, None, "retry", None)
+
+
+def test_retry_after_carries_the_rules_delay(world):
+    _, _, d = world["play"]("orders_daily", "r1", {1: "path_not_found"})
+    assert d == core.Decision(True, "retrying as-is after 600s", "source_missing", 1, None,
+                              "retry_after", 600)
+
+
+def test_a_rules_retry_cap_escalates_the_second_time(world):
+    """auth_expired is re-run once: a fresh token refused again is not an expiry."""
+    _, submitted, d = world["play"](
+        "orders_daily", "r1", {1: "auth_expired", 2: "auth_expired", 3: None})
+    assert len(submitted) == 2
+    assert (d.retry, d.action) == (False, "escalate")
+    assert d.reason == ("auth_expired: already re-run as-is 1 time(s) in this run (cap 1): "
+                        "not transient")
+    assert [f["decision"] for f in world["ledger"].failures] == ["retry", "escalate"]
+
+
+def test_as_is_retries_end_at_the_attempt_cap(world):
+    _, submitted, d = world["play"]("orders_daily", "r1", dict.fromkeys((1, 2, 3, 4), "s3_slowdown"))
+    assert len(submitted) == 3
+    assert (d.action, d.reason) == ("escalate", "reached the maximum of 3 attempts")
+
+
+@pytest.mark.parametrize("fixture", ["class_not_found", "schema_mismatch", "commit_state_unknown",
+                                     "image_pull_backoff", "driver_unschedulable"])
+def test_escalated_types_are_not_rerun(world, fixture):
+    _, submitted, d = world["play"]("orders_daily", "r1", {1: fixture, 2: None})
+    assert submitted == [{}]
+    assert (d.retry, d.action, d.applied, d.delay_s) == (False, "escalate", None, None)
+    assert "needs a human" in d.reason
+
+
+def test_an_as_is_retry_keeps_the_settings_adjusted_before_it(world):
+    _, submitted, d = world["play"]("job", "r1", {1: "skew_agg", 2: "commit_conflict", 3: None})
+    assert submitted == [{}, {PARTITIONS: "200"}, {PARTITIONS: "200"}] and d is None
+    assert world["ledger"].runs["job-r1-t3"]["parent"] == 2
+    _, submitted, _ = world["play"]("job", "r2", {1: None})
+    assert submitted == [{PARTITIONS: "200"}]              # verified by the run that succeeded
