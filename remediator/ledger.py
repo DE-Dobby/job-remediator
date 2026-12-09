@@ -1,15 +1,21 @@
-"""The ops database: failures, runs and overrides. All SQL lives here.
+"""The ops database. All SQL lives here. See docs/ontology.md for the model.
 
-    failures        one row per failed attempt: evidence, classification, suggestion,
-                    decision
-    runs            one row per attempt: what it ran with and how it ended
-    job_overrides   the changed settings a job's next attempt reads
+    job, job_run, attempt   identity: internal keys, with the external ids they came from
+    failures, signals       one row per failed unit, and its facts under fixed keys
+    candidate, judgment     the concrete actions for a failure and what each judge said
+    decision, outcome       what was decided (insert only) and what followed
+    job_overrides           the changed settings a job's next attempt reads
+    dataset, job_output     declared write targets and their re-run safety
+    incident                an inferred group of failures, for one alert instead of N
 
 Nothing here knows about a scheduler or a job type. An attempt is identified by a
-RunIdentity (job, run_key, attempt); see core.py.
+RunIdentity (core.py); ensure_run() turns it into the internal ids every other call
+takes. Each function commits on its own, and no transaction is left open: a model is
+called between calls, never inside one.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Callable
 
@@ -17,6 +23,9 @@ import psycopg2
 import psycopg2.extras
 
 from remediator import config
+
+RESULTS = ("succeeded", "failed_same", "failed_other")   # the only outcome states counted
+_INCIDENT_LOCK = 4242                                    # advisory lock namespace
 
 
 def connect():
@@ -27,37 +36,230 @@ def connect():
 
 
 def _json(v) -> str | None:
-    return json.dumps(v, ensure_ascii=False) if v else None
+    return json.dumps(v, ensure_ascii=False) if v is not None else None
+
+
+@dataclasses.dataclass(frozen=True)
+class Ids:
+    """Internal keys of the job and the run a RunIdentity names."""
+
+    job_id: int
+    job_run_id: int
+
+
+def unit_of(ev: dict) -> tuple[str, str, str]:
+    """Return the (cluster, namespace, uid) of the unit an evidence dict describes.
+
+    Evidence without a uid (collected before the collector read it) falls back to the
+    name, marked as such: a name can be reused, a uid cannot.
+    """
+    u = ev.get("unit") or {}
+    return (u.get("cluster") or "", u.get("namespace") or "",
+            u.get("uid") or f"name:{ev['app_name']}")
+
+
+# ---------------------------------------------------------------- identity
+
+def _job_id(cur, scheduler: str, workflow_id: str, task_id: str, job_name: str,
+            job_type: str = "spark", job_kind: str = "batch") -> int:
+    cur.execute("""
+        INSERT INTO job (scheduler, workflow_id, task_id, job_name, job_type, job_kind)
+        VALUES (%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (scheduler, workflow_id, task_id) DO UPDATE SET job_name = EXCLUDED.job_name
+        RETURNING job_id""", (scheduler, workflow_id, task_id, job_name, job_type, job_kind))
+    return cur.fetchone()[0]
+
+
+def ensure_run(conn, run) -> Ids:
+    """Return the internal ids of a run's job and run, creating the rows if needed.
+
+    Raises:
+        ValueError: if the run has no external run id. Such an attempt gets no row: it
+            would share history and overrides with every other one like it.
+    """
+    if not run.identified:
+        raise ValueError("a run without an external run id has no identity")
+    with conn.cursor() as cur:
+        job_id = _job_id(cur, run.scheduler, run.workflow_id, run.task_id or run.job,
+                         run.job, run.job_type, run.job_kind)
+        cur.execute("""
+            INSERT INTO job_run (job_id, external_run_id, map_index, interval_start, interval_end)
+            VALUES (%s,%s,%s,%s,%s)
+            ON CONFLICT (job_id, external_run_id, map_index) DO UPDATE
+              SET interval_start = COALESCE(job_run.interval_start, EXCLUDED.interval_start),
+                  interval_end   = COALESCE(job_run.interval_end, EXCLUDED.interval_end)
+            RETURNING job_run_id""",
+                    (job_id, run.run_key, run.map_index, run.interval_start, run.interval_end))
+        ids = Ids(job_id, cur.fetchone()[0])
+    conn.commit()
+    return ids
+
+
+# ---------------------------------------------------------------- attempts
+
+def begin_attempt(conn, ids: Ids, run, settings: dict) -> int | None:
+    """Record an attempt at submit: what it is submitted with and the decision it executes.
+
+    The decision is the newest one of this run that asked for a re-run and that no
+    attempt executes yet. Its id, the settings and the submit time are written once; a
+    repeated call leaves them alone.
+
+    Returns:
+        The decision_id this attempt executes, or None (a first attempt, or the previous
+        failure was never judged).
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT d.decision_id
+            FROM decision d
+            JOIN failures f ON f.failure_id = d.failure_id
+            JOIN attempt  a ON a.attempt_id = f.attempt_id
+            WHERE a.job_run_id = %s AND a.generation = %s AND a.try_number < %s
+              AND d.action <> 'escalate'
+              AND NOT EXISTS (SELECT 1 FROM attempt x WHERE x.decision_id = d.decision_id)
+            ORDER BY a.try_number DESC, d.decision_id DESC LIMIT 1""",
+                    (ids.job_run_id, run.generation, run.attempt))
+        row = cur.fetchone()
+        cur.execute("""
+            INSERT INTO attempt (job_run_id, try_number, generation, decision_id, settings,
+                                 submitted_at, state)
+            VALUES (%s,%s,%s,%s,%s, now(), 'SUBMITTED')
+            ON CONFLICT (job_run_id, try_number, generation) DO UPDATE
+              SET decision_id  = COALESCE(attempt.decision_id, EXCLUDED.decision_id),
+                  settings     = COALESCE(attempt.settings, EXCLUDED.settings),
+                  submitted_at = COALESCE(attempt.submitted_at, EXCLUDED.submitted_at)
+            RETURNING decision_id""",
+                    (ids.job_run_id, run.attempt, run.generation, row[0] if row else None,
+                     _json(settings or {})))
+        decision_id = cur.fetchone()[0]
+    conn.commit()
+    return decision_id
+
+
+def _observe(cur, decision_id: int | None, status_sql: str, params: tuple = ()) -> None:
+    """Make a pending outcome final. A result that arrives after the observation window
+    is 'unobserved', not a result; an outcome that is already final is left alone."""
+    if decision_id is None:
+        return
+    cur.execute(f"""
+        UPDATE outcome o
+        SET status = CASE WHEN o.observe_until IS NOT NULL AND now() > o.observe_until
+                          THEN 'unobserved' ELSE {status_sql} END,
+            observed_at = now(), output_check = 'none'
+        FROM decision d
+        WHERE d.decision_id = o.decision_id AND o.decision_id = %s AND o.status = 'pending'""",
+                (*params, decision_id))
+
+
+def finish_attempt(conn, ids: Ids, run, unit: dict | None, state: str,
+                   duration_s: float | None = None, core_hours: float | None = None,
+                   settings: dict | None = None) -> None:
+    """Record how an attempt ended, and the unit it submitted.
+
+    A COMPLETED attempt makes the outcome of the decision it executes 'succeeded'. A
+    failed attempt's outcome is set when its failure is stored (store_failure), which
+    knows what it failed with.
+
+    Args:
+        unit: {cluster, namespace, uid, name} of the submitted unit; any may be missing.
+        settings: used only if begin_attempt never ran for this attempt.
+    """
+    unit = unit or {}
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO attempt (job_run_id, try_number, generation, settings, unit_cluster,
+                                 unit_namespace, unit_uid, unit_name, state, ended_at,
+                                 duration_s, core_hours)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s, now(), %s,%s)
+            ON CONFLICT (job_run_id, try_number, generation) DO UPDATE
+              SET settings       = COALESCE(attempt.settings, EXCLUDED.settings),
+                  unit_cluster   = COALESCE(EXCLUDED.unit_cluster, attempt.unit_cluster),
+                  unit_namespace = COALESCE(EXCLUDED.unit_namespace, attempt.unit_namespace),
+                  unit_uid       = COALESCE(EXCLUDED.unit_uid, attempt.unit_uid),
+                  unit_name      = COALESCE(EXCLUDED.unit_name, attempt.unit_name),
+                  state          = EXCLUDED.state,
+                  ended_at       = COALESCE(attempt.ended_at, EXCLUDED.ended_at),
+                  duration_s     = COALESCE(EXCLUDED.duration_s, attempt.duration_s),
+                  core_hours     = COALESCE(EXCLUDED.core_hours, attempt.core_hours)
+            RETURNING decision_id""",
+                    (ids.job_run_id, run.attempt, run.generation, _json(settings),
+                     unit.get("cluster"), unit.get("namespace"), unit.get("uid"),
+                     unit.get("name"), state, duration_s, core_hours))
+        decision_id = cur.fetchone()[0]
+        if state == "COMPLETED":
+            _observe(cur, decision_id, "'succeeded'")
+    conn.commit()
+
+
+def close_unobserved(conn) -> int:
+    """Close pending outcomes whose observation window has passed, as 'unobserved'.
+
+    Returns:
+        How many outcomes were closed.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE outcome SET status = 'unobserved', observed_at = now()
+                       WHERE status = 'pending' AND observe_until < now()""")
+        n = cur.rowcount
+    conn.commit()
+    return n
 
 
 # ---------------------------------------------------------------- failures
 
-def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None,
-                  details: Callable | None = None, job_type: str = "spark") -> int | None:
-    """Store a failure and its job-type detail rows in one transaction.
+def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None, ids: Ids | None = None,
+                  details: Callable | None = None, job_type: str = "spark",
+                  signals: list[tuple] | None = None,
+                  classifier_ver: str | None = None) -> int:
+    """Store a failure with its detail rows and signals in one transaction.
+
+    The failure is keyed by the unit that failed, so storing it twice changes nothing
+    and returns the same id. If the attempt executed a decision, that decision's
+    outcome becomes failed_same or failed_other here.
 
     Args:
-        conn: Postgres connection to the ops database.
         ev: the job type's collect() output.
         cls: the job type's classify() output.
-        sug: the suggestion (rules.suggest output).
-        run: the RunIdentity of the attempt, or None when no scheduler is involved
-            (a failure classified by hand from the CLI).
+        sug: the rule's suggestion (rules.choose output).
+        run, ids: the attempt and its internal ids. Both None when no scheduler is
+            involved (the CLI): the failure is stored with attempt_id NULL, so it is
+            never decided on and never counted in outcomes.
         details: the job type's store_details(cur, failure_id, ev), for its own tables.
         job_type: used when run is None.
+        signals: (key, kind, value, source) rows from the job type's fixed vocabulary.
+        classifier_ver: version of the classifier that produced cls.
 
     Returns:
-        The new failure_id, or None if this app_name was already stored.
+        The failure_id, new or existing.
     """
+    cluster, namespace, uid = unit_of(ev)
     with conn.cursor() as cur:
+        attempt_id = executed = None
+        if ids:
+            cur.execute("""
+                INSERT INTO attempt (job_run_id, try_number, generation, unit_cluster,
+                                     unit_namespace, unit_uid, unit_name, state)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (job_run_id, try_number, generation) DO UPDATE
+                  SET unit_cluster = EXCLUDED.unit_cluster,
+                      unit_namespace = EXCLUDED.unit_namespace,
+                      unit_uid = EXCLUDED.unit_uid, unit_name = EXCLUDED.unit_name,
+                      state = EXCLUDED.state
+                RETURNING attempt_id, decision_id""",
+                        (ids.job_run_id, run.attempt, run.generation, cluster, namespace,
+                         uid, ev["app_name"], ev["state"]))
+            attempt_id, executed = cur.fetchone()
         cur.execute("""
             INSERT INTO failures (app_name, run_id, job_name, failed_at, state, error_code,
                                   failure_mode, error_class, error_text, evidence, config,
                                   rule_id, suggest_path, suggest_from, suggest_to,
                                   no_suggest_reason, raw, run_key, attempt, job_type, job_kind,
-                                  action, delay_s)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-            ON CONFLICT (app_name) DO NOTHING RETURNING failure_id""",
+                                  action, delay_s, job_id, job_run_id, attempt_id,
+                                  unit_cluster, unit_namespace, unit_uid, classifier_ver)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    %s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (unit_cluster, unit_namespace, unit_uid) DO NOTHING
+            RETURNING failure_id""",
             (ev["app_name"], ev["run_id"], run.job if run else ev["job_name"],
              ev["failed_at"], ev["state"],
              cls["error_code"], cls["failure_mode"], cls.get("error_class"),
@@ -68,26 +270,49 @@ def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None,
              json.dumps(ev, ensure_ascii=False),
              run.run_key if run else None, run.attempt if run else None,
              run.job_type if run else job_type, run.job_kind if run else "batch",
-             sug.get("action"), sug.get("delay_s")))
+             sug.get("action"), sug.get("delay_s"),
+             ids.job_id if ids else None, ids.job_run_id if ids else None, attempt_id,
+             cluster, namespace, uid, classifier_ver))
         row = cur.fetchone()
-        if row is None:
-            conn.rollback()
-            return None
-        fid = row[0]
-        if details:
-            details(cur, fid, ev)
+        if row:
+            fid = row[0]
+            if details:
+                details(cur, fid, ev)
+            if signals:
+                cur.executemany("""INSERT INTO signals (failure_id, key, kind, value, source)
+                                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                                [(fid, *s) for s in signals])
+        else:
+            cur.execute("""SELECT failure_id FROM failures
+                           WHERE unit_cluster = %s AND unit_namespace = %s AND unit_uid = %s""",
+                        (cluster, namespace, uid))
+            fid = cur.fetchone()[0]
+            if ids:
+                # Stored earlier from outside (the CLI); now it matches exactly one attempt.
+                cur.execute("""UPDATE failures
+                               SET job_id = %s, job_run_id = %s, attempt_id = %s,
+                                   job_name = %s, run_key = %s, attempt = %s
+                               WHERE failure_id = %s AND attempt_id IS NULL""",
+                            (ids.job_id, ids.job_run_id, attempt_id, run.job, run.run_key,
+                             run.attempt, fid))
+        _observe(cur, executed,
+                 "CASE WHEN d.error_code = %s AND d.failure_mode IS NOT DISTINCT FROM %s "
+                 "THEN 'failed_same' ELSE 'failed_other' END",
+                 (cls["error_code"], cls["failure_mode"]))
     conn.commit()
     return fid
 
 
-def is_stored(conn, app_name: str) -> bool:
-    """Return True if a failure with this app_name is already stored."""
+def attempt_has_failure(conn, ids: Ids, run) -> bool:
+    """Return True if a failure of this attempt is already stored."""
     with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM failures WHERE app_name = %s", (app_name,))
+        cur.execute("""SELECT 1 FROM failures f JOIN attempt a ON a.attempt_id = f.attempt_id
+                       WHERE a.job_run_id = %s AND a.generation = %s AND a.try_number = %s""",
+                    (ids.job_run_id, run.generation, run.attempt))
         return cur.fetchone() is not None
 
 
-def previous_attempt(conn, run) -> dict | None:
+def previous_attempt(conn, ids: Ids, run) -> dict | None:
     """Return the cause and suggestion of the previous attempt in the same run.
 
     Scoped to this run on purpose. Looking at the job's whole history would stop the
@@ -96,10 +321,11 @@ def previous_attempt(conn, run) -> dict | None:
     if run.attempt <= 1:
         return None
     with conn.cursor() as cur:
-        cur.execute("""SELECT error_code, suggest_path, suggest_to, failure_id FROM failures
-                       WHERE job_name = %s AND run_key = %s AND attempt = %s
-                       ORDER BY collected_at DESC LIMIT 1""",
-                    (run.job, run.run_key, run.attempt - 1))
+        cur.execute("""SELECT f.error_code, f.suggest_path, f.suggest_to, f.failure_id
+                       FROM failures f JOIN attempt a ON a.attempt_id = f.attempt_id
+                       WHERE a.job_run_id = %s AND a.generation = %s AND a.try_number = %s
+                       ORDER BY f.collected_at DESC LIMIT 1""",
+                    (ids.job_run_id, run.generation, run.attempt - 1))
         row = cur.fetchone()
     if not row:
         return None
@@ -107,25 +333,16 @@ def previous_attempt(conn, run) -> dict | None:
             "failure_id": row[3]}
 
 
-def record_decision(conn, app_name: str, decision: str, reason: str) -> None:
-    """Write what judge() did with a stored failure: the action taken, or 'escalate'.
-
-    Kept apart from the rule's own action (failures.action): a stop condition turns a
-    retry or an adjustment into an escalation, and both facts are worth keeping.
-    """
-    with conn.cursor() as cur:
-        cur.execute("UPDATE failures SET decision = %s, decision_reason = %s "
-                    "WHERE app_name = %s", (decision, reason, app_name))
-    conn.commit()
-
-
-def asis_retries(conn, run) -> int:
+def asis_retries(conn, ids: Ids, run) -> int:
     """Return how many earlier attempts of this run were re-run without any change."""
     with conn.cursor() as cur:
-        cur.execute("""SELECT count(*) FROM failures
-                       WHERE job_name = %s AND run_key = %s AND attempt < %s
-                         AND decision IN ('retry', 'retry_after')""",
-                    (run.job, run.run_key, run.attempt))
+        cur.execute("""SELECT count(*)
+                       FROM decision d
+                       JOIN failures f ON f.failure_id = d.failure_id
+                       JOIN attempt  a ON a.attempt_id = f.attempt_id
+                       WHERE a.job_run_id = %s AND a.generation = %s AND a.try_number < %s
+                         AND d.action IN ('retry', 'retry_after')""",
+                    (ids.job_run_id, run.generation, run.attempt))
         return cur.fetchone()[0]
 
 
@@ -138,127 +355,447 @@ def stored_failures(conn) -> list[dict]:
         return [dict(r) for r in cur.fetchall()]
 
 
-def update_classification(conn, failure_id: int, cls: dict, sug: dict) -> None:
-    """Write a re-classification back to a stored failure."""
+def update_classification(conn, failure_id: int, cls: dict, sug: dict,
+                          classifier_ver: str | None = None) -> None:
+    """Write a re-classification back to a stored failure, with the classifier version.
+
+    Candidates and the decision keep what they were made on (decision.error_code).
+    """
     with conn.cursor() as cur:
         cur.execute("""UPDATE failures SET error_code=%s, failure_mode=%s,
                        error_class=%s, error_text=%s,
                        evidence=%s, rule_id=%s, suggest_path=%s, suggest_from=%s,
-                       suggest_to=%s, no_suggest_reason=%s, action=%s, delay_s=%s
+                       suggest_to=%s, no_suggest_reason=%s, action=%s, delay_s=%s,
+                       classifier_ver=%s
                        WHERE failure_id=%s""",
                     (cls["error_code"], cls["failure_mode"],
                      cls.get("error_class"), cls.get("error_text"), cls["evidence"],
                      sug.get("rule_id"), sug.get("suggest_path"),
                      sug.get("suggest_from"), sug.get("suggest_to"),
                      sug.get("no_suggest_reason"), sug.get("action"), sug.get("delay_s"),
-                     failure_id))
+                     classifier_ver, failure_id))
     conn.commit()
 
 
 # ---------------------------------------------------------------- overrides
 
-def read_overrides(conn, job: str, run_key: str) -> list[dict]:
+def read_overrides(conn, ids: Ids) -> list[dict]:
     """Return the settings an attempt of this run should apply, one per target_path.
 
     Two kinds of row apply: verified ones (an earlier run of the job succeeded with
-    them) and the ones this run's own judgments wrote. For one target_path this run's
+    them) and the ones this run's own decisions wrote. For one target_path this run's
     row wins, then the most recently verified.
 
     A pending row from another run is never applied: that run stopped or failed, so
-    its value was not shown to work.
+    its value was not shown to work. `own` says the row is this run's.
     """
     with conn.cursor() as cur:
         cur.execute("""
             SELECT DISTINCT ON (target_path)
-                   target_path, value, from_failure_id, run_key, succeeded_at
+                   target_path, value, from_failure_id, job_run_id, succeeded_at, decision_id
             FROM job_overrides
-            WHERE job_name = %s AND (run_key = %s OR succeeded_at IS NOT NULL)
-            ORDER BY target_path, (run_key = %s) DESC, succeeded_at DESC NULLS LAST""",
-                    (job, run_key, run_key))
+            WHERE job_id = %s AND (job_run_id = %s OR succeeded_at IS NOT NULL)
+            ORDER BY target_path, (job_run_id = %s) DESC, succeeded_at DESC NULLS LAST""",
+                    (ids.job_id, ids.job_run_id, ids.job_run_id))
         rows = cur.fetchall()
     return [{"target_path": r[0], "value": r[1], "from_failure_id": r[2],
-             "run_key": r[3], "succeeded_at": r[4]} for r in rows]
+             "own": r[3] == ids.job_run_id, "succeeded_at": r[4], "decision_id": r[5]}
+            for r in rows]
 
 
-def write_override(conn, job: str, run_key: str, path: str, value: str,
-                   failure_id: int | None) -> None:
-    """Record one changed setting for the later attempts of this run.
-
-    Settings accumulate: a second lever adds a row and the first one stays. Moving the
-    same lever another step updates this run's row for it.
-    """
-    with conn.cursor() as cur:
-        cur.execute("""
-            INSERT INTO job_overrides (job_name, target_path, run_key, value, from_failure_id)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (job_name, target_path, run_key) DO UPDATE
-              SET value = EXCLUDED.value, from_failure_id = EXCLUDED.from_failure_id,
-                  created_at = now(), succeeded_at = NULL""",
-                    (job, path, run_key, value, failure_id))
-    conn.commit()
-
-
-def mark_overrides_succeeded(conn, job: str, run_key: str) -> int:
+def mark_overrides_succeeded(conn, ids: Ids) -> int:
     """Mark this run's overrides as verified: the run succeeded with them.
 
     Verified rows are kept, not deleted: removing them would make the next scheduled
     run fail the same way. They stay until a human folds the values into the job.
 
+    A setting that came from a model's decision is not verified by a success alone: it
+    stays with its own run until a person has reviewed it (reviewed_at).
+
     Returns:
         How many overrides were verified.
     """
     with conn.cursor() as cur:
-        cur.execute("UPDATE job_overrides SET succeeded_at = now() "
-                    "WHERE job_name = %s AND run_key = %s AND succeeded_at IS NULL",
-                    (job, run_key))
+        cur.execute("""
+            UPDATE job_overrides o SET succeeded_at = now()
+            WHERE o.job_id = %s AND o.job_run_id = %s AND o.succeeded_at IS NULL
+              AND (o.reviewed_at IS NOT NULL OR o.decision_id IS NULL
+                   OR EXISTS (SELECT 1 FROM decision d WHERE d.decision_id = o.decision_id
+                                AND d.decided_by = 'rule'))""",
+                    (ids.job_id, ids.job_run_id))
         n = cur.rowcount
     conn.commit()
     return n
 
 
-# ---------------------------------------------------------------- runs
+# ---------------------------------------------------------------- candidates, judgments
 
-def start_run(conn, run, run_id: str, applied: dict | None,
-              parent_failure_id: int | None) -> None:
-    """Record what an attempt ran with. The outcome is filled in by record_run.
+def store_candidates(conn, failure_id: int, cands: list[dict]) -> list[dict]:
+    """Store a failure's candidates and return them with their ids, in position order.
+
+    A candidate is never changed: on a repeated call the stored rows are returned.
+    """
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        for c in cands:
+            cur.execute("""
+                INSERT INTO candidate (failure_id, candidate_key, kind, target_path, from_value,
+                                       to_value, delay_s, rule_id, rule_snapshot, position,
+                                       eligible, ineligible_reason)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (failure_id, candidate_key) DO NOTHING""",
+                        (failure_id, c["candidate_key"], c["kind"], c.get("target_path"),
+                         c.get("from_value"), c.get("to_value"), c.get("delay_s"),
+                         c.get("rule_id"), _json(c.get("rule_snapshot") or {}),
+                         c["position"], c["eligible"], c.get("ineligible_reason")))
+        cur.execute("""SELECT candidate_id, candidate_key, kind, target_path, from_value,
+                              to_value, delay_s, rule_id, position, eligible, ineligible_reason
+                       FROM candidate WHERE failure_id = %s ORDER BY position""", (failure_id,))
+        rows = [dict(r) for r in cur.fetchall()]
+    conn.commit()
+    return rows
+
+
+def get_judgment(conn, candidate_id: int, judge: str, judge_version: str,
+                 prompt_version: str) -> dict | None:
+    """Return the stored answer of one judge about one candidate, or None."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT status, score FROM judgment
+                       WHERE candidate_id = %s AND judge = %s AND judge_version = %s
+                         AND prompt_version = %s""",
+                    (candidate_id, judge, judge_version, prompt_version))
+        row = cur.fetchone()
+    conn.commit()
+    return {"status": row[0], "score": row[1]} if row else None
+
+
+def store_judgment(conn, candidate_id: int, j: dict) -> None:
+    """Store one judge's answer under its unique key; a second answer is dropped."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO judgment (candidate_id, judge, judge_version, prompt_version, policy_id,
+                                  score, status, context, context_as_of, input_tokens,
+                                  output_tokens, latency_ms)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (candidate_id, judge, judge_version, prompt_version) DO NOTHING""",
+                    (candidate_id, j["judge"], j["judge_version"], j["prompt_version"],
+                     j.get("policy_id"), j.get("score"), j["status"], _json(j.get("context")),
+                     j["context_as_of"], j.get("input_tokens"), j.get("output_tokens"),
+                     j.get("latency_ms")))
+    conn.commit()
+
+
+def active_policy(conn, error_code: str) -> dict | None:
+    """Return the active cascade policy for an error type: its own, else the one for 'all'."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT policy_id, mode, t_reject, t_accept FROM cascade_policy
+                       WHERE active AND scope IN (%s, 'all')
+                       ORDER BY (scope = 'all') LIMIT 1""", (error_code,))
+        row = cur.fetchone()
+    conn.commit()
+    if not row:
+        return None
+    return {"policy_id": row[0], "mode": row[1], "t_reject": row[2], "t_accept": row[3]}
+
+
+def error_provenance(conn, error_code: str) -> str | None:
+    """Return 'reproduced' or 'by_name' for an error type, or None if it is not registered."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT provenance FROM error_types WHERE error_code = %s", (error_code,))
+        row = cur.fetchone()
+    conn.commit()
+    return row[0] if row else None
+
+
+def history_counts(conn, job_id: int, error_code: str, as_of, days: int = 30,
+                   env: str | None = None) -> dict:
+    """Count what followed each action for this job and error type, as known at as_of.
+
+    Only final results are counted, one per run, and only those observed by as_of.
+
+    Returns:
+        {action: {status: runs}} for the statuses succeeded, failed_same, failed_other.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT d.action, o.status, count(DISTINCT f.job_run_id)
+            FROM decision d
+            JOIN outcome  o ON o.decision_id = d.decision_id
+            JOIN failures f ON f.failure_id = d.failure_id
+            WHERE f.job_id = %s AND d.error_code = %s
+              AND o.status IN ('succeeded', 'failed_same', 'failed_other')
+              AND o.observed_at <= %s
+              AND d.decided_at > %s::timestamptz - make_interval(days => %s)
+              AND (%s::text IS NULL OR o.env = %s)
+            GROUP BY 1, 2""", (job_id, error_code, as_of, as_of, days, env, env))
+        out: dict = {}
+        for action, status, n in cur.fetchall():
+            out.setdefault(action, {})[status] = n
+    conn.commit()
+    return out
+
+
+# ---------------------------------------------------------------- decisions
+
+def get_decision(conn, failure_id: int) -> dict | None:
+    """Return the decision made for a failure, or None if it was never decided."""
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT d.decision_id, d.action, d.reason, d.error_code, d.decided_by, d.mode,
+                   c.target_path, c.to_value, c.delay_s,
+                   (SELECT max(m.incident_id) FROM incident_member m
+                    WHERE m.failure_id = d.failure_id) AS incident_id
+            FROM decision d LEFT JOIN candidate c ON c.candidate_id = d.candidate_id
+            WHERE d.failure_id = %s""", (failure_id,))
+        row = cur.fetchone()
+    conn.commit()
+    return dict(row) if row else None
+
+
+def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
+    """Record the decision for a failure, with everything that must agree with it.
+
+    One short transaction: the decision, its outcome row ('pending', or 'not_run' for
+    escalate), the override an adjust adds, and the failed attempt's end state. A
+    decision is never updated. If the failure already has one (another call decided
+    first), nothing is written and that decision is returned.
 
     Args:
-        run: the attempt's RunIdentity.
-        run_id: unique id of the attempt; for Spark, the SparkApplication name.
-        applied: the override settings it was submitted with.
-        parent_failure_id: the failure this attempt responds to, i.e. the one whose
-            judgment produced the newest setting it applies.
+        d: action, reason, decided_by, mode, policy_id, candidate_id, suggestion_id,
+            error_code, failure_mode, classifier_ver; `override` as (path, value) for an
+            adjust; delay_s; observe_window_s; env; `usage` as (state, duration_s,
+            core_hours) of the failed attempt.
+
+    Returns:
+        (the decision as get_decision() returns it, True if this call made it).
     """
     with conn.cursor() as cur:
         cur.execute("""
-            INSERT INTO runs (run_id, job_name, app_name, applied_overrides, run_key,
-                              attempt, parent_failure_id, state, submitted_by,
-                              job_type, job_kind)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,'SUBMITTED',%s,%s,%s)
-            ON CONFLICT (run_id) DO UPDATE
-              SET applied_overrides = EXCLUDED.applied_overrides,
-                  run_key = EXCLUDED.run_key, attempt = EXCLUDED.attempt,
-                  parent_failure_id = EXCLUDED.parent_failure_id""",
-                    (run_id, run.job, run_id, _json(applied), run.run_key, run.attempt,
-                     parent_failure_id, run.scheduler, run.job_type, run.job_kind))
-    conn.commit()
-
-
-def record_run(conn, run, run_id: str, state: str, duration_s: float | None,
-               core_hours: float | None) -> None:
-    """Fill in an attempt's outcome: state, duration and core-hours.
-
-    What it was submitted with (applied_overrides, parent_failure_id) is start_run's
-    to write and is left alone here.
-    """
-    with conn.cursor() as cur:
-        cur.execute("""
-            INSERT INTO runs (run_id, job_name, app_name, run_key, attempt, state,
-                              duration_s, core_hours, submitted_by, job_type, job_kind)
+            INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
+                                  reason, suggestion_id, error_code, failure_mode, classifier_ver)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-            ON CONFLICT (run_id) DO UPDATE
-              SET state = EXCLUDED.state, duration_s = EXCLUDED.duration_s,
-                  core_hours = EXCLUDED.core_hours""",
-                    (run_id, run.job, run_id, run.run_key, run.attempt, state,
-                     duration_s, core_hours, run.scheduler, run.job_type, run.job_kind))
+            ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
+                    (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
+                     d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
+                     d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
+                     d.get("classifier_ver")))
+        row = cur.fetchone()
+        if row is None:
+            conn.rollback()
+            return get_decision(conn, failure_id), False
+        decision_id = row[0]
+        if d["action"] == "escalate":
+            cur.execute("INSERT INTO outcome (decision_id, status, env) VALUES (%s,'not_run',%s)",
+                        (decision_id, d.get("env", config.ENV)))
+        else:
+            cur.execute("""INSERT INTO outcome (decision_id, status, observe_until, env)
+                           VALUES (%s, 'pending', now() + make_interval(secs => %s), %s)""",
+                        (decision_id, (d.get("delay_s") or 0) + d.get("observe_window_s", 0),
+                         d.get("env", config.ENV)))
+        if d.get("override"):
+            path, value = d["override"]
+            cur.execute("""
+                INSERT INTO job_overrides (job_name, run_key, job_id, job_run_id, target_path,
+                                           value, from_failure_id, decision_id)
+                SELECT f.job_name, f.run_key, f.job_id, f.job_run_id, %s, %s, f.failure_id, %s
+                FROM failures f WHERE f.failure_id = %s
+                ON CONFLICT (job_id, target_path, job_run_id) DO UPDATE
+                  SET value = EXCLUDED.value, from_failure_id = EXCLUDED.from_failure_id,
+                      decision_id = EXCLUDED.decision_id, created_at = now(),
+                      succeeded_at = NULL, reviewed_by = NULL, reviewed_at = NULL""",
+                        (path, value, decision_id, failure_id))
+        # The pre-ontology columns stay filled: `make failures` and the human work queue
+        # (WHERE decision = 'escalate') read them.
+        cur.execute("UPDATE failures SET decision = %s, decision_reason = %s WHERE failure_id = %s",
+                    (d["action"], d["reason"], failure_id))
+        if d.get("usage"):
+            state, duration_s, core_hours = d["usage"]
+            cur.execute("""UPDATE attempt a
+                           SET state = %s, duration_s = %s, core_hours = %s,
+                               ended_at = COALESCE(f.failed_at, a.ended_at, now())
+                           FROM failures f
+                           WHERE f.failure_id = %s AND a.attempt_id = f.attempt_id""",
+                        (state, duration_s, core_hours, failure_id))
     conn.commit()
+    return get_decision(conn, failure_id), True
+
+
+# ---------------------------------------------------------------- write targets
+
+def rerun_safety(conn, job_id: int, at) -> dict:
+    """Return whether a job's outputs are declared and whether a re-run is safe, as of `at`.
+
+    A job is re-run safe only if it has declared outputs and every one says 'yes'. One
+    'no' makes it 'no'. Anything else, an undeclared job included, is 'unknown'.
+
+    Returns:
+        {"declared": bool, "rerun_safe": 'yes' | 'no' | 'unknown'}
+    """
+    with conn.cursor() as cur:
+        cur.execute("""SELECT count(*), count(*) FILTER (WHERE rerun_safe = 'yes'),
+                              count(*) FILTER (WHERE rerun_safe = 'no')
+                       FROM job_output
+                       WHERE job_id = %s AND valid_from <= %s
+                         AND (valid_to IS NULL OR valid_to > %s)""", (job_id, at, at))
+        n, yes, no = cur.fetchone()
+    conn.commit()
+    safe = "no" if no else "yes" if n and yes == n else "unknown"
+    return {"declared": n > 0, "rerun_safe": safe}
+
+
+def sync_outputs(conn, declared: list[dict]) -> dict:
+    """Make job_output match a hand-written declaration (source 'declared').
+
+    The declaration is the whole truth: an output that is no longer listed, or whose
+    properties changed, is closed (valid_to) and never deleted, so a past judgment can
+    still be read against what was declared then.
+
+    Args:
+        declared: one dict per job: scheduler, workflow_id, task_id, job (the label), and
+            outputs: [{kind, identifier, write_mode, rerun_safe, commit_check}].
+
+    Returns:
+        {"opened": n, "closed": n, "kept": n}
+    """
+    stats = {"opened": 0, "closed": 0, "kept": 0}
+    want: dict[tuple[int, int], tuple] = {}
+    with conn.cursor() as cur:
+        for j in declared:
+            job_id = _job_id(cur, j["scheduler"], j.get("workflow_id") or "", j["task_id"],
+                             j.get("job") or j["task_id"], j.get("job_type", "spark"),
+                             j.get("job_kind", "batch"))
+            for o in j.get("outputs") or []:
+                cur.execute("""INSERT INTO dataset (kind, identifier) VALUES (%s,%s)
+                               ON CONFLICT (kind, identifier) DO UPDATE SET kind = EXCLUDED.kind
+                               RETURNING dataset_id""", (o["kind"], o["identifier"]))
+                want[(job_id, cur.fetchone()[0])] = (
+                    o.get("write_mode") or "unknown", o.get("rerun_safe") or "unknown",
+                    o.get("commit_check"))
+        cur.execute("""SELECT job_id, dataset_id, valid_from, write_mode, rerun_safe, commit_check
+                       FROM job_output WHERE source = 'declared' AND valid_to IS NULL""")
+        for job_id, dataset_id, valid_from, *props in cur.fetchall():
+            if want.get((job_id, dataset_id)) == tuple(props):
+                del want[(job_id, dataset_id)]
+                stats["kept"] += 1
+                continue
+            cur.execute("""UPDATE job_output SET valid_to = now()
+                           WHERE job_id = %s AND dataset_id = %s AND source = 'declared'
+                             AND valid_from = %s""", (job_id, dataset_id, valid_from))
+            stats["closed"] += 1
+        for (job_id, dataset_id), (mode, safe, check) in want.items():
+            cur.execute("""INSERT INTO job_output (job_id, dataset_id, valid_from, source,
+                                                   write_mode, rerun_safe, commit_check)
+                           VALUES (%s,%s, now(), 'declared', %s,%s,%s)""",
+                        (job_id, dataset_id, mode, safe, check))
+            stats["opened"] += 1
+    conn.commit()
+    return stats
+
+
+# ---------------------------------------------------------------- incidents
+
+def group_commit_conflict(conn, failure_id: int, as_of, window_s: int) -> dict:
+    """Group a commit_conflict failure with earlier ones on the same declared write target.
+
+    Looks only at the past: failures of *other* jobs that write a dataset this job
+    writes, that failed with commit_conflict inside the window before this failure, and
+    that had been collected by as_of (the Q1 query of docs/ontology.md). If there are
+    any, they and this failure become members of one suspected incident per dataset:
+    the open one an earlier member already belongs to, else a new one.
+
+    The group is a guess. Its confidence is 1 - 1/members, a placeholder that only says
+    more members make a coincidence less likely.
+
+    Returns:
+        {"declared": this job has declared write targets, "others": earlier failures
+         found, "writers": distinct other jobs, "incident_id": the incident or None,
+         "members": its size, "confidence": its confidence, "alert": True if this call
+         is the one that should send the group's single alert}
+    """
+    out = {"declared": False, "others": 0, "writers": 0, "incident_id": None,
+           "members": 0, "confidence": None, "alert": False}
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT count(*) FROM failures f
+            JOIN job_output w ON w.job_id = f.job_id
+             AND w.valid_from <= COALESCE(f.failed_at, f.collected_at)
+             AND (w.valid_to IS NULL OR w.valid_to > COALESCE(f.failed_at, f.collected_at))
+            WHERE f.failure_id = %s""", (failure_id,))
+        out["declared"] = cur.fetchone()[0] > 0
+        cur.execute("""
+            SELECT o.failure_id, o.job_id, w1.dataset_id, COALESCE(o.failed_at, o.collected_at)
+            FROM failures f
+            JOIN job_output w1 ON w1.job_id = f.job_id
+                              AND w1.valid_from <= COALESCE(f.failed_at, f.collected_at)
+                              AND (w1.valid_to IS NULL
+                                   OR w1.valid_to > COALESCE(f.failed_at, f.collected_at))
+            JOIN job_output w2 ON w2.dataset_id = w1.dataset_id AND w2.job_id <> f.job_id
+            JOIN failures o    ON o.job_id = w2.job_id
+                              AND o.failure_id <> f.failure_id
+                              AND o.error_code = 'commit_conflict'
+                              AND COALESCE(o.failed_at, o.collected_at)
+                                  >  COALESCE(f.failed_at, f.collected_at) - make_interval(secs => %s)
+                              AND COALESCE(o.failed_at, o.collected_at)
+                                  <= COALESCE(f.failed_at, f.collected_at)     -- the past only
+                              AND o.collected_at <= %s                         -- had arrived
+                              AND w2.valid_from <= COALESCE(o.failed_at, o.collected_at)
+                              AND (w2.valid_to IS NULL
+                                   OR w2.valid_to > COALESCE(o.failed_at, o.collected_at))
+            WHERE f.failure_id = %s AND f.error_code = 'commit_conflict'
+            ORDER BY w1.dataset_id, 4""", (window_s, as_of, failure_id))
+        found = cur.fetchall()
+        if not found:
+            conn.commit()
+            return out
+        out["others"] = len({r[0] for r in found})
+        out["writers"] = len({r[1] for r in found})
+        by_dataset: dict[int, list] = {}
+        for fid, _job, dataset_id, at in found:
+            by_dataset.setdefault(dataset_id, []).append((fid, at))
+        for dataset_id, earlier in by_dataset.items():
+            # Two writers judged at the same moment must not open two incidents.
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)",
+                        (_INCIDENT_LOCK, dataset_id % 2**31))
+            members = [fid for fid, _ in earlier] + [failure_id]
+            cur.execute("""
+                SELECT i.incident_id FROM incident i
+                WHERE i.dataset_id = %s AND i.error_code = 'commit_conflict'
+                  AND i.closed_at IS NULL AND i.status IN ('suspected', 'confirmed')
+                  AND EXISTS (SELECT 1 FROM incident_member m
+                              WHERE m.incident_id = i.incident_id AND m.failure_id = ANY(%s))
+                ORDER BY i.incident_id DESC LIMIT 1""", (dataset_id, members))
+            row = cur.fetchone()
+            if row:
+                incident_id = row[0]
+            else:
+                cur.execute("""INSERT INTO incident (error_code, dataset_id, status, opened_at)
+                               VALUES ('commit_conflict', %s, 'suspected', %s)
+                               RETURNING incident_id""", (dataset_id, earlier[0][1]))
+                incident_id = cur.fetchone()[0]
+            cur.execute("SELECT count(*) FROM incident_member WHERE incident_id = %s",
+                        (incident_id,))
+            before = cur.fetchone()[0]
+            for fid in members:
+                cur.execute("""INSERT INTO incident_member (incident_id, failure_id, method)
+                               VALUES (%s,%s,'rule') ON CONFLICT DO NOTHING""",
+                            (incident_id, fid))
+            cur.execute("SELECT count(*) FROM incident_member WHERE incident_id = %s",
+                        (incident_id,))
+            size = cur.fetchone()[0]
+            confidence = round(1 - 1 / size, 3)
+            cur.execute("UPDATE incident SET confidence = %s WHERE incident_id = %s",
+                        (confidence, incident_id))
+            if size > before:
+                cur.execute("""UPDATE incident_member SET confidence = %s
+                               WHERE incident_id = %s AND confidence IS NULL""",
+                            (confidence, incident_id))
+            cur.execute("""UPDATE incident SET alerted_at = now()
+                           WHERE incident_id = %s AND alerted_at IS NULL
+                           RETURNING incident_id""", (incident_id,))
+            first = cur.fetchone() is not None
+            if out["incident_id"] is None:
+                out.update(incident_id=incident_id, members=size, confidence=confidence,
+                           alert=first)
+            else:
+                out["alert"] = out["alert"] or first
+    conn.commit()
+    return out

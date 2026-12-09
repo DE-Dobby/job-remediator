@@ -36,7 +36,7 @@ class RemediatedSparkJob(SparkKubernetesOperator):
 
     def execute(self, context):
         """Pick up unjudged attempts, merge the overrides, then submit."""
-        run = run_identity(self.job, context)
+        run = run_identity(self.job, context, workflow_id=self.dag_id, task_id=self.task_id)
         try:
             settings = core.overrides_for(run, log=self.log.info)
         except Exception:

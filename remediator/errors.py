@@ -8,3 +8,8 @@ class RemediatorError(Exception):
 
 class JobNotFound(RemediatorError):
     """The failed job's record (for Spark, the SparkApplication) does not exist."""
+
+
+class NoRunIdentity(RemediatorError):
+    """The scheduler gave no run id for the attempt, so it cannot be judged: it would
+    share history and overrides with every other attempt like it."""

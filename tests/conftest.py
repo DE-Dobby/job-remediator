@@ -69,3 +69,403 @@ def ruleset():
         return (data["retryable"].get(error_code),
                 [r for r in data["rules"] if r["error_code"] == error_code])
     return lookup
+
+
+# ---------------------------------------------------------------- the flow without a database
+
+import datetime  # noqa: E402
+
+from remediator import core, jev, jobtypes, ledger, rules  # noqa: E402
+from remediator.jobtypes.spark import JOB_TYPE as SPARK  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_live_jev(monkeypatch):
+    """No test may reach Jev: the key is removed, and a client can only be a fake that
+    a test passes in."""
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.setattr(jev.urllib.request, "urlopen",
+                        lambda *a, **k: pytest.fail("a test tried to call Jev over the network"))
+
+
+def _ts(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
+
+
+class FakeLedger:
+    """An in-memory stand-in for ledger.py with the same semantics: identity by external
+    ids, one decision per failure, outcomes, overrides, candidates, judgments, declared
+    outputs and incident grouping. The SQL itself is covered by test_ledger_db.py."""
+
+    Ids = ledger.Ids
+    unit_of = staticmethod(ledger.unit_of)
+
+    def __init__(self, provenance=None):
+        self.jobs, self.job_runs, self.attempts = {}, {}, {}
+        self.failures, self.decisions, self.outcomes = [], [], {}
+        self.overrides, self.candidates, self.judgments = [], [], []
+        self.outputs, self.incidents = {}, []
+        self.policy = {"policy_id": 1, "mode": "shadow", "t_reject": None, "t_accept": None}
+        self.provenance = provenance or {}
+        self.clock = 0
+
+    def connect(self):
+        return self
+
+    def close(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    # --- identity and attempts
+    def ensure_run(self, conn, run):
+        if not run.identified:
+            raise ValueError("a run without an external run id has no identity")
+        job_id = self.jobs.setdefault(
+            (run.scheduler, run.workflow_id, run.task_id or run.job), len(self.jobs) + 1)
+        return ledger.Ids(job_id, self.job_runs.setdefault(
+            (job_id, run.run_key, run.map_index), len(self.job_runs) + 1))
+
+    def _attempt(self, ids, run):
+        return self.attempts.setdefault(
+            (ids.job_run_id, run.attempt, run.generation),
+            {"run": run, "decision_id": None, "settings": None, "state": None, "unit": {},
+             "core_hours": None})
+
+    def attempt_of(self, job, run_key, n):
+        """Test helper: the attempt row of a job label, run key and try number."""
+        return next(a for a in self.attempts.values()
+                    if (a["run"].job, a["run"].run_key, a["run"].attempt) == (job, run_key, n))
+
+    def begin_attempt(self, conn, ids, run, settings):
+        a = self._attempt(ids, run)
+        if a["decision_id"] is None:
+            taken = {x["decision_id"] for x in self.attempts.values()}
+            waiting = [d for d in self.decisions
+                       if d["ids"].job_run_id == ids.job_run_id
+                       and d["run"].generation == run.generation
+                       and d["run"].attempt < run.attempt and d["action"] != "escalate"
+                       and d["decision_id"] not in taken]
+            if waiting:
+                a["decision_id"] = max(
+                    waiting, key=lambda d: (d["run"].attempt, d["decision_id"]))["decision_id"]
+        if a["settings"] is None:
+            a["settings"] = dict(settings or {})
+        a["state"] = a["state"] or "SUBMITTED"
+        return a["decision_id"]
+
+    def _observe(self, decision_id, status):
+        if decision_id and self.outcomes.get(decision_id) == "pending":
+            self.outcomes[decision_id] = status
+
+    def finish_attempt(self, conn, ids, run, unit, state, duration_s=None, core_hours=None,
+                       settings=None):
+        a = self._attempt(ids, run)
+        if a["settings"] is None and settings is not None:
+            a["settings"] = dict(settings)
+        a["unit"].update({k: v for k, v in (unit or {}).items() if v is not None})
+        a["state"] = state
+        if core_hours is not None:
+            a["core_hours"] = core_hours
+        if state == "COMPLETED":
+            self._observe(a["decision_id"], "succeeded")
+
+    # --- failures
+    def store_failure(self, conn, ev, cls, sug, run=None, ids=None, details=None,
+                      job_type="spark", signals=None, classifier_ver=None):
+        unit = ledger.unit_of(ev)
+        a = None
+        if ids:
+            a = self._attempt(ids, run)
+            a["unit"].update(name=ev["app_name"], uid=unit[2])
+            a["state"] = ev["state"]
+        f = next((f for f in self.failures if f["unit"] == unit), None)
+        if f is None:
+            self.clock += 1
+            f = {"failure_id": len(self.failures) + 1, "unit": unit, "app_name": ev["app_name"],
+                 "run": run, "ids": ids, "failed_at": _ts(ev.get("failed_at")),
+                 "collected": self.clock, "signals": signals or [],
+                 "classifier_ver": classifier_ver, **cls, **sug}
+            self.failures.append(f)
+        elif ids and f["run"] is None:
+            f.update(run=run, ids=ids)
+        if a and a["decision_id"]:
+            d = self.decisions[a["decision_id"] - 1]
+            same = (d["error_code"], d["failure_mode"]) == (cls["error_code"], cls["failure_mode"])
+            self._observe(a["decision_id"], "failed_same" if same else "failed_other")
+        return f["failure_id"]
+
+    def _of_run(self, ids, run, attempt):
+        return [f for f in self.failures if f["ids"] and f["ids"].job_run_id == ids.job_run_id
+                and f["run"].generation == run.generation and f["run"].attempt == attempt]
+
+    def attempt_has_failure(self, conn, ids, run):
+        return bool(self._of_run(ids, run, run.attempt))
+
+    def previous_attempt(self, conn, ids, run):
+        for f in reversed(self._of_run(ids, run, run.attempt - 1)):
+            return {"error_code": f["error_code"], "suggest_path": f.get("suggest_path"),
+                    "suggest_to": f.get("suggest_to"), "failure_id": f["failure_id"]}
+        return None
+
+    def asis_retries(self, conn, ids, run):
+        return sum(1 for d in self.decisions
+                   if d["ids"].job_run_id == ids.job_run_id
+                   and d["run"].generation == run.generation and d["run"].attempt < run.attempt
+                   and d["action"] in ("retry", "retry_after"))
+
+    # --- overrides
+    def read_overrides(self, conn, ids):
+        best = {}
+        for o in self.overrides:
+            own = o["job_run_id"] == ids.job_run_id
+            if o["job_id"] != ids.job_id or not (own or o["succeeded_at"]):
+                continue
+            rank = (own, o["succeeded_at"] or 0)
+            if o["target_path"] not in best or rank > best[o["target_path"]][0]:
+                best[o["target_path"]] = (rank, {**o, "own": own})
+        return [o for _, o in best.values()]
+
+    def mark_overrides_succeeded(self, conn, ids):
+        self.clock += 1
+        hit = [o for o in self.overrides
+               if (o["job_id"], o["job_run_id"]) == (ids.job_id, ids.job_run_id)
+               and not o["succeeded_at"]
+               and self.decisions[o["decision_id"] - 1]["decided_by"] == "rule"]
+        for o in hit:
+            o["succeeded_at"] = self.clock
+        return len(hit)
+
+    # --- candidates, judgments, policy
+    def store_candidates(self, conn, failure_id, cands):
+        have = {c["candidate_key"] for c in self.candidates if c["failure_id"] == failure_id}
+        for c in cands:
+            if c["candidate_key"] not in have:
+                self.candidates.append({**c, "failure_id": failure_id,
+                                        "candidate_id": len(self.candidates) + 1})
+        return [dict(c) for c in sorted(self.candidates, key=lambda c: c["position"])
+                if c["failure_id"] == failure_id]
+
+    def _judgment(self, candidate_id, judge, version, prompt):
+        return next((j for j in self.judgments
+                     if (j["candidate_id"], j["judge"], j["judge_version"], j["prompt_version"])
+                     == (candidate_id, judge, version, prompt)), None)
+
+    def get_judgment(self, conn, candidate_id, judge, judge_version, prompt_version):
+        j = self._judgment(candidate_id, judge, judge_version, prompt_version)
+        return {"status": j["status"], "score": j["score"]} if j else None
+
+    def store_judgment(self, conn, candidate_id, j):
+        if not self._judgment(candidate_id, j["judge"], j["judge_version"], j["prompt_version"]):
+            self.judgments.append({**j, "candidate_id": candidate_id})
+
+    def active_policy(self, conn, error_code):
+        return self.policy
+
+    def error_provenance(self, conn, error_code):
+        return self.provenance.get(error_code)
+
+    def history_counts(self, conn, job_id, error_code, as_of, days=30, env=None):
+        out, seen = {}, set()
+        for d in self.decisions:
+            status = self.outcomes[d["decision_id"]]
+            key = (d["action"], status, d["ids"].job_run_id)
+            if (d["ids"].job_id == job_id and d["error_code"] == error_code
+                    and status in ledger.RESULTS and key not in seen):
+                seen.add(key)
+                out.setdefault(d["action"], {}).setdefault(status, 0)
+                out[d["action"]][status] += 1
+        return out
+
+    # --- decisions
+    def get_decision(self, conn, failure_id):
+        d = next((d for d in self.decisions if d["failure_id"] == failure_id), None)
+        if not d:
+            return None
+        c = next((c for c in self.candidates if c["candidate_id"] == d["candidate_id"]), {})
+        member = [i["incident_id"] for i in self.incidents if failure_id in i["members"]]
+        return {"decision_id": d["decision_id"], "action": d["action"], "reason": d["reason"],
+                "error_code": d["error_code"], "decided_by": d["decided_by"], "mode": d["mode"],
+                "target_path": c.get("target_path"), "to_value": c.get("to_value"),
+                "delay_s": c.get("delay_s"), "incident_id": max(member, default=None)}
+
+    def decide(self, conn, failure_id, d):
+        if any(x["failure_id"] == failure_id for x in self.decisions):
+            return self.get_decision(conn, failure_id), False
+        f = self.failures[failure_id - 1]
+        row = {"decision_id": len(self.decisions) + 1, "failure_id": failure_id,
+               "run": f["run"], "ids": f["ids"], "decided_by": d.get("decided_by", "rule"),
+               "mode": d.get("mode", "shadow"), "policy_id": d.get("policy_id"),
+               "candidate_id": d.get("candidate_id"), "suggestion_id": d.get("suggestion_id"),
+               **{k: d.get(k) for k in ("action", "reason", "error_code", "failure_mode",
+                                        "classifier_ver", "env")}}
+        self.decisions.append(row)
+        self.outcomes[row["decision_id"]] = "not_run" if d["action"] == "escalate" else "pending"
+        if d.get("override"):
+            path, value = d["override"]
+            ids = f["ids"]
+            self.overrides = [o for o in self.overrides
+                              if (o["job_id"], o["job_run_id"], o["target_path"])
+                              != (ids.job_id, ids.job_run_id, path)]
+            self.overrides.append({"job_id": ids.job_id, "job_run_id": ids.job_run_id,
+                                   "target_path": path, "value": value,
+                                   "from_failure_id": failure_id,
+                                   "decision_id": row["decision_id"], "succeeded_at": None})
+        f.update(decision=d["action"], decision_reason=d["reason"])
+        if d.get("usage"):
+            a = self._attempt(f["ids"], f["run"])
+            a["state"], _, a["core_hours"] = d["usage"]
+        return self.get_decision(conn, failure_id), True
+
+    # --- declared outputs and incidents
+    def declare(self, run, dataset, rerun_safe="unknown"):
+        """Test helper: declare that the job of `run` writes `dataset`."""
+        self.outputs.setdefault(self.ensure_run(self, run).job_id, {})[dataset] = rerun_safe
+
+    def rerun_safety(self, conn, job_id, at):
+        vals = list(self.outputs.get(job_id, {}).values())
+        safe = ("no" if "no" in vals
+                else "yes" if vals and all(v == "yes" for v in vals) else "unknown")
+        return {"declared": bool(vals), "rerun_safe": safe}
+
+    def group_commit_conflict(self, conn, failure_id, as_of, window_s):
+        f = self.failures[failure_id - 1]
+        mine = self.outputs.get(f["ids"].job_id, {})
+        out = {"declared": bool(mine), "others": 0, "writers": 0, "incident_id": None,
+               "members": 0, "confidence": None, "alert": False}
+        if f["error_code"] != "commit_conflict":
+            return out
+        window = datetime.timedelta(seconds=window_s)
+        earlier = [o for o in self.failures
+                   if o is not f and o["ids"] and o["ids"].job_id != f["ids"].job_id
+                   and o["error_code"] == "commit_conflict"
+                   and set(mine) & set(self.outputs.get(o["ids"].job_id, {}))
+                   and f["failed_at"] - window < o["failed_at"] <= f["failed_at"]]
+        if not earlier:
+            return out
+        ids = [o["failure_id"] for o in earlier] + [failure_id]
+        inc = next((i for i in self.incidents if set(ids) & i["members"]), None)
+        if inc is None:
+            inc = {"incident_id": len(self.incidents) + 1, "members": set(), "alerted": False,
+                   "status": "suspected"}
+            self.incidents.append(inc)
+        inc["members"] |= set(ids)
+        first, inc["alerted"] = not inc["alerted"], True
+        inc["confidence"] = round(1 - 1 / len(inc["members"]), 3)
+        out.update(others=len(earlier), writers=len({o["ids"].job_id for o in earlier}),
+                   incident_id=inc["incident_id"], members=len(inc["members"]),
+                   confidence=inc["confidence"], alert=first)
+        return out
+
+
+class FixtureJobType:
+    """Spark's classification and levers, with evidence served from the fixtures.
+
+    script: attempt number -> fixture name for a failed attempt, or None for success.
+    Each attempt's evidence gets the settings it was submitted with merged in, the way
+    a real resubmission would show them in the next CR.
+    """
+
+    name = "spark"
+    classifier_version = "test"
+    classify = staticmethod(SPARK.classify)
+    current_value = staticmethod(SPARK.current_value)
+    usage = staticmethod(SPARK.usage)
+    signals = staticmethod(SPARK.signals)
+
+    def __init__(self, evidence, script, blocked=None, failed_at=None, mutate=None):
+        self.evidence, self.script, self.submitted = evidence, script, {}
+        self._blocked, self.failed_at, self.mutate = blocked, failed_at, mutate
+
+    def unit_name(self, run):
+        where = f"{run.workflow_id}." if run.workflow_id else ""
+        return f"{where}{run.job}-{run.run_key}-t{run.attempt}"
+
+    def submit(self, run, settings):
+        self.submitted[self.unit_name(run)] = dict(settings)
+
+    def find(self, run):
+        name = self.unit_name(run)
+        return name if name in self.submitted else None
+
+    def collect(self, app_name):
+        attempt = int(app_name.rsplit("-t", 1)[1])
+        fixture = self.script[attempt]
+        ev = self.evidence(fixture or "ansi_error")
+        ev.update(app_name=app_name, run_id=app_name, state="FAILED" if fixture else "COMPLETED")
+        if self.failed_at:
+            ev["failed_at"] = self.failed_at
+        cfg = ev["config"]
+        for path, value in self.submitted[app_name].items():
+            kind, _, key = path.partition(".")
+            if kind in ("conf", "env"):
+                cfg[kind][key] = value
+            else:
+                cfg[f"{kind}_{'overhead' if key == 'memoryOverhead' else key}"] = value
+        if self.mutate:
+            self.mutate(ev)
+        return ev
+
+    def blocked(self, cfg, path, value):
+        return self._blocked(path, value) if self._blocked else None
+
+    def store_details(self, cur, failure_id, ev):
+        pass
+
+
+class FakeJev:
+    """A Jev client that answers from a script and keeps every state it was sent.
+
+    answers: a score, a jev.Answer, an exception to raise, or a function of the state
+    returning one of those.
+    """
+
+    model = "jev-fake"
+
+    def __init__(self, answers=0.7):
+        self.answers, self.states = answers, []
+
+    def score(self, state):
+        self.states.append(copy.deepcopy(state))
+        a = self.answers(state) if callable(self.answers) else self.answers
+        if isinstance(a, Exception):
+            raise a
+        return a if isinstance(a, jev.Answer) else jev.Answer(jev.OK, a, 180, 300, 1)
+
+
+@pytest.fixture
+def world(monkeypatch, evidence, ruleset):
+    """Wire core to a FakeLedger and a FixtureJobType; return a function that plays a run."""
+    data = _load("rules")
+    fake = FakeLedger(provenance=data["provenance"])
+    monkeypatch.setattr(core, "ledger", fake)
+    monkeypatch.setattr(rules, "load", lambda conn, code: ruleset(code))
+    state = {"ledger": fake, "log": []}
+
+    def play(job, run_key, script, blocked=None, jev=None, failed_at=None, mutate=None,
+             **identity):
+        """Run attempts as a scheduler adapter would until success or a stop.
+
+        Returns:
+            (job type, list of settings each attempt was submitted with, last Decision
+            or None if the run succeeded).
+        """
+        jt = FixtureJobType(evidence, script, blocked, failed_at, mutate)
+        monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+        submitted, decision = [], None
+        for attempt in sorted(script):
+            run = core.RunIdentity(job, run_key, attempt, scheduler="test", **identity)
+            settings = core.overrides_for(run, log=state["log"].append)
+            jt.submit(run, settings)
+            submitted.append(settings)
+            ok = script[attempt] is None
+            core.record_attempt(run, settings, ok, log=state["log"].append)
+            if ok:
+                return jt, submitted, None
+            decision = core.judge(run, log=state["log"].append, jev_client=jev)
+            if not decision.retry:
+                break
+        return jt, submitted, decision
+    state["play"] = play
+    return state

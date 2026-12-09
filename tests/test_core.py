@@ -1,16 +1,18 @@
 """The core: stop conditions, and the judge / overrides / record flow.
 
 The flow tests replace the database with an in-memory ledger and the cluster with a
-job type that serves the JSON fixtures, so a whole run (fail, adjust, fail, adjust,
-succeed) is played without either.
+job type that serves the JSON fixtures (both in conftest.py), so a whole run (fail,
+adjust, fail, adjust, succeed) is played without either.
 """
 import dataclasses
 
 import pytest
 
-from remediator import core, jobtypes, rules
+from remediator import core, jobtypes
 from remediator.core import RunIdentity, stop_reason
+from remediator.errors import NoRunIdentity
 from remediator.jobtypes.spark import JOB_TYPE as SPARK
+from tests.conftest import FixtureJobType
 
 HEAP = {"error_code": "heap", "failure_mode": "generic_heap"}
 SUG = {"suggest_path": "executor.memory", "suggest_from": "640m", "suggest_to": "1g"}
@@ -111,9 +113,33 @@ def test_decision_retry_is_false_exactly_for_escalate():
 
 def test_spark_unit_name_is_stable_and_per_attempt():
     run = RunIdentity("udf_oom_killed", "manual__2026-11-20T00:00:00+00:00", 2)
-    assert SPARK.unit_name(run) == "udf-oom-killed-2ff67aee-t2"
+    assert SPARK.unit_name(run) == "udf-oom-killed-a1059976-t2"
     assert SPARK.unit_name(dataclasses.replace(run, attempt=3)).endswith("-t3")
     assert SPARK.unit_name(dataclasses.replace(run, run_key="other")) != SPARK.unit_name(run)
+
+
+def test_spark_unit_name_covers_the_whole_identity():
+    """The same job name in another DAG, deployment, map index or generation must not
+    submit under the same prefix."""
+    run = RunIdentity("load", "r1", 1, scheduler="airflow:a", workflow_id="dag_a", task_id="run")
+    others = [dataclasses.replace(run, **change) for change in (
+        {"workflow_id": "dag_b"}, {"scheduler": "airflow:b"}, {"task_id": "other"},
+        {"map_index": 0}, {"map_index": 1}, {"generation": 1})]
+    assert len({SPARK.unit_name(r) for r in [run, *others]}) == len(others) + 1
+
+
+@pytest.mark.parametrize("key", [None, "", "unknown"])
+def test_a_run_without_an_id_is_not_judged_and_shares_nothing(world, key):
+    run = RunIdentity("skew_agg", key, 1)
+    assert not run.identified
+    lines = []
+    assert core.overrides_for(run, log=lines.append) == {}
+    assert "no run id" in lines[0]
+    core.record_attempt(run, {}, True)
+    with pytest.raises(NoRunIdentity):
+        core.judge(run)
+    led = world["ledger"]
+    assert (led.jobs, led.job_runs, led.attempts, led.failures) == ({}, {}, {}, [])
 
 
 def test_unknown_job_type():
@@ -122,164 +148,6 @@ def test_unknown_job_type():
 
 
 # ---------------------------------------------------------------- the flow
-
-class FakeLedger:
-    """An in-memory stand-in for ledger.py with the same override semantics."""
-
-    def __init__(self):
-        self.failures, self.overrides, self.runs, self.clock = [], [], {}, 0
-
-    def connect(self):
-        return self
-
-    def close(self):
-        pass
-
-    def store_failure(self, conn, ev, cls, sug, run=None, details=None, job_type="spark"):
-        if self.is_stored(conn, ev["app_name"]):
-            return None
-        self.failures.append({"app_name": ev["app_name"], "run": run, **cls, **sug})
-        return len(self.failures)
-
-    def is_stored(self, conn, app_name):
-        return any(f["app_name"] == app_name for f in self.failures)
-
-    def previous_attempt(self, conn, run):
-        for f in reversed(self.failures):
-            r = f["run"]
-            if r and (r.job, r.run_key, r.attempt) == (run.job, run.run_key, run.attempt - 1):
-                return {"error_code": f["error_code"], "suggest_path": f.get("suggest_path"),
-                        "suggest_to": f.get("suggest_to"),
-                        "failure_id": self.failures.index(f) + 1}
-        return None
-
-    def record_decision(self, conn, app_name, decision, reason):
-        for f in self.failures:
-            if f["app_name"] == app_name:
-                f.update(decision=decision, decision_reason=reason)
-
-    def asis_retries(self, conn, run):
-        return sum(1 for f in self.failures
-                   if f["run"] and (f["run"].job, f["run"].run_key) == (run.job, run.run_key)
-                   and f["run"].attempt < run.attempt
-                   and f.get("decision") in ("retry", "retry_after"))
-
-    def read_overrides(self, conn, job, run_key):
-        best = {}
-        for o in self.overrides:
-            if o["job"] != job or not (o["run_key"] == run_key or o["succeeded_at"]):
-                continue
-            rank = (o["run_key"] == run_key, o["succeeded_at"] or 0)
-            if o["target_path"] not in best or rank > best[o["target_path"]][0]:
-                best[o["target_path"]] = (rank, o)
-        return [o for _, o in best.values()]
-
-    def write_override(self, conn, job, run_key, path, value, failure_id):
-        self.overrides = [o for o in self.overrides
-                          if (o["job"], o["run_key"], o["target_path"]) != (job, run_key, path)]
-        self.overrides.append({"job": job, "run_key": run_key, "target_path": path,
-                               "value": value, "from_failure_id": failure_id,
-                               "succeeded_at": None})
-
-    def mark_overrides_succeeded(self, conn, job, run_key):
-        self.clock += 1
-        hit = [o for o in self.overrides
-               if o["job"] == job and o["run_key"] == run_key and not o["succeeded_at"]]
-        for o in hit:
-            o["succeeded_at"] = self.clock
-        return len(hit)
-
-    def start_run(self, conn, run, run_id, applied, parent_failure_id):
-        self.runs.setdefault(run_id, {}).update(
-            run=run, applied=applied, parent=parent_failure_id, state="SUBMITTED")
-
-    def record_run(self, conn, run, run_id, state, duration_s, core_hours):
-        self.runs.setdefault(run_id, {"run": run, "applied": None, "parent": None}).update(
-            state=state, core_hours=core_hours)
-
-
-class FixtureJobType:
-    """Spark's classification and levers, with evidence served from the fixtures.
-
-    script: attempt number -> fixture name for a failed attempt, or None for success.
-    Each attempt's evidence gets the settings it was submitted with merged in, the way
-    a real resubmission would show them in the next CR.
-    """
-
-    name = "spark"
-    classify = staticmethod(SPARK.classify)
-    current_value = staticmethod(SPARK.current_value)
-    usage = staticmethod(SPARK.usage)
-
-    def __init__(self, evidence, script, blocked=None):
-        self.evidence, self.script, self.submitted = evidence, script, {}
-        self._blocked = blocked
-
-    def unit_name(self, run):
-        return f"{run.job}-{run.run_key}-t{run.attempt}"
-
-    def submit(self, run, settings):
-        self.submitted[self.unit_name(run)] = dict(settings)
-
-    def find(self, run):
-        name = self.unit_name(run)
-        return name if name in self.submitted else None
-
-    def collect(self, app_name):
-        attempt = int(app_name.rsplit("-t", 1)[1])
-        fixture = self.script[attempt]
-        ev = self.evidence(fixture or "ansi_error")
-        ev.update(app_name=app_name, run_id=app_name, state="FAILED" if fixture else "COMPLETED")
-        cfg = ev["config"]
-        for path, value in self.submitted[app_name].items():
-            kind, _, key = path.partition(".")
-            if kind in ("conf", "env"):
-                cfg[kind][key] = value
-            else:
-                cfg[f"{kind}_{'overhead' if key == 'memoryOverhead' else key}"] = value
-        return ev
-
-    def blocked(self, cfg, path, value):
-        return self._blocked(path, value) if self._blocked else None
-
-    def store_details(self, cur, failure_id, ev):
-        pass
-
-
-@pytest.fixture
-def world(monkeypatch, evidence, ruleset):
-    """Wire core to a FakeLedger and a FixtureJobType; return a function that plays a run."""
-    fake = FakeLedger()
-    monkeypatch.setattr(core, "ledger", fake)
-    monkeypatch.setattr(rules, "load", lambda conn, code: ruleset(code))
-    state = {"ledger": fake}
-
-    def play(job, run_key, script, blocked=None):
-        """Run attempts as a scheduler adapter would until success or a stop.
-
-        Returns:
-            (job type, list of settings each attempt was submitted with, last Decision
-            or None if the run succeeded).
-        """
-        jt = FixtureJobType(evidence, script, blocked)
-        monkeypatch.setattr(jobtypes, "get", lambda name: jt)
-        submitted, decision = [], None
-        for attempt in sorted(script):
-            run = RunIdentity(job, run_key, attempt, scheduler="test")
-            settings = core.overrides_for(run, log=lambda m: None)
-            jt.submit(run, settings)
-            submitted.append(settings)
-            ok = script[attempt] is None
-            core.record_attempt(run, settings, ok, log=lambda m: None)
-            if ok:
-                return jt, submitted, None
-            decision = core.judge(run, log=lambda m: None)
-            if not decision.retry:
-                break
-        return jt, submitted, decision
-    state["play"] = play
-    return state
-
 
 ARROW = "conf.spark.sql.execution.arrow.maxBytesPerBatch"
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
@@ -296,7 +164,7 @@ def test_same_lever_moves_one_step_per_attempt(world):
 def test_decision_carries_the_one_changed_setting(world):
     _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
     assert d == core.Decision(True, "retrying with the adjustment", "skew_partition", 1,
-                              {PARTITIONS: "200"}, "adjust", None)
+                              {PARTITIONS: "200"}, "adjust", None, decision_id=1)
     assert world["ledger"].failures[0]["decision"] == "adjust"
 
 
@@ -367,12 +235,13 @@ def test_overrides_are_kept_per_job(world):
 
 def test_runs_record_what_they_ran_with_and_the_failure_they_respond_to(world):
     jt, _, _ = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
-    runs = world["ledger"].runs
-    first, second = runs["skew_agg-r1-t1"], runs["skew_agg-r1-t2"]
-    assert (first["state"], first["applied"], first["parent"]) == ("FAILED", None, None)
-    assert (second["state"], second["applied"], second["parent"]) == (
+    led = world["ledger"]
+    first, second = led.attempt_of("skew_agg", "r1", 1), led.attempt_of("skew_agg", "r1", 2)
+    assert (first["state"], first["settings"], first["decision_id"]) == ("FAILED", {}, None)
+    assert (second["state"], second["settings"], second["decision_id"]) == (
         "COMPLETED", {PARTITIONS: "200"}, 1)
     assert second["run"].scheduler == "test" and second["core_hours"] is not None
+    assert second["unit"]["name"] == "skew_agg-r1-t2"
 
 
 def test_no_job_found_stops(world, monkeypatch, evidence):
@@ -405,19 +274,20 @@ def test_transient_failure_is_rerun_as_is(world):
     led = world["ledger"]
     assert led.overrides == []
     assert (led.failures[0]["action"], led.failures[0]["decision"]) == ("retry", "retry")
-    # The second attempt still answers to the failure it re-ran.
-    assert led.runs["orders_daily-r1-t2"]["parent"] == 1
+    # The second attempt still executes the decision that re-ran it.
+    assert led.attempt_of("orders_daily", "r1", 2)["decision_id"] == 1
 
 
 def test_retry_decision(world):
     _, _, d = world["play"]("orders_daily", "r1", {1: "commit_conflict"})
-    assert d == core.Decision(True, "retrying as-is", "commit_conflict", 1, None, "retry", None)
+    assert d == core.Decision(True, "retrying as-is", "commit_conflict", 1, None, "retry", None,
+                              decision_id=1)
 
 
 def test_retry_after_carries_the_rules_delay(world):
     _, _, d = world["play"]("orders_daily", "r1", {1: "path_not_found"})
     assert d == core.Decision(True, "retrying as-is after 600s", "source_missing", 1, None,
-                              "retry_after", 600)
+                              "retry_after", 600, decision_id=1)
 
 
 def test_a_rules_retry_cap_escalates_the_second_time(world):
@@ -449,6 +319,155 @@ def test_escalated_types_are_not_rerun(world, fixture):
 def test_an_as_is_retry_keeps_the_settings_adjusted_before_it(world):
     _, submitted, d = world["play"]("job", "r1", {1: "skew_agg", 2: "commit_conflict", 3: None})
     assert submitted == [{}, {PARTITIONS: "200"}, {PARTITIONS: "200"}] and d is None
-    assert world["ledger"].runs["job-r1-t3"]["parent"] == 2
+    assert world["ledger"].attempt_of("job", "r1", 3)["decision_id"] == 2
     _, submitted, _ = world["play"]("job", "r2", {1: None})
     assert submitted == [{PARTITIONS: "200"}]              # verified by the run that succeeded
+
+
+# ---------------------------------------------------------------- identity in the flow
+
+def test_the_same_job_name_in_two_dags_shares_neither_overrides_nor_history(world):
+    world["play"]("load", "r1", {1: "skew_agg", 2: None}, workflow_id="dag_a", task_id="run")
+    _, submitted, _ = world["play"]("load", "r2", {1: None}, workflow_id="dag_a", task_id="run")
+    assert submitted == [{PARTITIONS: "200"}]              # the same job: verified setting
+    _, submitted, _ = world["play"]("load", "r2", {1: None}, workflow_id="dag_b", task_id="run")
+    assert submitted == [{}]                               # the same name, another job
+    assert len(world["ledger"].jobs) == 2
+
+
+def test_two_map_indexes_of_one_run_are_judged_apart(world):
+    kw = dict(workflow_id="dag_a", task_id="run")
+    _, _, a = world["play"]("load", "r1", {1: "auth_expired"}, map_index=0, **kw)
+    _, _, b = world["play"]("load", "r1", {1: "auth_expired"}, map_index=1, **kw)
+    # auth_expired is re-run once per run; the other map index has its own count.
+    assert (a.action, b.action) == ("retry", "retry")
+    assert len(world["ledger"].job_runs) == 2 and len(world["ledger"].jobs) == 1
+
+
+# ---------------------------------------------------------------- decisions and outcomes
+
+def test_judging_the_same_failure_twice_returns_the_first_decision(world):
+    jt, _, first = world["play"]("skew_agg", "r1", {1: "skew_agg"})
+    led = world["ledger"]
+    before = (len(led.failures), len(led.decisions), len(led.overrides), len(led.candidates))
+    again = core.judge(RunIdentity("skew_agg", "r1", 1, scheduler="test"), log=lambda m: None)
+    assert again == first and again.decision_id == 1
+    assert (len(led.failures), len(led.decisions), len(led.overrides), len(led.candidates)) == before
+
+
+def test_a_decision_lost_to_another_call_returns_that_decision(world, monkeypatch):
+    """Two workers judge one failure; the second finds the first's decision at the insert."""
+    led = world["ledger"]
+    real = led.decide
+
+    def raced(conn, failure_id, d):
+        real(conn, failure_id, {**d, "action": "escalate", "reason": "the other worker",
+                                "override": None})
+        return real(conn, failure_id, d)
+    monkeypatch.setattr(led, "decide", raced)
+    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
+    assert (d.retry, d.action, d.reason, d.applied) == (False, "escalate", "the other worker", None)
+    assert len(led.decisions) == 1 and led.overrides == []
+
+
+def test_outcomes_are_states_separate_from_results(world):
+    led = world["ledger"]
+    world["play"]("a", "r1", {1: "skew_agg", 2: None})                  # adjust, then success
+    world["play"]("b", "r1", {1: "commit_conflict", 2: "commit_conflict", 3: "s3_slowdown"})
+    world["play"]("c", "r1", {1: "ansi_error"})                         # escalated at once
+    by_job = {}
+    for d in led.decisions:
+        by_job.setdefault(d["run"].job, []).append((d["action"], led.outcomes[d["decision_id"]]))
+    assert by_job == {
+        "a": [("adjust", "succeeded")],
+        # the retry met the same error; that retry met another one; the cap then escalated
+        "b": [("retry", "failed_same"), ("retry", "failed_other"), ("escalate", "not_run")],
+        "c": [("escalate", "not_run")]}
+
+
+def test_a_decision_nobody_executed_stays_pending(world):
+    world["play"]("orders_daily", "r1", {1: "commit_conflict"})        # the run ends here
+    led = world["ledger"]
+    assert led.outcomes == {1: "pending"}
+    assert led.history_counts(led, 1, "commit_conflict", None) == {}   # pending is no result
+
+
+def test_the_attempt_records_every_setting_it_ran_with(world):
+    """A second lever: the third attempt's row holds both settings, not only the last."""
+    world["play"]("job", "r1", {1: "skew_agg", 2: "jdbc_single_partition", 3: None})
+    third = world["ledger"].attempt_of("job", "r1", 3)
+    assert third["settings"] == {PARTITIONS: "200", "env.JDBC_NUM_PARTITIONS": "4"}
+    assert third["decision_id"] == 2
+
+
+def test_the_safety_net_stores_but_does_not_decide(world, monkeypatch, evidence):
+    jt = FixtureJobType(evidence, {1: "commit_conflict", 2: None})
+    monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+    jt.submit(RunIdentity("orders", "r1", 1), {})
+    core.overrides_for(RunIdentity("orders", "r1", 2), log=lambda m: None)
+    led = world["ledger"]
+    assert len(led.failures) == 1
+    assert (led.decisions, led.candidates, led.judgments) == ([], [], [])
+    assert led.attempt_of("orders", "r1", 2)["decision_id"] is None    # nothing to execute
+
+
+# ---------------------------------------------------------------- commit_conflict grouping
+
+T0 = "2026-11-20T03:00:00Z"
+T4 = "2026-11-20T03:04:00Z"
+T8 = "2026-11-20T03:08:00Z"
+
+
+def writers(world, *jobs):
+    for job in jobs:
+        world["ledger"].declare(RunIdentity(job, "r1", 1, scheduler="test"), "lake.sales.orders")
+
+
+def test_commit_conflicts_on_one_declared_target_alert_once(world):
+    writers(world, "writer_a", "writer_b", "writer_c")
+    play = world["play"]
+    _, _, a = play("writer_a", "r1", {1: "commit_conflict"}, failed_at=T0)
+    _, _, b = play("writer_b", "r1", {1: "commit_conflict"}, failed_at=T4)
+    _, _, c = play("writer_c", "r1", {1: "commit_conflict"}, failed_at=T8)
+    assert (a.incident_id, a.alert) == (None, True)        # the first has nothing before it
+    assert (b.incident_id, b.alert) == (1, True)           # the group's one alert
+    assert (c.incident_id, c.alert) == (1, False)          # already reported
+    [inc] = world["ledger"].incidents
+    assert (inc["members"], inc["status"], inc["confidence"]) == ({1, 2, 3}, "suspected", 0.667)
+    assert sum("ALERT incident 1" in line for line in world["log"]) == 1
+    # The group changes no decision: every writer is still re-run by its rule.
+    assert [d.action for d in (a, b, c)] == ["retry", "retry", "retry"]
+
+
+def test_no_group_without_a_declared_shared_target(world):
+    writers(world, "writer_a")
+    play = world["play"]
+    play("writer_a", "r1", {1: "commit_conflict"}, failed_at=T0)
+    _, _, b = play("writer_b", "r1", {1: "commit_conflict"}, failed_at=T4)   # not declared
+    assert (b.incident_id, b.alert) == (None, True) and world["ledger"].incidents == []
+
+
+def test_a_failure_outside_the_window_or_in_the_future_is_not_grouped(world):
+    writers(world, "writer_a", "writer_b", "writer_c")
+    play = world["play"]
+    play("writer_a", "r1", {1: "commit_conflict"}, failed_at="2026-11-20T02:49:00Z")   # 11 min before
+    play("writer_c", "r1", {1: "commit_conflict"}, failed_at=T8)                       # after b
+    _, _, b = play("writer_b", "r1", {1: "commit_conflict"}, failed_at=T0)
+    assert b.incident_id is None and world["ledger"].incidents == []
+
+
+def test_other_error_types_are_not_grouped(world):
+    writers(world, "writer_a", "writer_b")
+    play = world["play"]
+    play("writer_a", "r1", {1: "s3_slowdown"}, failed_at=T0)
+    _, _, b = play("writer_b", "r1", {1: "s3_slowdown"}, failed_at=T4)
+    assert b.incident_id is None and world["ledger"].incidents == []
+
+
+def test_a_grouping_error_does_not_stop_the_judgment(world, monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError("database went away")
+    monkeypatch.setattr(world["ledger"], "group_commit_conflict", broken)
+    _, _, d = world["play"]("writer_a", "r1", {1: "commit_conflict"})
+    assert (d.action, d.incident_id) == ("retry", None)
+    assert any("could not group" in line for line in world["log"])

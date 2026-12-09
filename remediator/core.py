@@ -4,9 +4,14 @@ the failure for a human.
 
 A scheduler adapter needs three calls, all keyed by a RunIdentity:
 
-    overrides_for(run)                    before submitting: the settings to apply
+    overrides_for(run)                    before submitting: the settings to apply; it
+                                          also records the attempt and the decision it
+                                          executes
     record_attempt(run, settings, ok)     after the attempt ended
     judge(run) -> Decision                after a failure: what to do next, and why
+
+The rules decide. A model (Jev) only scores the candidates in shadow mode: its answers
+are stored and the decision does not read them (docs/ontology.md).
 
 Nothing here imports a scheduler. What depends on the kind of job (where its record
 is, how to read and classify its evidence) sits behind jobtypes.JobType.
@@ -14,31 +19,53 @@ is, how to read and classify its evidence) sits behind jobtypes.JobType.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 from typing import Callable
 
-from remediator import config, jobtypes, ledger, rules
-from remediator.errors import JobNotFound
+from remediator import candidates, config, jev, jobtypes, ledger, rules, shadow
+from remediator.errors import JobNotFound, NoRunIdentity
 
 
 @dataclasses.dataclass(frozen=True)
 class RunIdentity:
     """One attempt of one scheduled run of a job, in terms any scheduler can fill in.
 
+    The ledger turns the external ids into internal keys: a job is (scheduler,
+    workflow_id, task_id), a run adds (run_key, map_index), an attempt adds (attempt,
+    generation). `job` is only a label.
+
     Attributes:
-        job: stable job name; overrides and history are kept per job.
-        run_key: groups the attempts of one scheduled run (Airflow: the DAG run id).
-        attempt: attempt number within that run, starting at 1.
+        job: job name, a label. Also the task id of a job run by hand.
+        run_key: the scheduler's id of the run (Airflow: the DAG run id). Empty when the
+            scheduler gave none: such an attempt is not judged and reads no overrides.
+        attempt: try number within that run, starting at 1.
         job_type: which jobtypes.JobType handles the job.
         job_kind: 'batch' or 'streaming'. Only batch is handled today.
-        scheduler: who submitted it; stored with the run.
+        scheduler: the scheduler deployment, e.g. 'airflow:prod-a'; 'manual' by hand.
+        workflow_id: the workflow the task belongs to (Airflow: dag_id).
+        task_id: the task within it; defaults to `job`.
+        map_index: index of a mapped task instance, -1 when not mapped.
+        generation: counts restarts of the run, if the scheduler restarts try numbers.
+        interval_start, interval_end: the data interval of the run, if it has one.
     """
 
     job: str
-    run_key: str
+    run_key: str | None
     attempt: int
     job_type: str = "spark"
     job_kind: str = "batch"
     scheduler: str = "manual"
+    workflow_id: str = ""
+    task_id: str = ""
+    map_index: int = -1
+    generation: int = 0
+    interval_start: str | None = None
+    interval_end: str | None = None
+
+    @property
+    def identified(self) -> bool:
+        """True if the scheduler named the run. 'unknown' is not a name."""
+        return bool(self.run_key) and self.run_key != "unknown"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,13 +76,18 @@ class Decision:
         retry: True to run another attempt; False exactly when action is 'escalate'.
         reason: why it stops, or a note on how it retries.
         error_code: the classification, if the failure was found.
-        failure_id: the stored failure row, if it was stored by this call.
+        failure_id: the stored failure row.
         applied: the one setting this judgment changed, as {target_path: value}.
         action: 'adjust' (re-run with `applied`), 'retry' (re-run as-is),
             'retry_after' (re-run as-is once delay_s has passed) or 'escalate' (do not
             re-run; a human has to look).
         delay_s: seconds the scheduler should wait before the next attempt, for
             'retry_after'. A scheduler that cannot delay one retry uses its own delay.
+        decision_id: the stored decision. Judging the same failure again returns the
+            same decision and changes nothing.
+        incident_id: the suspected group this failure was put in, if any.
+        alert: False when the failure belongs to a group that was already reported, so
+            a per-failure alert would repeat it.
     """
 
     retry: bool
@@ -65,19 +97,50 @@ class Decision:
     applied: dict | None = None
     action: str = rules.ESCALATE
     delay_s: int | None = None
+    decision_id: int | None = None
+    incident_id: int | None = None
+    alert: bool = True
 
     def __post_init__(self):
         if self.retry and self.action == rules.ESCALATE:       # built without an action
             object.__setattr__(self, "action", rules.ADJUST if self.applied else rules.RETRY)
 
 
-def _suggest(conn, jt, cls: dict, cfg: dict) -> dict:
-    """Ask what to do about the failure. Today the only source is the rule table.
+def _suggest(conn, jt, cls: dict, cfg: dict) -> tuple[dict, dict | None, bool | None]:
+    """Ask the rule table what to do about the failure.
 
-    This is the place a second source (past fixes of the same job, an LLM for failures
-    no rule matches) would be consulted.
+    Returns:
+        (the suggestion, the rule row it came from or None, error_types.retryable).
     """
-    return rules.suggest(conn, cls["error_code"], cfg, cls["failure_mode"], jt.current_value)
+    retryable, rows = rules.load(conn, cls["error_code"])
+    sug = rules.choose(cls["error_code"], retryable, rows, cfg, cls["failure_mode"],
+                       jt.current_value)
+    rule = next((r for r in rows if r.get("rule_id") == sug.get("rule_id")), None) \
+        if sug.get("rule_id") is not None else None
+    return sug, rule, retryable
+
+
+def _unit(ev: dict | None = None, name: str | None = None) -> dict:
+    """Describe a submitted unit for the attempt row: its identity if known, its name."""
+    if ev is None:
+        return {"name": name}
+    cluster, namespace, uid = ledger.unit_of(ev)
+    return {"cluster": cluster, "namespace": namespace, "uid": uid, "name": ev["app_name"]}
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _from_row(row: dict, failure_id: int) -> Decision:
+    """Rebuild the Decision a stored decision row stands for."""
+    action = row["action"]
+    applied = ({row["target_path"]: row["to_value"]}
+               if action == rules.ADJUST and row.get("target_path") else None)
+    return Decision(action != rules.ESCALATE, row["reason"], row.get("error_code"), failure_id,
+                    applied, action, row.get("delay_s") if action == rules.RETRY_AFTER else None,
+                    row["decision_id"], row.get("incident_id"),
+                    alert=not row.get("incident_id"))
 
 
 # ---------------------------------------------------------------- stop conditions
@@ -130,11 +193,12 @@ def stop_reason(attempt: int, cls: dict, sug: dict, cfg: dict, prev: dict | None
 
 # ---------------------------------------------------------------- safety net
 
-def reconcile(conn, run: RunIdentity, log=print) -> int:
+def reconcile(conn, run: RunIdentity, ids, log=print) -> int:
     """Collect any failed unit from an earlier attempt of this run that was never judged.
 
     When the worker dies the scheduler does not ask for a judgment at that moment. The
-    unit that attempt submitted survives with nobody having classified it.
+    unit that attempt submitted survives with nobody having classified it. It is stored
+    and classified here; it gets no candidates, no score and no decision.
 
     Returns:
         How many failures were picked up.
@@ -143,16 +207,20 @@ def reconcile(conn, run: RunIdentity, log=print) -> int:
     picked = 0
     for t in range(1, run.attempt):
         earlier = dataclasses.replace(run, attempt=t)
+        if ledger.attempt_has_failure(conn, ids, earlier):
+            continue
         app = jt.find(earlier)
-        if not app or ledger.is_stored(conn, app):
+        if not app:
             continue
         try:
             ev = jt.collect(app)
             if ev["state"] != "FAILED":
                 continue
             cls = jt.classify(ev)
-            sug = _suggest(conn, jt, cls, ev["config"])
-            ledger.store_failure(conn, ev, cls, sug, earlier, jt.store_details)
+            sug, _, _ = _suggest(conn, jt, cls, ev["config"])
+            ledger.store_failure(conn, ev, cls, sug, earlier, ids, jt.store_details,
+                                 signals=jt.signals(ev, cls),
+                                 classifier_ver=jt.classifier_version)
             log(f"safety net: picked up attempt {t}'s unjudged failure - {app} -> {cls['error_code']}")
             picked += 1
         except JobNotFound as exc:
@@ -168,68 +236,142 @@ def overrides_for(run: RunIdentity, log=print) -> dict[str, str]:
     They are the job's verified overrides (an earlier run succeeded with them) plus
     the ones this run's earlier attempts were judged to need. Before reading them,
     earlier attempts of this run that were never judged are picked up.
+
+    This is the last call before the submit, so it also records the attempt: the full
+    set of settings it is submitted with and the decision it executes.
+
+    A run the scheduler did not name gets no overrides and no record.
     """
+    if not run.identified:
+        log("no run id from the scheduler: submitting without overrides, nothing recorded")
+        return {}
     conn = ledger.connect()
     try:
+        ids = ledger.ensure_run(conn, run)
         if run.attempt > 1:
-            reconcile(conn, run, log)
-        rows = ledger.read_overrides(conn, run.job, run.run_key)
+            reconcile(conn, run, ids, log)
+        rows = ledger.read_overrides(conn, ids)
+        settings = {o["target_path"]: o["value"] for o in rows}
+        decision_id = ledger.begin_attempt(conn, ids, run, settings)
     finally:
         conn.close()
     for o in rows:
         log(f"applying override {o['target_path']}={o['value']} "
             f"(failure_id={o['from_failure_id']}"
-            f"{', verified by an earlier run' if o['run_key'] != run.run_key else ''})")
-    return {o["target_path"]: o["value"] for o in rows}
+            f"{'' if o['own'] else ', verified by an earlier run'})")
+    if decision_id:
+        log(f"this attempt executes decision_id={decision_id}")
+    return settings
 
 
 def record_attempt(run: RunIdentity, settings: dict[str, str], succeeded: bool,
                    log=print) -> None:
-    """Record what an attempt ran with and, if it succeeded, verify its overrides.
+    """Record how an attempt ended and, if it succeeded, verify its overrides.
 
-    A failed attempt's outcome is filled in by judge(), which has the evidence.
+    A success also makes the outcome of the decision this attempt executed 'succeeded'.
+    A failed attempt's outcome is filled in when its failure is stored, by judge().
 
     Args:
         run: the attempt.
         settings: what overrides_for() returned for it.
         succeeded: True if the attempt completed successfully.
     """
+    if not run.identified:
+        return
     jt = jobtypes.get(run.job_type)
-    unit = jt.find(run) or jt.unit_name(run)
+    name = jt.find(run) or jt.unit_name(run)
     conn = ledger.connect()
     try:
-        # The failure this attempt responds to: the newest judgment of this run. An
-        # as-is retry writes no override, so the previous attempt's failure is read too.
-        parent = max((o["from_failure_id"]
-                      for o in ledger.read_overrides(conn, run.job, run.run_key)
-                      if o["run_key"] == run.run_key and o["from_failure_id"]), default=None)
-        prev = ledger.previous_attempt(conn, run)
-        if prev and (prev.get("failure_id") or 0) > (parent or 0):
-            parent = prev["failure_id"]
-        ledger.start_run(conn, run, unit, settings or None, parent)
+        ids = ledger.ensure_run(conn, run)
         if not succeeded:
+            ledger.finish_attempt(conn, ids, run, _unit(name=name), "FAILED",
+                                  settings=settings or {})
             return
         # These settings worked. They now apply to later runs too, until a human folds
-        # them into the job. Verified before collecting, so a collection error cannot
-        # lose it.
-        verified = ledger.mark_overrides_succeeded(conn, run.job, run.run_key)
+        # them into the job. Verified, and the outcome recorded, before collecting, so a
+        # collection error cannot lose either.
+        verified = ledger.mark_overrides_succeeded(conn, ids)
         if verified:
             log(f"succeeded with {verified} new override(s); kept for later runs")
-        ledger.record_run(conn, run, unit, "COMPLETED", *jt.usage(jt.collect(unit)))
+        ledger.finish_attempt(conn, ids, run, _unit(name=name), "COMPLETED",
+                              settings=settings or {})
+        ev = jt.collect(name)
+        ledger.finish_attempt(conn, ids, run, _unit(ev), "COMPLETED", *jt.usage(ev))
     finally:
         conn.close()
 
 
-def judge(run: RunIdentity, log=print) -> Decision:
-    """Judge one failed attempt: collect, classify, suggest, store, decide.
+def _check_candidates(cands: list[dict], run, cls, sug, stop, cfg, prev, blocked, asis,
+                      rerun: dict | None) -> None:
+    """Run the code checks on every candidate; set `eligible` and `ineligible_reason`.
 
-    The suggestion's action is followed unless a stop condition turns it into
-    'escalate'. Only 'adjust' writes an override.
+    The rule's answer (position 1) is eligible exactly when no stop condition holds: it
+    is what will run. Any other candidate is a re-run the rule did not choose, so on
+    top of the same caps it needs the job's outputs declared re-run safe.
+    """
+    for c in cands:
+        if c["position"] == 1:
+            why = stop
+        else:
+            alt = {"action": c["kind"], "delay_s": c.get("delay_s"),
+                   "max_retries": sug.get("max_retries")}
+            why = stop_reason(run.attempt, cls, alt, cfg, prev, blocked, asis_retries=asis)
+            safe = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
+            if not why and safe != "yes":
+                why = (f"re-run safety is '{safe}': a re-run the rule did not choose needs "
+                       f"every output declared safe")
+        c["eligible"], c["ineligible_reason"] = why is None, why
+
+
+def _group(conn, failure_id: int, cls: dict, as_of, log) -> dict | None:
+    """Put a commit_conflict failure in the suspected incident of its write target.
+
+    The group only saves alerts: N writers losing commits on one table are one thing to
+    look at. It changes no decision. Grouping must not stop a judgment, so its own
+    errors are logged and the failure goes on ungrouped.
+    """
+    if cls["error_code"] != "commit_conflict":
+        return None
+    try:
+        g = ledger.group_commit_conflict(conn, failure_id, as_of, config.INCIDENT_WINDOW_S)
+    except Exception as exc:               # noqa: BLE001
+        log(f"could not group the failure - {type(exc).__name__}: {exc}")
+        try:
+            conn.rollback()
+        except Exception:                  # noqa: BLE001
+            pass
+        return None
+    if g["incident_id"]:
+        head = (f"incident {g['incident_id']} (suspected, confidence {g['confidence']}): "
+                f"commit_conflict on a shared write target, {g['members']} failures")
+        log(f"ALERT {head}" if g["alert"] else f"{head}; already reported, no new alert")
+    return g
+
+
+def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
+    """Judge one failed attempt: collect, classify, store, score in shadow, decide.
+
+    The rule's action is followed unless a stop condition turns it into 'escalate'.
+    Only 'adjust' writes an override. Judging the same failure twice returns the first
+    decision and writes nothing.
+
+    Order (docs/ontology.md, write path): collect and classify with no transaction;
+    store the failure and get its id; return the existing decision if there is one;
+    build and check the candidates; call Jev outside any transaction; then one short
+    transaction for the decision, its outcome row and its override.
 
     Args:
         run: the failed attempt.
         log: where to write progress lines.
+        jev_client: the Jev client for shadow scoring; 'env' builds one from JEV_API_KEY
+            (none if it is not set), None turns scoring off.
+
+    Raises:
+        NoRunIdentity: if the scheduler gave no run id. The attempt is not judged; a
+            scheduler adapter falls back to its own retry behaviour.
     """
+    if not run.identified:
+        raise NoRunIdentity(f"no run id for {run.job} attempt {run.attempt}: not judged")
     jt = jobtypes.get(run.job_type)
     app = jt.find(run)
     if not app:
@@ -237,25 +379,69 @@ def judge(run: RunIdentity, log=print) -> Decision:
 
     ev = jt.collect(app)
     cls = jt.classify(ev)
+    signals = jt.signals(ev, cls)
     conn = ledger.connect()
     try:
-        sug = _suggest(conn, jt, cls, ev["config"])
-        fid = ledger.store_failure(conn, ev, cls, sug, run, jt.store_details)
+        ids = ledger.ensure_run(conn, run)
+        sug, rule, retryable = _suggest(conn, jt, cls, ev["config"])
+        fid = ledger.store_failure(conn, ev, cls, sug, run, ids, jt.store_details,
+                                   signals=signals, classifier_ver=jt.classifier_version)
         log(f"judged {app} -> {cls['error_code']}"
             f"{'/' + cls['failure_mode'] if cls.get('failure_mode') else ''}"
             f" (failure_id={fid})")
+        earlier = ledger.get_decision(conn, fid)
+        if earlier:
+            log(f"already decided (decision_id={earlier['decision_id']}): {earlier['action']}")
+            return _from_row(earlier, fid)
 
-        prev = ledger.previous_attempt(conn, run)
+        as_of = _now()
+        prev = ledger.previous_attempt(conn, ids, run)
+        asis = ledger.asis_retries(conn, ids, run)
         stop = stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
-                           asis_retries=ledger.asis_retries(conn, run))
+                           asis_retries=asis)
+        group = _group(conn, fid, cls, as_of, log)
+
+        # Shadow: candidates, code checks, Jev. Nothing below reads the scores.
+        policy = chosen = suggestion = None
+        try:
+            policy = ledger.active_policy(conn, cls["error_code"])
+            rerun = ledger.rerun_safety(conn, ids.job_id, as_of)
+            cands = candidates.generate(sug, rule, retryable)
+            _check_candidates(cands, run, cls, sug, stop, ev["config"], prev, jt.blocked,
+                              asis, rerun)
+            stored = ledger.store_candidates(conn, fid, cands) if cands else []
+            chosen = stored[0]["candidate_id"] if stored else None
+            client = jev.from_env() if jev_client == "env" else jev_client
+            if client is not None and any(c["eligible"] for c in stored):
+                history = ledger.history_counts(conn, ids.job_id, cls["error_code"], as_of,
+                                                env=config.ENV)
+                provenance = ledger.error_provenance(conn, cls["error_code"])
+                cap = sug.get("max_retries")
+
+                def context_for(c: dict) -> dict:
+                    return shadow.build_context(
+                        run=run, cls=cls, provenance=provenance,
+                        signal_keys=[s[0] for s in signals], max_tries=config.MAX_TRIES,
+                        asis_retries=asis,
+                        asis_cap=config.MAX_ASIS_RETRIES if cap is None else cap,
+                        history=history, group=group, rerun=rerun,
+                        window_s=config.INCIDENT_WINDOW_S, candidate=c)
+                suggestion = shadow.score(conn, ledger, client, stored, context_for, policy,
+                                          as_of, log)
+        except Exception as exc:           # noqa: BLE001 - shadow never changes the outcome
+            log(f"shadow scoring skipped, the rule's answer stands - {type(exc).__name__}: {exc}")
+            try:
+                conn.rollback()
+            except Exception:              # noqa: BLE001
+                pass
+
         action = rules.ESCALATE if stop else sug["action"]
-        applied = delay_s = None
+        applied = delay_s = override = None
         if stop:
             reason = stop
             log(f"escalate: {stop}")
         elif action == rules.ADJUST:
-            ledger.write_override(conn, run.job, run.run_key,
-                                  sug["suggest_path"], sug["suggest_to"], fid)
+            override = (sug["suggest_path"], sug["suggest_to"])
             applied = {sug["suggest_path"]: sug["suggest_to"]}
             reason = "retrying with the adjustment"
             log(f"override {sug['suggest_path']} "
@@ -268,8 +454,19 @@ def judge(run: RunIdentity, log=print) -> Decision:
             reason = "retrying as-is"
             log(reason)
 
-        ledger.record_decision(conn, ev["app_name"], action, reason)
-        ledger.record_run(conn, run, app, ev["state"], *jt.usage(ev))
-        return Decision(not stop, reason, cls["error_code"], fid, applied, action, delay_s)
+        row, made = ledger.decide(conn, fid, {
+            "action": action, "reason": reason, "decided_by": "rule",
+            "mode": policy["mode"] if policy else "shadow",
+            "policy_id": policy["policy_id"] if policy else None,
+            "candidate_id": None if stop else chosen, "suggestion_id": suggestion,
+            "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
+            "classifier_ver": jt.classifier_version, "override": override,
+            "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
+            "env": config.ENV, "usage": (ev["state"], *jt.usage(ev))})
+        if not made:                       # another call decided this failure first
+            return _from_row(row, fid)
+        return Decision(not stop, reason, cls["error_code"], fid, applied, action, delay_s,
+                        row["decision_id"], group["incident_id"] if group else None,
+                        alert=not (group and group["incident_id"] and not group["alert"]))
     finally:
         conn.close()

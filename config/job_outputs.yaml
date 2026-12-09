@@ -1,0 +1,32 @@
+# Declared write targets: which tables or paths a job writes, and whether running the
+# job again after a partial write is safe. A person knows this; nothing parses it.
+# Load with `make outputs`. The file is the whole declaration: an output removed here
+# is closed in the ledger (valid_to), never deleted.
+#
+# A job is identified by (scheduler, workflow_id, task_id), the same ids the scheduler
+# adapter reports: REMEDIATOR_SCHEDULER, the Airflow dag_id and task_id.
+#
+#   kind          iceberg_table | path | jdbc_table
+#   identifier    catalog.namespace.table, or the path
+#   write_mode    append | overwrite_partition | merge | unknown
+#   rerun_safe    yes | no | unknown        (quote them: YAML reads a bare yes as true)
+#   commit_check  how to tell whether a failed attempt already committed, or leave out
+#
+# A job is re-run safe only if every output it has says "yes". A job that is not listed
+# is "unknown". Two jobs that list the same target are what groups their commit
+# conflicts into one incident.
+#
+# Example:
+#
+# jobs:
+#   - scheduler: airflow:local
+#     workflow_id: spark_orders_daily
+#     task_id: run
+#     job: orders_daily
+#     outputs:
+#       - kind: iceberg_table
+#         identifier: lake.sales.orders
+#         write_mode: merge
+#         rerun_safe: "yes"
+
+jobs: []

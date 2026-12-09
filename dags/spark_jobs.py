@@ -58,7 +58,7 @@ def build(job: str) -> DAG:
             get_logs=False,
             retries=config.MAX_TRIES - 1,
             retry_delay=pendulum.duration(seconds=15),
-            retry_policy=Remediate(job),
+            retry_policy=Remediate(job, workflow_id=f"spark_{job}", task_id="run"),
         )
     return dag
 

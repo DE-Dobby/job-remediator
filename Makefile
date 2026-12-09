@@ -9,6 +9,7 @@ HADOOP_AWS_URL := https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.
 AWS_BUNDLE_URL := https://repo1.maven.org/maven2/software/amazon/awssdk/bundle/2.29.52/bundle-2.29.52.jar
 
 .PHONY: help up down cluster jars secrets infra ops-db operator image data job classify reclassify failures status test \
+        outputs outcomes \
         airflow-up airflow-down airflow-status
 
 help:
@@ -61,10 +62,12 @@ ops-db: ## create the ops database and load the schema, migrations and seed data
 	  || $$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/01-ops-schema.sql; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/03-ops-migrate-seams.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/04-ops-migrate-actions.sql > /dev/null; \
+	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/05-ops-migrate-ontology.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/02-ops-seed.sql > /dev/null; \
 	$$psql -d ops -c "SELECT (SELECT count(*) FROM error_types) AS error_types, \
 	  (SELECT count(*) FROM remediation_rules) AS rules, \
-	  (SELECT count(*) FROM failures) AS failures, (SELECT count(*) FROM runs) AS runs"
+	  (SELECT count(*) FROM failures) AS failures, (SELECT count(*) FROM attempt) AS attempts, \
+	  (SELECT count(*) FROM decision) AS decisions"
 
 operator: ## install the kubeflow spark-operator (chart 2.5.2)
 	helm repo add spark-operator https://kubeflow.github.io/spark-operator >/dev/null 2>&1 || true
@@ -96,6 +99,12 @@ classify: ## collect, classify and store failures: make classify [APP=<app-name>
 
 reclassify: ## re-classify stored raw and print differences (regression check). APPLY=1 writes them back
 	.venv/bin/python -m remediator.cli reclassify $(if $(APPLY),--apply,)
+
+outputs: ## load the declared write targets (config/job_outputs.yaml) into the ledger
+	.venv/bin/python -m remediator.cli declare-outputs
+
+outcomes: ## close decisions that got no result inside their observation window
+	.venv/bin/python -m remediator.cli outcomes
 
 test: ## run the unit tests (no cluster or database needed)
 	.venv/bin/python -m pytest

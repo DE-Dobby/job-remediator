@@ -1,0 +1,169 @@
+"""The whole flow (core + the real ledger.py) against a real Postgres.
+
+test_core.py and test_shadow.py play the same flows on an in-memory ledger; this file
+checks that the SQL behind it agrees. Skipped unless REMEDIATOR_TEST_DSN is set (see
+test_ledger_db.py).
+"""
+import os
+import pathlib
+import uuid
+
+import pytest
+
+from remediator import core, jobtypes, ledger
+from remediator.core import RunIdentity
+from tests.conftest import FakeJev, FixtureJobType
+
+DSN = os.environ.get("REMEDIATOR_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
+SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
+PARTITIONS = "conf.spark.sql.shuffle.partitions"
+
+
+@pytest.fixture
+def db(monkeypatch, evidence):
+    """A migrated, seeded schema that core's own connections land in."""
+    import psycopg2
+    schema = f"t_{uuid.uuid4().hex[:12]}"
+    connect = lambda: psycopg2.connect(DSN, options=f"-c search_path={schema}")
+    admin = psycopg2.connect(DSN)
+    with admin.cursor() as cur:
+        cur.execute(f"CREATE SCHEMA {schema}")
+        cur.execute(f"SET search_path TO {schema}")
+        for f in ("01-ops-schema.sql", "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
+                  "05-ops-migrate-ontology.sql", "02-ops-seed.sql"):
+            cur.execute((SQL / f).read_text())
+    admin.commit()
+    opened = []
+    monkeypatch.setattr(ledger, "connect", lambda: opened.append(connect()) or opened[-1])
+    log = []
+
+    def play(job, run_key, script, jev=None, failed_at=None, **identity):
+        jt = FixtureJobType(evidence, script, failed_at=failed_at)
+        monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+        submitted, decision = [], None
+        for attempt in sorted(script):
+            run = RunIdentity(job, run_key, attempt, scheduler="test", **identity)
+            settings = core.overrides_for(run, log=log.append)
+            jt.submit(run, settings)
+            submitted.append(settings)
+            ok = script[attempt] is None
+            core.record_attempt(run, settings, ok, log=log.append)
+            if ok:
+                return submitted, None
+            decision = core.judge(run, log=log.append, jev_client=jev)
+            if not decision.retry:
+                break
+        return submitted, decision
+
+    def q(sql, *params):
+        with admin.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        admin.commit()
+        return rows
+
+    yield {"play": play, "q": q, "log": log, "conn": admin, "opened": opened}
+    admin.rollback()
+    with admin.cursor() as cur:
+        cur.execute(f"DROP SCHEMA {schema} CASCADE")
+    admin.commit()
+    admin.close()
+
+
+def test_adjust_then_success(db):
+    submitted, d = db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    assert submitted == [{}, {PARTITIONS: "200"}] and d is None
+    assert db["q"]("""SELECT a.try_number, a.state, a.settings, a.decision_id, a.unit_name,
+                             a.core_hours IS NOT NULL
+                      FROM attempt a ORDER BY a.try_number""") == [
+        (1, "FAILED", {}, None, "skew_agg-monday-t1", True),
+        (2, "COMPLETED", {PARTITIONS: "200"}, 1, "skew_agg-monday-t2", True)]
+    assert db["q"]("""SELECT d.action, d.decided_by, d.mode, d.error_code, d.classifier_ver,
+                             o.status, o.env, c.kind, c.to_value, c.eligible
+                      FROM decision d JOIN outcome o USING (decision_id)
+                      JOIN candidate c ON c.candidate_id = d.candidate_id""") == [
+        ("adjust", "rule", "shadow", "skew_partition", "test", "succeeded", "reproduction",
+         "adjust", "200", True)]
+    assert db["q"]("SELECT decision, attempt_id IS NOT NULL FROM failures") == [("adjust", True)]
+    submitted, _ = db["play"]("skew_agg", "tuesday", {1: None})
+    assert submitted == [{PARTITIONS: "200"}]                    # verified by monday's run
+
+
+def test_judging_twice_changes_nothing(db):
+    _, first = db["play"]("skew_agg", "r1", {1: "skew_agg"})
+    counts = "SELECT (SELECT count(*) FROM failures), (SELECT count(*) FROM decision), " \
+             "(SELECT count(*) FROM job_overrides), (SELECT count(*) FROM candidate)"
+    before = db["q"](counts)
+    again = core.judge(RunIdentity("skew_agg", "r1", 1, scheduler="test"), log=lambda m: None)
+    assert again == first and db["q"](counts) == before == [(1, 1, 1, 1)]
+    assert db["q"]("SELECT status FROM outcome") == [("pending",)]
+
+
+def test_retry_chain_outcomes_and_caps(db):
+    _, d = db["play"]("orders", "r1", {1: "commit_conflict", 2: "commit_conflict", 3: "s3_slowdown"})
+    assert (d.action, d.reason) == ("escalate", "reached the maximum of 3 attempts")
+    assert db["q"]("""SELECT d.action, o.status, d.candidate_id IS NOT NULL
+                      FROM decision d JOIN outcome o USING (decision_id)
+                      ORDER BY d.decision_id""") == [
+        ("retry", "failed_same", True), ("retry", "failed_other", True),
+        ("escalate", "not_run", False)]
+    assert db["q"]("SELECT try_number, decision_id FROM attempt ORDER BY 1") == [
+        (1, None), (2, 1), (3, 2)]
+
+
+def test_commit_conflict_group_and_shadow_scores(db):
+    writers = [{"scheduler": "test", "workflow_id": "", "task_id": j, "job": j,
+                "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
+                             "write_mode": "merge", "rerun_safe": "yes"}]}
+               for j in ("writer_a", "writer_b", "writer_c")]
+    assert ledger.sync_outputs(db["conn"], writers)["opened"] == 3
+    db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
+    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] else 0.4)
+    out = [db["play"](job, "r1", {1: "commit_conflict"}, jev=fake, failed_at=at)[1]
+           for job, at in (("writer_a", "2026-11-20T03:00:00Z"), ("writer_b", "2026-11-20T03:04:00Z"),
+                           ("writer_c", "2026-11-20T03:08:00Z"))]
+    assert [(d.action, d.incident_id, d.alert) for d in out] == [
+        ("retry", None, True), ("retry", 1, True), ("retry", 1, False)]
+    assert db["q"]("SELECT status, (SELECT count(*) FROM incident_member) FROM incident") == [
+        ("suspected", 3)]
+    assert sum("ALERT incident 1" in line for line in db["log"]) == 1
+    # Two candidates per failure, both scored (outputs declared safe), the rule decided.
+    assert db["q"]("""SELECT c.position, c.kind, c.delay_s, c.eligible, j.judge, j.judge_version,
+                             j.prompt_version, j.status, round(j.score::numeric, 2)::float8,
+                             j.policy_id IS NOT NULL, j.context->'candidate'->>'kind',
+                             j.context->'failure'->>'job'
+                      FROM candidate c JOIN judgment j USING (candidate_id)
+                      WHERE c.failure_id = 2 ORDER BY c.position""") == [
+        (1, "retry", None, True, "jev", "jev-fake", "v1", "ok", 0.4, True, "retry", "job A"),
+        (2, "retry_after", 120, True, "jev", "jev-fake", "v1", "ok", 0.9, True, "retry_after", "job A")]
+    assert db["q"]("SELECT count(*) FROM judgment") == [(6,)]
+    assert db["q"]("SELECT DISTINCT decided_by, action, suggestion_id FROM decision") == [
+        ("rule", "retry", None)]
+    assert fake.states[2]["same_table"] == {"targets_declared": True, "window_s": 600,
+                                            "other_failures": 1, "other_writers": 1}
+    assert db["q"]("SELECT count(*) FROM signals WHERE key = 'exception=CommitFailedException'") == [(3,)]
+
+
+def test_jev_failing_is_recorded_and_the_rule_stands(db):
+    _, d = db["play"]("orders", "r1", {1: "commit_conflict"}, jev=FakeJev(RuntimeError("down")))
+    assert d.action == "retry"
+    assert db["q"]("SELECT status, score, context IS NOT NULL FROM judgment") == [("error", None, True)]
+    assert db["q"]("SELECT position, eligible FROM candidate ORDER BY 1") == [(1, True), (2, False)]
+
+
+def test_jev_is_called_with_no_transaction_open(db):
+    """A slow model must not hold locks: when Jev is asked, the judging connection is idle
+    and the failure and its candidates are already committed, the decision not yet made."""
+    from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+    seen = []
+
+    def answer(state):
+        live = [c for c in db["opened"] if not c.closed]
+        seen.append(([c.info.transaction_status for c in live],
+                     db["q"]("SELECT (SELECT count(*) FROM failures), (SELECT count(*) FROM candidate), "
+                             "(SELECT count(*) FROM decision)")))
+        return 0.5
+    db["play"]("orders", "r1", {1: "commit_conflict"}, jev=FakeJev(answer))
+    assert seen == [([TRANSACTION_STATUS_IDLE], [(1, 2, 0)])]
+    assert db["q"]("SELECT count(*) FROM decision") == [(1,)]

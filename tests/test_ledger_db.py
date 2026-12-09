@@ -1,4 +1,4 @@
-"""ledger.py against a real Postgres: the schema, the migration and the override SQL.
+"""ledger.py against a real Postgres: the schema, the migrations and every statement.
 
 Skipped unless REMEDIATOR_TEST_DSN points at a database you can create schemas in, e.g.
 
@@ -7,6 +7,7 @@ Skipped unless REMEDIATOR_TEST_DSN points at a database you can create schemas i
 
 Each test runs in its own throwaway schema, dropped afterwards.
 """
+import datetime
 import os
 import pathlib
 import uuid
@@ -21,6 +22,9 @@ DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
 SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
+MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
+              "05-ops-migrate-ontology.sql")
+T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
 def _run(conn, *files):
@@ -51,36 +55,91 @@ def base():
 
 @pytest.fixture
 def conn(base):
-    _run(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql", "02-ops-seed.sql")
+    _run(base, *MIGRATIONS, "02-ops-seed.sql")
     return base
 
 
-def settings(conn, job, run_key):
-    return {o["target_path"]: o["value"] for o in ledger.read_overrides(conn, job, run_key)}
+def q(conn, sql, *params):
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    conn.commit()
+    return rows
 
 
-def test_migration_keeps_old_rows_and_can_run_twice(base):
+def run_of(job="skew_agg", key="r1", attempt=1, dag=None, **kw):
+    return RunIdentity(job, key, attempt, scheduler="airflow:test",
+                       workflow_id=dag or f"dag_{job}", task_id="run", **kw)
+
+
+def fail(conn, evidence, run, fixture="skew_agg", minutes=0.0, uid=None):
+    """Store one failed attempt of `run` as the collector would have seen it.
+
+    Returns:
+        (failure_id, ids, cls, sug)
+    """
+    ids = ledger.ensure_run(conn, run)
+    ev = evidence(fixture)
+    name = f"{run.job}-{run.run_key}-t{run.attempt}"
+    ev.update(app_name=name, run_id=name,
+              failed_at=(T0 + datetime.timedelta(minutes=minutes)).isoformat(),
+              unit={"cluster": "c1", "namespace": "spark", "uid": uid or f"uid-{name}"})
+    cls = SPARK.classify(ev)
+    sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
+                        SPARK.current_value)
+    fid = ledger.store_failure(conn, ev, cls, sug, run, ids, SPARK.store_details,
+                               signals=SPARK.signals(ev, cls), classifier_ver="1")
+    return fid, ids, cls, sug
+
+
+def decide(conn, fid, cls, sug, action=None, **kw):
+    action = action or sug["action"]
+    d = {"action": action, "reason": f"test {action}", "error_code": cls["error_code"],
+         "failure_mode": cls["failure_mode"], "classifier_ver": "1", "observe_window_s": 3600,
+         "env": "reproduction", "delay_s": sug.get("delay_s"), **kw}
+    if action == "adjust" and "override" not in kw:
+        d["override"] = (sug["suggest_path"], sug["suggest_to"])
+    return ledger.decide(conn, fid, d)
+
+
+def settings(conn, ids):
+    return {o["target_path"]: o["value"] for o in ledger.read_overrides(conn, ids)}
+
+
+def outcome(conn, decision_id):
+    return q(conn, "SELECT status FROM outcome WHERE decision_id = %s", decision_id)[0][0]
+
+
+# ---------------------------------------------------------------- schema and seed
+
+def test_migrations_keep_old_rows_and_can_run_twice(base):
+    _run(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql")
     with base.cursor() as cur:
         cur.execute("""INSERT INTO job_overrides (job_name, target_path, value, succeeded_at)
-                       VALUES ('worked', 'executor.memory', '1g', now()),
-                              ('pending', 'executor.memory', '640m', NULL)""")
-    with base.cursor() as cur:
+                       VALUES ('worked', 'executor.memory', '1g', now())""")
         cur.execute("""INSERT INTO error_types VALUES ('old', 'old', 'old', true);
                        INSERT INTO remediation_rules
                          (error_code, target_path, direction, steps)
-                       VALUES ('old', 'executor.memory', 'up', '["1g"]')""")
-    _run(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
-         "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
-         "02-ops-seed.sql", "02-ops-seed.sql")
-    assert settings(base, "worked", "any-run") == {"executor.memory": "1g"}
-    assert settings(base, "pending", "any-run") == {}
+                       VALUES ('old', 'executor.memory', 'up', '["1g"]');
+                       INSERT INTO failures (app_name, job_name, error_code, decision)
+                       VALUES ('old-app', 'worked', 'old', 'adjust');
+                       INSERT INTO runs (run_id, job_name) VALUES ('old-app', 'worked')""")
+    _run(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
+    assert q(base, "SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') "
+                   "FROM error_types") == [(27 + 1, 27 + 1)]
+    assert q(base, "SELECT count(*) FROM remediation_rules") == [(30 + 1,)]
+    assert q(base, "SELECT action FROM remediation_rules WHERE error_code = 'old'") == [("adjust",)]
+    # Old rows are still there. The failure's name stands in for the uid it never had.
+    assert q(base, "SELECT unit_uid, attempt_id, decision FROM failures") == [
+        ("name:old-app", None, "adjust")]
+    assert q(base, "SELECT count(*) FROM runs") == [(1,)]
+    assert q(base, "SELECT job_name, value, job_id FROM job_overrides") == [("worked", "1g", None)]
+    assert q(base, "SELECT scope, mode, active, t_accept FROM cascade_policy") == [
+        ("all", "shadow", True, None)]
+    # A name can be reused after deletion; only the unit identity is unique.
     with base.cursor() as cur:
-        cur.execute("SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') FROM error_types")
-        assert cur.fetchone() == (27 + 1, 27 + 1)
-        cur.execute("SELECT count(*) FROM remediation_rules")
-        assert cur.fetchone() == (30 + 1,)
-        cur.execute("SELECT action FROM remediation_rules WHERE error_code = 'old'")
-        assert cur.fetchone() == ("adjust",)      # a rule from before the migration
+        cur.execute("INSERT INTO failures (app_name, unit_uid) VALUES ('old-app', 'uid-2')")
+    base.commit()
 
 
 def test_seed_matches_the_rules_fixture(conn, ruleset):
@@ -94,6 +153,9 @@ def test_seed_matches_the_rules_fixture(conn, ruleset):
         strip = lambda rs: [{k: v for k, v in r.items() if k not in ("rule_id", "error_code")}
                             for r in rs]
         assert (code, retryable, strip(rows)) == (code, want_retryable, strip(want))
+    assert ledger.error_provenance(conn, "heap") == "reproduced"
+    assert ledger.error_provenance(conn, "commit_conflict") == "by_name"
+    assert ledger.error_provenance(conn, "brand_new") is None
 
 
 def test_rule_shape_is_checked(conn):
@@ -110,81 +172,401 @@ def test_rule_shape_is_checked(conn):
         conn.rollback()
 
 
-def test_job_kind_accepts_only_batch_and_streaming(conn):
-    import psycopg2
-    with conn.cursor() as cur:
-        cur.execute("INSERT INTO runs (run_id, job_name, job_kind) VALUES ('a', 'j', 'streaming')")
-        with pytest.raises(psycopg2.errors.CheckViolation):
-            cur.execute("INSERT INTO runs (run_id, job_name, job_kind) VALUES ('b', 'j', 'cron')")
+# ---------------------------------------------------------------- identity
+
+def test_a_job_is_its_scheduler_workflow_and_task_not_its_name(conn):
+    a = ledger.ensure_run(conn, run_of("load", "r1", dag="dag_a"))
+    assert ledger.ensure_run(conn, run_of("load", "r1", 2, dag="dag_a")) == a
+    b = ledger.ensure_run(conn, run_of("load", "r1", dag="dag_b"))       # same name, other DAG
+    other = RunIdentity("load", "r1", 1, scheduler="airflow:other", workflow_id="dag_a",
+                        task_id="run")
+    c = ledger.ensure_run(conn, other)                                   # other deployment
+    assert len({a.job_id, b.job_id, c.job_id}) == 3
+    mapped = ledger.ensure_run(conn, run_of("load", "r1", dag="dag_a", map_index=3))
+    assert mapped.job_id == a.job_id and mapped.job_run_id != a.job_run_id
+    by_hand = ledger.ensure_run(conn, RunIdentity("load", "r1", 1))
+    assert q(conn, "SELECT scheduler, workflow_id, task_id FROM job WHERE job_id = %s",
+             by_hand.job_id) == [("manual", "", "load")]
 
 
-def test_overrides_accumulate_within_a_run(conn):
-    ledger.write_override(conn, "j", "A", "executor.memory", "640m", None)
-    ledger.write_override(conn, "j", "A", "conf.spark.sql.shuffle.partitions", "400", None)
-    ledger.write_override(conn, "j", "A", "executor.memory", "1g", None)       # next step
-    assert settings(conn, "j", "A") == {"executor.memory": "1g",
-                                        "conf.spark.sql.shuffle.partitions": "400"}
+def test_a_run_without_an_id_gets_no_row(conn):
+    for key in (None, "", "unknown"):
+        with pytest.raises(ValueError):
+            ledger.ensure_run(conn, run_of("load", key))
+    assert q(conn, "SELECT count(*) FROM job_run") == [(0,)]
 
 
-def test_only_verified_overrides_reach_other_runs(conn):
-    ledger.write_override(conn, "j", "A", "executor.memory", "640m", None)
-    assert settings(conn, "j", "B") == {}                    # run A never succeeded
-    ledger.write_override(conn, "j", "B", "executor.memory", "1g", None)
-    assert ledger.mark_overrides_succeeded(conn, "j", "B") == 1
-    assert ledger.mark_overrides_succeeded(conn, "j", "B") == 0
-    assert settings(conn, "j", "C") == {"executor.memory": "1g"}
-    assert settings(conn, "other_job", "C") == {}
-    ledger.write_override(conn, "j", "C", "executor.memory", "1280m", None)
-    assert settings(conn, "j", "C") == {"executor.memory": "1280m"}    # this run's row wins
-    assert settings(conn, "j", "D") == {"executor.memory": "1g"}       # C is not verified yet
-    ledger.mark_overrides_succeeded(conn, "j", "C")
-    assert settings(conn, "j", "D") == {"executor.memory": "1280m"}    # most recently verified
+def test_the_data_interval_is_kept_on_the_run(conn):
+    run = run_of(interval_start="2026-11-19T00:00:00+00:00", interval_end="2026-11-20T00:00:00+00:00")
+    ids = ledger.ensure_run(conn, run)
+    ledger.ensure_run(conn, run_of())                # a later call without it keeps it
+    [(start, end)] = q(conn, "SELECT interval_start, interval_end FROM job_run "
+                             "WHERE job_run_id = %s", ids.job_run_id)
+    assert (start.day, end.day) == (19, 20)
 
 
-def test_failure_and_run_rows(conn, evidence):
-    run = RunIdentity("skew_agg", "r1", 1, scheduler="airflow")
-    ev = evidence("skew_agg")
-    cls = SPARK.classify(ev)
-    sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
-                        SPARK.current_value)
-    assert (sug["suggest_path"], sug["suggest_to"]) == (PARTITIONS, "200")
+def test_overrides_are_not_shared_between_jobs_of_the_same_name(conn, evidence):
+    fid, a, cls, sug = fail(conn, evidence, run_of("load", "r1", dag="dag_a"))
+    decide(conn, fid, cls, sug)
+    ledger.mark_overrides_succeeded(conn, a)
+    assert settings(conn, ledger.ensure_run(conn, run_of("load", "r2", dag="dag_a"))) == {
+        PARTITIONS: "200"}
+    assert settings(conn, ledger.ensure_run(conn, run_of("load", "r1", dag="dag_b"))) == {}
 
-    fid = ledger.store_failure(conn, ev, cls, sug, run, SPARK.store_details)
-    assert fid and ledger.is_stored(conn, ev["app_name"])
-    assert ledger.store_failure(conn, ev, cls, sug, run, SPARK.store_details) is None
-    nxt = RunIdentity("skew_agg", "r1", 2, scheduler="airflow")
-    assert ledger.previous_attempt(conn, run) is None
-    assert ledger.previous_attempt(conn, nxt) == {
-        "error_code": "skew_partition", "suggest_path": PARTITIONS, "suggest_to": "200",
-        "failure_id": fid}
-    assert ledger.previous_attempt(conn, RunIdentity("skew_agg", "other", 2)) is None
 
-    # As-is retries are counted from the decisions of this run's earlier attempts.
-    assert ledger.asis_retries(conn, nxt) == 0                 # stored, not judged yet
-    ledger.record_decision(conn, ev["app_name"], "adjust", "retrying with the adjustment")
-    assert ledger.asis_retries(conn, nxt) == 0
-    ledger.record_decision(conn, ev["app_name"], "retry_after", "retrying as-is after 60s")
-    assert ledger.asis_retries(conn, nxt) == 1
-    assert ledger.asis_retries(conn, run) == 0                 # only earlier attempts
-    assert ledger.asis_retries(conn, RunIdentity("skew_agg", "other", 2)) == 0
-    with conn.cursor() as cur:
-        cur.execute("SELECT action, delay_s, decision, decision_reason FROM failures")
-        assert cur.fetchall() == [("adjust", None, "retry_after", "retrying as-is after 60s")]
+# ---------------------------------------------------------------- failures
 
-    ledger.record_run(conn, run, ev["app_name"], "FAILED", *SPARK.usage(ev))
-    ledger.start_run(conn, nxt, "skew-agg-t2", {PARTITIONS: "200"}, fid)
-    ledger.record_run(conn, nxt, "skew-agg-t2", "COMPLETED", 60.0, 0.0667)
-    with conn.cursor() as cur:
-        cur.execute("""SELECT attempt, state, parent_failure_id, applied_overrides,
-                              submitted_by, job_type, job_kind
-                       FROM runs WHERE run_key = 'r1' ORDER BY attempt""")
-        assert cur.fetchall() == [
-            (1, "FAILED", None, None, "airflow", "spark", "batch"),
-            (2, "COMPLETED", fid, {PARTITIONS: "200"}, "airflow", "spark", "batch")]
-        cur.execute("SELECT count(*) FROM failure_executors WHERE failure_id = %s", (fid,))
-        assert cur.fetchone() == (2,)
-        cur.execute("SELECT run_key, attempt, job_type, job_kind FROM failures")
-        assert cur.fetchall() == [("r1", 1, "spark", "batch")]
-
+def test_storing_a_failure_twice_returns_the_same_id(conn, evidence):
+    run = run_of()
+    fid, ids, cls, sug = fail(conn, evidence, run)
+    again, *_ = fail(conn, evidence, run)
+    assert again == fid
+    assert q(conn, "SELECT count(*) FROM failures") == [(1,)]
+    assert q(conn, "SELECT count(*) FROM failure_executors WHERE failure_id = %s", fid) == [(2,)]
+    assert q(conn, "SELECT run_key, attempt, job_type, job_kind, classifier_ver, job_id, "
+                   "attempt_id IS NOT NULL FROM failures") == [
+        ("r1", 1, "spark", "batch", "1", ids.job_id, True)]
+    assert ledger.attempt_has_failure(conn, ids, run)
+    assert not ledger.attempt_has_failure(conn, ids, run_of(attempt=2))
     [row] = ledger.stored_failures(conn)
     assert SPARK.classify(row["raw"])["error_code"] == row["error_code"] == "skew_partition"
+
+
+def test_the_same_name_with_another_uid_is_another_failure(conn, evidence):
+    a, *_ = fail(conn, evidence, run_of(key="r1"), uid="uid-1")
+    b, *_ = fail(conn, evidence, run_of(key="r1", attempt=2), uid="uid-2")
+    assert a != b
+
+
+def test_signals_are_stored_under_fixed_keys(conn, evidence):
+    fid, *_ = fail(conn, evidence, run_of("orders", "r1"), "commit_conflict")
+    keys = [r[0] for r in q(conn, "SELECT key FROM signals WHERE failure_id = %s ORDER BY key", fid)]
+    assert "exception=CommitFailedException" in keys and "exit_code=1" in keys
+
+
+def test_a_failure_stored_from_outside_is_adopted_by_its_attempt(conn, evidence):
+    ev = evidence("skew_agg")
+    ev.update(app_name="skew_agg-r1-t1", unit={"cluster": "c1", "namespace": "spark",
+                                               "uid": "uid-skew_agg-r1-t1"})
+    cls = SPARK.classify(ev)
+    outside = ledger.store_failure(conn, ev, cls, {"action": "adjust"}, None, None)
+    assert q(conn, "SELECT attempt_id, job_id FROM failures") == [(None, None)]
+    fid, ids, *_ = fail(conn, evidence, run_of())
+    assert fid == outside
+    assert q(conn, "SELECT attempt_id IS NOT NULL, job_id FROM failures") == [(True, ids.job_id)]
+
+
+def test_previous_attempt_and_as_is_count_are_per_run(conn, evidence):
+    run, nxt = run_of("orders", "r1"), run_of("orders", "r1", 2)
+    fid, ids, cls, sug = fail(conn, evidence, run, "commit_conflict")
+    assert ledger.previous_attempt(conn, ids, run) is None
+    assert ledger.previous_attempt(conn, ids, nxt) == {
+        "error_code": "commit_conflict", "suggest_path": None, "suggest_to": None,
+        "failure_id": fid}
+    assert ledger.asis_retries(conn, ids, nxt) == 0            # stored, not decided yet
+    decide(conn, fid, cls, sug)
+    assert ledger.asis_retries(conn, ids, nxt) == 1
+    assert ledger.asis_retries(conn, ids, run) == 0            # only earlier attempts
+    other = ledger.ensure_run(conn, run_of("orders", "r2", 2))
+    assert ledger.previous_attempt(conn, other, run_of("orders", "r2", 2)) is None
+    assert ledger.asis_retries(conn, other, run_of("orders", "r2", 2)) == 0
+
+
+# ---------------------------------------------------------------- decisions
+
+def test_a_decision_is_made_once(conn, evidence):
+    fid, ids, cls, sug = fail(conn, evidence, run_of())
+    assert ledger.get_decision(conn, fid) is None
+    first, made = decide(conn, fid, cls, sug)
+    assert made and (first["action"], first["target_path"], first["to_value"]) == (
+        "adjust", None, None)                      # no candidate was stored in this test
+    again, made_again = decide(conn, fid, cls, sug, action="escalate", reason="changed my mind")
+    assert not made_again and again == first == ledger.get_decision(conn, fid)
+    assert q(conn, "SELECT count(*) FROM decision") == [(1,)]
+    assert q(conn, "SELECT decision, decision_reason FROM failures") == [("adjust", "test adjust")]
+    assert q(conn, "SELECT value, decision_id FROM job_overrides") == [("200", first["decision_id"])]
+    assert outcome(conn, first["decision_id"]) == "pending"
+
+
+def test_decision_outcome_and_override_are_one_transaction(conn, evidence):
+    import psycopg2
+    fid, ids, cls, sug = fail(conn, evidence, run_of())
+    with pytest.raises(psycopg2.errors.NotNullViolation):
+        decide(conn, fid, cls, sug, override=(None, "200"))     # the override cannot be written
+    conn.rollback()
+    assert q(conn, "SELECT (SELECT count(*) FROM decision), (SELECT count(*) FROM outcome), "
+                   "(SELECT count(*) FROM job_overrides)") == [(0, 0, 0)]
+    assert q(conn, "SELECT decision FROM failures") == [(None,)]
+    _, made = decide(conn, fid, cls, sug)                       # and it can still be decided
+    assert made
+
+
+def test_escalate_is_not_run_and_never_pending(conn, evidence):
+    fid, ids, cls, sug = fail(conn, evidence, run_of())
+    row, _ = decide(conn, fid, cls, sug, action="escalate")
+    assert outcome(conn, row["decision_id"]) == "not_run"
+    assert settings(conn, ids) == {}
+
+
+def test_the_next_attempt_carries_the_decision_and_its_real_settings(conn, evidence):
+    run, nxt = run_of(), run_of(attempt=2)
+    ids = ledger.ensure_run(conn, run)
+    assert ledger.begin_attempt(conn, ids, run, {}) is None
+    fid, _, cls, sug = fail(conn, evidence, run)
+    d, _ = decide(conn, fid, cls, sug, usage=("FAILED", 147.0, 0.08))
+    applied = settings(conn, ids)
+    assert ledger.begin_attempt(conn, ids, nxt, applied) == d["decision_id"]
+    # Written once: a second call, or a later write, does not replace the link.
+    assert ledger.begin_attempt(conn, ids, nxt, {"executor.memory": "9g"}) == d["decision_id"]
+    ledger.finish_attempt(conn, ids, nxt, {"cluster": "c1", "namespace": "spark",
+                                           "uid": "uid-2", "name": "skew-agg-t2"},
+                          "COMPLETED", 60.0, 0.0667, settings={"other": "1"})
+    assert q(conn, """SELECT try_number, state, decision_id, settings, unit_uid, unit_name,
+                             submitted_at IS NOT NULL, duration_s
+                      FROM attempt ORDER BY try_number""") == [
+        (1, "FAILED", None, {}, "uid-skew_agg-r1-t1", "skew_agg-r1-t1", True, 147.0),
+        (2, "COMPLETED", d["decision_id"], {PARTITIONS: "200"}, "uid-2", "skew-agg-t2", True, 60.0)]
+    assert outcome(conn, d["decision_id"]) == "succeeded"
+    # A third attempt does not execute a decision that already has its attempt.
+    assert ledger.begin_attempt(conn, ids, run_of(attempt=3), applied) is None
+
+
+def test_an_escalation_is_not_carried_into_an_attempt(conn, evidence):
+    run = run_of()
+    fid, ids, cls, sug = fail(conn, evidence, run)
+    decide(conn, fid, cls, sug, action="escalate")
+    assert ledger.begin_attempt(conn, ids, run_of(attempt=2), {}) is None
+
+
+def test_outcome_states(conn, evidence):
+    """failed_same / failed_other come from the next attempt's failure; a result after
+    the window, or none at all, is unobserved and not a result."""
+    def chain(key, second, window=3600):
+        run = run_of("orders", key)
+        fid, ids, cls, sug = fail(conn, evidence, run, "commit_conflict")
+        d, _ = decide(conn, fid, cls, sug, observe_window_s=window)
+        nxt = run_of("orders", key, 2)
+        ledger.begin_attempt(conn, ids, nxt, {})
+        if second:
+            fail(conn, evidence, nxt, second)
+        return d["decision_id"], ids, nxt
+
+    same, *_ = chain("same", "commit_conflict")
+    other, *_ = chain("other", "s3_slowdown")
+    late, ids, nxt = chain("late", None, window=-10)             # the window is already over
+    ledger.finish_attempt(conn, ids, nxt, None, "COMPLETED")
+    silent, *_ = chain("silent", None, window=-10)
+    waiting, *_ = chain("waiting", None)
+    assert [outcome(conn, d) for d in (same, other, late, silent, waiting)] == [
+        "failed_same", "failed_other", "unobserved", "pending", "pending"]
+    assert ledger.close_unobserved(conn) == 1
+    assert [outcome(conn, d) for d in (silent, waiting)] == ["unobserved", "pending"]
+    # A final outcome is not rewritten by a later observation.
+    fail(conn, evidence, run_of("orders", "same", 2), "commit_conflict")
+    assert outcome(conn, same) == "failed_same"
+
+
+def test_history_counts_only_results_once_per_run(conn, evidence):
+    for key, second in (("a", None), ("b", None), ("c", "commit_conflict"), ("d", "s3_slowdown")):
+        run, nxt = run_of("orders", key), run_of("orders", key, 2)
+        fid, ids, cls, sug = fail(conn, evidence, run, "commit_conflict")
+        decide(conn, fid, cls, sug)
+        ledger.begin_attempt(conn, ids, nxt, {})
+        if second:
+            fail(conn, evidence, nxt, second)
+        else:
+            ledger.finish_attempt(conn, ids, nxt, None, "COMPLETED")
+    fid, ids, cls, sug = fail(conn, evidence, run_of("orders", "e"), "commit_conflict")
+    decide(conn, fid, cls, sug)                                  # pending: not counted
+    fid2, _, cls2, sug2 = fail(conn, evidence, run_of("orders", "f"), "commit_conflict")
+    decide(conn, fid2, cls2, sug2, action="escalate")            # not_run: not counted
+    now = datetime.datetime.now(datetime.timezone.utc)
+    assert ledger.history_counts(conn, ids.job_id, "commit_conflict", now) == {
+        "retry": {"succeeded": 2, "failed_same": 1, "failed_other": 1}}
+    assert ledger.history_counts(conn, ids.job_id, "commit_conflict", now, env="production") == {}
+    # As known an hour ago: nothing had been observed yet.
+    assert ledger.history_counts(conn, ids.job_id, "commit_conflict",
+                                 now - datetime.timedelta(hours=1)) == {}
+
+
+def test_only_verified_overrides_reach_other_runs(conn, evidence):
+    fid, a, cls, sug = fail(conn, evidence, run_of(key="A"))
+    decide(conn, fid, cls, sug)
+    b = ledger.ensure_run(conn, run_of(key="B"))
+    assert settings(conn, a) == {PARTITIONS: "200"} and settings(conn, b) == {}
+    assert ledger.mark_overrides_succeeded(conn, a) == 1
+    assert ledger.mark_overrides_succeeded(conn, a) == 0
+    assert settings(conn, b) == {PARTITIONS: "200"}
+    [o] = ledger.read_overrides(conn, b)
+    assert not o["own"] and o["from_failure_id"] == fid
+
+
+def test_a_models_setting_is_not_promoted_without_review(conn, evidence):
+    fid, a, cls, sug = fail(conn, evidence, run_of(key="A"))
+    decide(conn, fid, cls, sug, decided_by="jev")
+    assert ledger.mark_overrides_succeeded(conn, a) == 0
+    with conn.cursor() as cur:
+        cur.execute("UPDATE job_overrides SET reviewed_by = 'kim', reviewed_at = now()")
+    conn.commit()
+    assert ledger.mark_overrides_succeeded(conn, a) == 1
+
+
+# ---------------------------------------------------------------- candidates, judgments
+
+def test_candidates_and_judgments_are_stored_once(conn, evidence):
+    fid, ids, cls, sug = fail(conn, evidence, run_of("orders", "r1"), "commit_conflict")
+    cands = [{"candidate_key": "retry|||", "kind": "retry", "rule_id": 18,
+              "rule_snapshot": {"action": "retry"}, "position": 1, "eligible": True},
+             {"candidate_key": "retry_after|||120", "kind": "retry_after", "delay_s": 120,
+              "rule_id": 18, "rule_snapshot": {"action": "retry"}, "position": 2,
+              "eligible": False, "ineligible_reason": "re-run safety is 'unknown'"}]
+    stored = ledger.store_candidates(conn, fid, cands)
+    cands[0]["eligible"] = False                    # a candidate is never changed
+    assert ledger.store_candidates(conn, fid, cands) == stored
+    assert [(c["position"], c["kind"], c["eligible"], c["delay_s"]) for c in stored] == [
+        (1, "retry", True, None), (2, "retry_after", False, 120)]
+    policy = ledger.active_policy(conn, "commit_conflict")
+    assert (policy["mode"], policy["t_accept"], policy["t_reject"]) == ("shadow", None, None)
+    j = {"judge": "jev", "judge_version": "jev-test", "prompt_version": "v1",
+         "policy_id": policy["policy_id"], "score": 0.8, "status": "ok",
+         "context": {"candidate": {"kind": "retry"}}, "context_as_of": T0, "latency_ms": 180}
+    cid = stored[0]["candidate_id"]
+    assert ledger.get_judgment(conn, cid, "jev", "jev-test", "v1") is None
+    ledger.store_judgment(conn, cid, j)
+    ledger.store_judgment(conn, cid, {**j, "score": 0.1})       # asked twice: the first stays
+    got = ledger.get_judgment(conn, cid, "jev", "jev-test", "v1")
+    assert got["status"] == "ok" and got["score"] == pytest.approx(0.8)
+    assert q(conn, "SELECT count(*), max(policy_id) FROM judgment") == [(1, policy["policy_id"])]
+    d, _ = decide(conn, fid, cls, sug, candidate_id=cid, suggestion_id=cid,
+                  policy_id=policy["policy_id"], mode="shadow")
+    assert q(conn, "SELECT candidate_id, suggestion_id, decided_by, mode, policy_id FROM decision"
+             ) == [(cid, cid, "rule", "shadow", policy["policy_id"])]
+
+
+def test_a_policy_for_one_error_type_wins_over_all(conn):
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO cascade_policy (scope, t_reject, t_accept, mode, active)
+                       VALUES ('commit_conflict', 0.2, 0.9, 'shadow', true)""")
+    conn.commit()
+    assert ledger.active_policy(conn, "commit_conflict")["t_accept"] == pytest.approx(0.9)
+    assert ledger.active_policy(conn, "heap")["t_accept"] is None
+
+
+# ---------------------------------------------------------------- write targets
+
+ORDERS = {"kind": "iceberg_table", "identifier": "lake.sales.orders"}
+
+
+def declare(conn, *jobs, safe="yes", outputs=None):
+    return ledger.sync_outputs(conn, [
+        {"scheduler": "airflow:test", "workflow_id": f"dag_{j}", "task_id": "run", "job": j,
+         "outputs": outputs if outputs is not None else [{**ORDERS, "write_mode": "merge",
+                                                          "rerun_safe": safe}]}
+        for j in jobs])
+
+
+def test_declared_outputs_and_rerun_safety(conn):
+    now = lambda: datetime.datetime.now(datetime.timezone.utc)
+    ids = ledger.ensure_run(conn, run_of("writer_a", "r1"))
+    assert ledger.rerun_safety(conn, ids.job_id, now()) == {"declared": False,
+                                                           "rerun_safe": "unknown"}
+    assert declare(conn, "writer_a", safe="unknown") == {"opened": 1, "closed": 0, "kept": 0}
+    assert ledger.rerun_safety(conn, ids.job_id, now()) == {"declared": True,
+                                                           "rerun_safe": "unknown"}
+    before = now()
+    assert declare(conn, "writer_a", safe="yes") == {"opened": 1, "closed": 1, "kept": 0}
+    assert declare(conn, "writer_a", safe="yes") == {"opened": 0, "closed": 0, "kept": 1}
+    assert ledger.rerun_safety(conn, ids.job_id, now())["rerun_safe"] == "yes"
+    assert ledger.rerun_safety(conn, ids.job_id, before)["rerun_safe"] == "unknown"   # as it was
+    # Every output must say yes; one 'no' decides.
+    both = [{**ORDERS, "rerun_safe": "yes"},
+            {"kind": "path", "identifier": "s3a://lake/export/", "rerun_safe": "unknown"}]
+    declare(conn, "writer_a", outputs=both)
+    assert ledger.rerun_safety(conn, ids.job_id, now())["rerun_safe"] == "unknown"
+    both[1]["rerun_safe"] = "no"
+    declare(conn, "writer_a", outputs=both)
+    assert ledger.rerun_safety(conn, ids.job_id, now())["rerun_safe"] == "no"
+    # Removed from the file: closed, not deleted.
+    assert declare(conn)["closed"] == 2
+    assert ledger.rerun_safety(conn, ids.job_id, now()) == {"declared": False,
+                                                           "rerun_safe": "unknown"}
+    assert q(conn, "SELECT count(*) FROM job_output")[0][0] >= 4
+
+
+# ---------------------------------------------------------------- incidents
+
+def conflict(conn, evidence, job, minutes, key="r1"):
+    fid, *_ = fail(conn, evidence, run_of(job, key), "commit_conflict", minutes)
+    return fid
+
+
+def group(conn, fid):
+    return ledger.group_commit_conflict(conn, fid, datetime.datetime.now(datetime.timezone.utc), 600)
+
+
+def backdate(conn, when=T0 - datetime.timedelta(days=1)):
+    """Declarations are made 'now'; the test failures happened at T0."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE job_output SET valid_from = %s", (when,))
+    conn.commit()
+
+
+def test_commit_conflicts_on_one_declared_target_become_one_incident(conn, evidence):
+    declare(conn, "writer_a", "writer_b", "writer_c")
+    backdate(conn)
+    a = conflict(conn, evidence, "writer_a", 0)
+    b = conflict(conn, evidence, "writer_b", 4)
+    c = conflict(conn, evidence, "writer_c", 12)       # 12 min after a, 8 after b
+    first = group(conn, a)
+    assert (first["declared"], first["others"], first["incident_id"], first["alert"]) == (
+        True, 0, None, False)                          # nothing before it: no group yet
+    g = group(conn, b)
+    assert (g["others"], g["writers"], g["members"], g["alert"]) == (1, 1, 2, True)
+    assert g["confidence"] == pytest.approx(0.5)
+    g3 = group(conn, c)                                # chained through b
+    assert (g3["incident_id"], g3["others"], g3["members"], g3["alert"]) == (
+        g["incident_id"], 1, 3, False)                 # one alert for the group
+    assert group(conn, b)["alert"] is False and group(conn, b)["members"] == 3   # repeatable
+    assert q(conn, "SELECT status, error_code, round(confidence::numeric, 3)::float8, opened_at, "
+                   "alerted_at IS NOT NULL FROM incident") == [
+        ("suspected", "commit_conflict", pytest.approx(0.667, abs=1e-3), T0, True)]
+    assert sorted(r[0] for r in q(conn, "SELECT failure_id FROM incident_member")) == [a, b, c]
+    assert ledger.get_decision(conn, b) is None
+
+
+def test_grouping_looks_only_at_the_past(conn, evidence):
+    declare(conn, "writer_a", "writer_b")
+    backdate(conn)
+    a = conflict(conn, evidence, "writer_a", 0)
+    b = conflict(conn, evidence, "writer_b", 4)
+    # a is judged late, after b was stored: b failed after a, so it is not a's past.
+    assert group(conn, a)["others"] == 0
+    # As of a moment before b had been collected, b does not exist for anyone.
+    long_ago = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    assert ledger.group_commit_conflict(conn, b, long_ago, 600)["others"] == 0
+    assert q(conn, "SELECT count(*) FROM incident") == [(0,)]
+
+
+def test_no_group_outside_the_window_or_without_a_shared_declared_target(conn, evidence):
+    declare(conn, "writer_a", "writer_b")
+    backdate(conn)
+    conflict(conn, evidence, "writer_a", 0)
+    late = conflict(conn, evidence, "writer_b", 11)                    # 11 min later
+    assert group(conn, late)["others"] == 0
+    conflict(conn, evidence, "writer_a", 20, key="r2")
+    same_job = conflict(conn, evidence, "writer_a", 21, key="r3")     # only its own earlier failure
+    assert group(conn, same_job)["others"] == 0
+    undeclared = conflict(conn, evidence, "writer_x", 21)
+    g = group(conn, undeclared)
+    assert (g["declared"], g["others"]) == (False, 0)
+    other_cause, *_ = fail(conn, evidence, run_of("writer_b", "r9"), "s3_slowdown", 21)
+    assert group(conn, other_cause)["others"] == 0                     # not a commit conflict
+    assert q(conn, "SELECT count(*) FROM incident") == [(0,)]
+
+
+def test_a_target_declared_after_the_failure_does_not_group_it(conn, evidence):
+    declare(conn, "writer_a", "writer_b")            # declared now; the failures are at T0
+    conflict(conn, evidence, "writer_a", 0)
+    b = conflict(conn, evidence, "writer_b", 4)
+    assert group(conn, b) == {"declared": False, "others": 0, "writers": 0, "incident_id": None,
+                              "members": 0, "confidence": None, "alert": False}
