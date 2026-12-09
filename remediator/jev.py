@@ -25,7 +25,10 @@ import urllib.request
 
 from remediator import config
 
-PROMPT_VERSION = "v1"
+# v1 sent raw counters and many 'unknown's and got scores within 0.1 of each other. v2
+# keeps the question and changes the state (shadow.build_context); it was chosen on the
+# dev half of the evaluation set (jev_eval.py; the set itself is kept privately).
+PROMPT_VERSION = "v2"
 QUESTION_NAME = "run_success"
 QUESTION = ("Given the failure described in the state, will the next attempt of this run "
             "complete successfully if the action in `candidate` is taken?")

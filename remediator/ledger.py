@@ -534,6 +534,80 @@ def history_counts(conn, job_id: int, error_code: str, as_of, days: int = 30,
     return out
 
 
+def precedents(conn, job_id: int, job_run_id: int | None, error_code: str, candidate: dict,
+               as_of, days: int = 30, env: str | None = None) -> dict:
+    """Count what followed this candidate's action before, as known at as_of.
+
+    "Same action" is the same kind on the same setting; "same value" is also the same
+    value, or for a re-run as-is the same band of delay (candidates.delay_band). Only
+    final results observed by as_of are counted, one per decision.
+
+    Returns:
+        {scope: {succeeded, failed_same, failed_other}} for the scopes
+        job_error_action    this job, this error type, same action
+        job_error_value     this job, this error type, same value
+        job_action          this job, any error type, same action
+        job_value           this job, any error type, same value
+        others_error_action other jobs, this error type, same action
+        others_error_value  other jobs, this error type, same value
+        run_value           earlier attempts of this run, same value
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT f.job_id, f.job_run_id, d.error_code, d.action,
+                   COALESCE(c.target_path, f.suggest_path), COALESCE(c.to_value, f.suggest_to),
+                   COALESCE(c.delay_s, f.delay_s), o.status
+            FROM decision d
+            JOIN outcome  o ON o.decision_id = d.decision_id
+            JOIN failures f ON f.failure_id = d.failure_id
+            LEFT JOIN candidate c ON c.candidate_id = d.candidate_id
+            WHERE (f.job_id = %s OR d.error_code = %s) AND d.action <> 'escalate'
+              AND o.status IN ('succeeded', 'failed_same', 'failed_other')
+              AND o.observed_at <= %s
+              AND d.decided_at > %s::timestamptz - make_interval(days => %s)
+              AND (%s::text IS NULL OR o.env = %s)""",
+                    (job_id, error_code, as_of, as_of, days, env, env))
+        rows = cur.fetchall()
+    conn.commit()
+    return count_precedents(rows, job_id, job_run_id, error_code, candidate)
+
+
+def count_precedents(rows, job_id: int, job_run_id: int | None, error_code: str,
+                     candidate: dict) -> dict:
+    """Sort past results into the scopes of precedents(). No database access.
+
+    Args:
+        rows: (job_id, job_run_id, error_code, kind, target_path, to_value, delay_s,
+            status) of every past decision that has a final result.
+    """
+    from remediator import candidates          # candidates imports nothing from here
+
+    def value(kind, to_value, delay_s):
+        return to_value if kind == "adjust" else candidates.delay_band(delay_s)
+
+    kind, path = candidate["kind"], candidate.get("target_path")
+    mine = value(kind, candidate.get("to_value"), candidate.get("delay_s"))
+    out = {scope: {"succeeded": 0, "failed_same": 0, "failed_other": 0}
+           for scope in ("job_error_action", "job_error_value", "job_action", "job_value",
+                         "others_error_action", "others_error_value", "run_value")}
+    for r_job, r_run, r_code, r_kind, r_path, r_to, r_delay, status in rows:
+        if (r_kind, r_path) != (kind, path):
+            continue
+        same = value(r_kind, r_to, r_delay) == mine
+        scopes = []
+        if r_job == job_id:
+            scopes += ["job_action"] + (["job_value"] if same else [])
+            if r_code == error_code:
+                scopes += ["job_error_action"] + (["job_error_value"] if same else [])
+            if same and job_run_id is not None and r_run == job_run_id:
+                scopes.append("run_value")
+        elif r_code == error_code:
+            scopes += ["others_error_action"] + (["others_error_value"] if same else [])
+        for scope in scopes:
+            out[scope][status] += 1
+    return out
+
+
 # ---------------------------------------------------------------- decisions
 
 def get_decision(conn, failure_id: int) -> dict | None:

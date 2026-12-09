@@ -126,7 +126,9 @@ def test_rerun_safety_is_declared_so_the_delay_alternative_is_eligible(declared)
     assert 240 <= d.delay_s <= 300                             # the rule's delay, jittered
     assert [(c["kind"], c["delay_s"], c["eligible"]) for c in declared["ledger"].candidates] == [
         ("retry_after", d.delay_s, True), ("retry_after", 120, True)]
-    assert fake.states[0]["rerun"] == {"outputs_declared": True, "rerun_safe": "yes"}
+    assert [s["candidate"]["action"] for s in fake.states] == [
+        f"re-run with no change after waiting {d.delay_s} seconds",
+        "re-run with no change after waiting 120 seconds"]
 
 
 def test_an_undeclared_writer_is_not_grouped(world):

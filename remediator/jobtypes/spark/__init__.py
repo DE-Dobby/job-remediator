@@ -54,6 +54,9 @@ class SparkJobType:
     def signals(self, ev: dict, cls: dict) -> list[tuple[str, str, str | None, str]]:
         return signals.extract(ev)
 
+    def ranges(self, ev: dict, cls: dict) -> dict:
+        return signals.coarse(ev)
+
     def current_value(self, path: str, cfg: dict):
         return classifier.current_value(path, cfg)
 

@@ -27,6 +27,29 @@ def key(c: dict) -> str:
                     for f in ("kind", "target_path", "to_value", "delay_s"))
 
 
+def delay_band(delay_s) -> str:
+    """Name the range a re-run's wait falls in. A jittered delay differs by seconds from
+    one failure to the next; the band is what makes two of them the same choice."""
+    if not delay_s:
+        return "none"
+    for limit, name in ((60, "under_60s"), (180, "60s_to_180s"), (360, "180s_to_360s"),
+                        (900, "360s_to_900s")):
+        if delay_s < limit:
+            return name
+    return "over_900s"
+
+
+def ladder(c: dict) -> dict | None:
+    """Return where an adjustment stands on its rule's steps: the step it moves to
+    (1 = the first), how many there are and how many are left after it. None for a
+    candidate that is not an adjustment or whose value is not one of the steps."""
+    steps = [str(s) for s in (c.get("rule_snapshot") or {}).get("steps") or []]
+    if c.get("kind") != rules.ADJUST or str(c.get("to_value")) not in steps:
+        return None
+    i = steps.index(str(c["to_value"]))
+    return {"step": i + 1, "steps": len(steps), "steps_left_after": len(steps) - i - 1}
+
+
 def generate(sug: dict, rule: dict | None, retryable: bool | None) -> list[dict]:
     """Build a failure's candidates: the rule's answer first, then its allowed delay.
 

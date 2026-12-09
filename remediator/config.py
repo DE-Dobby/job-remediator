@@ -15,6 +15,7 @@ the value the local k3d stack uses.
     REMEDIATOR_INCIDENT_WINDOW_S  how far back commit conflicts on one table are grouped
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
+    REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
 
 The Jev API key is the one exception: it is read from the process environment only
 (JEV_API_KEY), never from .env. Without it nothing is sent to Jev.
@@ -73,6 +74,8 @@ OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")
 JEV_ENDPOINT = get("REMEDIATOR_JEV_ENDPOINT", "https://api.typesafe.ai/v1/systemone")
 JEV_TIMEOUT_S = float(get("REMEDIATOR_JEV_TIMEOUT_S", "3"))
+# Labeled pairs built from a ledger. Kept outside the repository (private/ is ignored).
+JEV_EVAL_FILE = ROOT / pathlib.Path(get("REMEDIATOR_JEV_EVAL") or "private/jev_eval.json")
 
 
 def jev_api_key() -> str | None:

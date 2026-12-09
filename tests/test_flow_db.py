@@ -119,7 +119,7 @@ def test_commit_conflict_group_and_shadow_scores(db):
                for j in ("writer_a", "writer_b", "writer_c")]
     assert ledger.sync_outputs(db["conn"], writers)["opened"] == 3
     db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
-    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] == 120 else 0.4)
+    fake = FakeJev(lambda state: 0.9 if "waiting 120 s" in state["candidate"]["action"] else 0.4)
     out = [db["play"](job, "r1", {1: "commit_conflict"}, jev=fake, failed_at=at)[1]
            for job, at in (("writer_a", "2026-11-20T03:00:00Z"), ("writer_b", "2026-11-20T03:04:00Z"),
                            ("writer_c", "2026-11-20T03:08:00Z"))]
@@ -132,17 +132,17 @@ def test_commit_conflict_group_and_shadow_scores(db):
     assert db["q"]("""SELECT c.position, c.kind, c.delay_s, c.eligible, j.judge, j.judge_version,
                              j.prompt_version, j.status, round(j.score::numeric, 2)::float8,
                              j.policy_id IS NOT NULL, j.context->'candidate'->>'kind',
-                             j.context->'failure'->>'job'
+                             j.context->'track_record'->>'this_exact_change_on_this_job'
                       FROM candidate c JOIN judgment j USING (candidate_id)
                       WHERE c.failure_id = 2 ORDER BY c.position""") == [
-        (1, "retry_after", out[1].delay_s, True, "jev", "jev-fake", "v1", "ok", 0.4, True,
-         "retry_after", "job A"),
-        (2, "retry_after", 120, True, "jev", "jev-fake", "v1", "ok", 0.9, True, "retry_after", "job A")]
+        (1, "retry_after", out[1].delay_s, True, "jev", "jev-fake", "v2", "ok", 0.4, True,
+         "retry_after", "never tried"),
+        (2, "retry_after", 120, True, "jev", "jev-fake", "v2", "ok", 0.9, True, "retry_after",
+         "never tried")]
     assert db["q"]("SELECT count(*) FROM judgment") == [(6,)]
     assert db["q"]("SELECT DISTINCT decided_by, action, suggestion_id FROM decision") == [
         ("rule", "retry_after", None)]
-    assert fake.states[2]["same_table"] == {"targets_declared": True, "window_s": 600,
-                                            "other_failures": 1, "other_writers": 1}
+    assert fake.states[2]["failure"]["other_jobs_failing_on_same_table"] == 1
     assert db["q"]("SELECT count(*) FROM signals WHERE key = 'exception=CommitFailedException'") == [(3,)]
 
 

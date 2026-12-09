@@ -4,13 +4,14 @@ The decision does not read any of it. In shadow mode the rule decides exactly as
 does without a model; the stored scores are what thresholds are later tuned on
 (docs/ontology.md, sections 6 and 7).
 
-    build_context(...)   the allow-listed facts about one failure and one candidate
+    build_context(...)   the allow-listed facts about one failure, one candidate and what
+                         that candidate's action did before
     band(score, policy)  accepted / rejected / ambiguous, once a policy has thresholds
     score(...)           one Jev call per eligible candidate, stored; never raises
 
 What may be sent is decided in build_context and nowhere else: categories, signal keys
-from the fixed vocabulary, counts, and the candidate's own knob. No log line, no
-message, no configuration value, no job, table, pod or host name. A job is "job A".
+from the fixed vocabulary, ranges, counts, and the candidate's own knob. No log line, no
+message, no other configuration value, no job, table, pod or host name.
 """
 from __future__ import annotations
 
@@ -22,50 +23,72 @@ UNKNOWN = "unknown"
 JUDGE = "jev"
 
 
-def build_context(*, run, cls: dict, provenance: str | None, signal_keys: list[str],
-                  max_tries: int, asis_retries: int, asis_cap: int, history: dict | None,
-                  group: dict | None, rerun: dict | None, window_s: int,
-                  candidate: dict) -> dict:
+def _record(counts: dict | None) -> str:
+    """Say what followed an action before, in words: a model reads '2 of 3' better than
+    three counters, and a string made here holds nothing a job wrote."""
+    if counts is None:
+        return UNKNOWN
+    done = counts.get("succeeded", 0)
+    tried = done + counts.get("failed_same", 0) + counts.get("failed_other", 0)
+    if not tried:
+        return "never tried"
+    if not done:
+        return f"failed again {tried} of {tried} times"
+    return f"completed {done} of {tried} times"
+
+
+def _action(candidate: dict) -> str:
+    """Say the candidate as one plain sentence, from its kind and its own knob."""
+    if candidate["kind"] == "adjust":
+        return (f"change {candidate.get('target_path')} from {candidate.get('from_value')} "
+                f"to {candidate.get('to_value')} and re-run")
+    if candidate["kind"] == "retry":
+        return "re-run immediately with no change"
+    return f"re-run with no change after waiting {candidate.get('delay_s')} seconds"
+
+
+def build_context(*, run, cls: dict, signal_keys: list[str], max_tries: int,
+                  group: dict | None, candidate: dict, evidence: dict | None,
+                  precedent: dict | None, ladder: dict | None) -> dict:
     """Build the state Jev is asked about, from an allow-list.
 
-    A fact that cannot be known is written as 'unknown', never left out and never
-    assumed to be fine.
+    Three parts: what failed and what points to the cause, what is proposed, and what
+    the same action did before. The last is what the score mostly moves on: on the
+    evaluation set (jev_eval) a state of raw counters and unknowns kept every score near
+    0.5, and the same facts said shortly spread them.
 
     Args:
-        run: the failed attempt (only its attempt number, job type and job kind are used).
+        run: the failed attempt (only its attempt number is used).
         cls: the classification (only error_code and failure_mode are used).
-        provenance: 'reproduced' or 'by_name' for the error type's rule.
         signal_keys: the failure's fixed-vocabulary signal keys.
-        history: ledger.history_counts() output, or None if it could not be read.
         group: ledger.group_commit_conflict() output, or None for other error types.
-        rerun: ledger.rerun_safety() output, or None if it could not be read.
-        window_s: the grouping window behind `group`.
         candidate: the candidate being scored.
+        evidence: the job type's ranges behind the classification, or None. A range
+            that says nothing ('unknown', 'none') is left out.
+        precedent: ledger.precedents() output for this candidate, or None if it could
+            not be read; then every record is 'unknown', not 'never tried'.
+        ladder: candidates.ladder() output, or None when it does not apply.
     """
-    if group is None:
-        same_table = UNKNOWN
-    else:
-        same_table = {"targets_declared": bool(group["declared"]), "window_s": window_s,
-                      "other_failures": group["others"] if group["declared"] else UNKNOWN,
-                      "other_writers": group["writers"] if group["declared"] else UNKNOWN}
+    p = precedent or {}
     return {
-        "failure": {"job": "job A", "job_type": run.job_type, "job_kind": run.job_kind,
-                    "attempt": run.attempt, "max_attempts": max_tries},
-        "error_type": {"error_code": cls["error_code"],
-                       "failure_mode": cls.get("failure_mode") or UNKNOWN,
-                       "rule_provenance": provenance or UNKNOWN},
-        "signals": sorted(signal_keys),
-        "this_run": {"earlier_attempts": run.attempt - 1, "as_is_reruns": asis_retries,
-                     "as_is_cap": asis_cap},
-        "this_job": UNKNOWN if history is None else {"window_days": 30, "outcomes": history},
-        "same_table": same_table,
-        "upstream": UNKNOWN,
-        "rerun": ({"outputs_declared": UNKNOWN, "rerun_safe": UNKNOWN} if rerun is None else
-                  {"outputs_declared": bool(rerun["declared"]),
-                   "rerun_safe": rerun["rerun_safe"]}),
-        "candidate": {"kind": candidate["kind"], "target_path": candidate.get("target_path"),
-                      "from": candidate.get("from_value"), "to": candidate.get("to_value"),
-                      "delay_s": candidate.get("delay_s")},
+        "failure": {
+            "error_type": cls["error_code"], "failure_mode": cls.get("failure_mode") or UNKNOWN,
+            "attempt": run.attempt, "attempts_allowed": max_tries,
+            "signals": sorted(signal_keys),
+            "evidence": {k: v for k, v in (evidence or {}).items() if v not in (UNKNOWN, "none")},
+            "other_jobs_failing_on_same_table": (
+                "not applicable" if group is None else
+                group["others"] if group["declared"] else UNKNOWN)},
+        "candidate": {"action": _action(candidate), "kind": candidate["kind"],
+                      "changes_a_setting": candidate["kind"] == "adjust",
+                      "ladder": ladder or "not applicable"},
+        "track_record": {
+            "this_exact_change_on_this_job": _record(p.get("job_value")),
+            "this_kind_of_change_on_this_job": _record(p.get("job_action")),
+            "this_exact_change_on_other_jobs_with_this_error": _record(p.get("others_error_value")),
+            "this_kind_of_change_on_other_jobs_with_this_error":
+                _record(p.get("others_error_action")),
+            "already_tried_in_this_run": _record(p.get("run_value"))},
     }
 
 

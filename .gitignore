@@ -1,6 +1,10 @@
 # Secrets
 .env
 
+# The Jev evaluation set and what replaying it writes: the owner's, never committed
+private/
+jev_eval*.json
+
 # Cluster state, data and downloaded jars (host-local)
 .data/
 

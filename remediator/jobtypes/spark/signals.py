@@ -109,3 +109,51 @@ def extract(ev: dict) -> list[tuple[str, str, str | None, str]]:
         if mx and med and mx / med >= classifier.SKEW_RATIO:
             add("stage.skew", "stage_shape", source="history")
     return [out[k] for k in sorted(out)]
+
+
+def _bucket(ratio: float | None, edges: tuple[tuple[float, str], ...], top: str) -> str:
+    """Name the range a ratio falls in; 'unknown' without one."""
+    if ratio is None:
+        return "unknown"
+    for limit, name in edges:
+        if ratio < limit:
+            return name
+    return top
+
+
+def coarse(ev: dict) -> dict:
+    """Return the numbers behind a classification as ranges, never as values.
+
+    These go to a model next to the signal keys, so each is a category name written
+    here: how much of the heap one task has the spill and the shuffle partitions took,
+    how uneven the failed stage's tasks were, how many executors died.
+
+    Returns:
+        {executors_failed, failed_stage_tasks, spill_to_task_heap,
+         shuffle_partition_to_task_heap, slowest_task_to_median, heap_peak_to_limit}
+    """
+    cfg = ev.get("config") or {}
+    heap = classifier._task_heap_mb(cfg) * 2**20
+    stages = (ev.get("history") or {}).get("failed_stages") or []
+    executors = ev.get("executors") or []
+    died = [e for e in executors if e.get("exit_code") not in (0, None)]
+    spill = max(((s.get("spill") or 0) for s in stages), default=0)
+    each = max(((s.get("shuffle_input") or 0) / s["num_tasks"]
+                for s in stages if s.get("num_tasks")), default=0)
+    spread = max((s["task_max_ms"] / s["task_median_ms"] for s in stages
+                  if s.get("task_max_ms") and s.get("task_median_ms")), default=None)
+    tasks = min((s["num_tasks"] for s in stages if s.get("num_tasks")), default=None)
+    peak = max(((e.get("jvm_heap_peak") or 0) for e in executors), default=0)
+    limit = classifier._mib(cfg.get("executor_memory")) * 2**20
+    return {
+        "executors_failed": ("unknown" if not executors else "none" if not died else
+                             "all" if len(died) == len(executors) else "some"),
+        "failed_stage_tasks": _bucket(tasks, ((2, "one"), (9, "2_to_8")), "more_than_8"),
+        "spill_to_task_heap": ("none" if not spill else _bucket(
+            spill / heap, ((0.5, "under_half"), (2, "half_to_2x")), "over_2x")),
+        "shuffle_partition_to_task_heap": ("unknown" if not each else _bucket(
+            each / heap, ((0.25, "under_quarter"), (1, "quarter_to_1x")), "over_1x")),
+        "slowest_task_to_median": _bucket(spread, ((2, "under_2x"), (5, "2x_to_5x")), "over_5x"),
+        "heap_peak_to_limit": ("unknown" if not peak or not limit else _bucket(
+            peak / limit, ((0.5, "under_half"), (0.9, "half_to_90pct")), "over_90pct")),
+    }

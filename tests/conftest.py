@@ -292,6 +292,17 @@ class FakeLedger:
                 out[d["action"]][status] += 1
         return out
 
+    def precedents(self, conn, job_id, job_run_id, error_code, candidate, as_of, days=30,
+                   env=None):
+        rows = []
+        for d in self.decisions:
+            status = self.outcomes[d["decision_id"]]
+            c = next((c for c in self.candidates if c["candidate_id"] == d["candidate_id"]), None)
+            if c and status in ledger.RESULTS:
+                rows.append((d["ids"].job_id, d["ids"].job_run_id, d["error_code"], d["action"],
+                             c.get("target_path"), c.get("to_value"), c.get("delay_s"), status))
+        return ledger.count_precedents(rows, job_id, job_run_id, error_code, candidate)
+
     # --- decisions
     def get_decision(self, conn, failure_id):
         d = next((d for d in self.decisions if d["failure_id"] == failure_id), None)
@@ -388,6 +399,7 @@ class FixtureJobType:
     default_value = staticmethod(SPARK.default_value)
     usage = staticmethod(SPARK.usage)
     signals = staticmethod(SPARK.signals)
+    ranges = staticmethod(SPARK.ranges)
 
     def __init__(self, evidence, script, blocked=None, failed_at=None, mutate=None):
         self.evidence, self.script, self.submitted = evidence, script, {}

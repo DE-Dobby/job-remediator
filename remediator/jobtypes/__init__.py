@@ -51,6 +51,10 @@ class JobType(Protocol):
         """Return the failure's facts as (key, kind, value, source), every key from the job
         type's fixed vocabulary. No free text: these are what may leave for a model."""
 
+    def ranges(self, ev: dict, cls: dict) -> dict:
+        """Optional. Return the numbers behind the classification as {name: range name},
+        every name and range from the job type's own code. Sent to a model like signals."""
+
     def current_value(self, path: str, cfg: dict):
         """Return the value a rule's target_path has in a config snapshot, or None."""
 

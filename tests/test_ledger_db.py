@@ -390,6 +390,55 @@ def test_history_counts_only_results_once_per_run(conn, evidence):
                                  now - datetime.timedelta(hours=1)) == {}
 
 
+def test_precedents_are_counted_by_job_error_action_and_value(conn, evidence):
+    """What a candidate's action did before: same job or other jobs, same action or the
+    very same value, and never a result that was not yet observed."""
+    runs = {}
+    for job, key, second in (("orders", "a", None), ("orders", "b", None),
+                             ("orders", "c", "commit_conflict"), ("orders", "d", "s3_slowdown"),
+                             ("returns", "a", None)):
+        run, nxt = run_of(job, key), run_of(job, key, 2)
+        fid, ids, cls, sug = fail(conn, evidence, run, "commit_conflict")
+        decide(conn, fid, cls, sug)
+        ledger.begin_attempt(conn, ids, nxt, {})
+        if second:
+            fail(conn, evidence, nxt, second)
+        else:
+            ledger.finish_attempt(conn, ids, nxt, None, "COMPLETED")
+        runs[job, key] = ids
+    fid, ids, cls, sug = fail(conn, evidence, run_of("orders", "e"), "commit_conflict")
+    decide(conn, fid, cls, sug)                                  # pending: not counted
+    now = q(conn, "SELECT now()")[0][0]             # the clock the results were stamped by
+    zero = {"succeeded": 0, "failed_same": 0, "failed_other": 0}
+    mine = {"succeeded": 2, "failed_same": 1, "failed_other": 1}
+
+    def got(candidate, ids=ids, at=now, **kw):
+        return ledger.precedents(conn, ids.job_id, ids.job_run_id, "commit_conflict", candidate,
+                                 at, **kw)
+
+    rules_own = got({"kind": "retry_after", "delay_s": sug["delay_s"] + 31})   # jitter: same band
+    assert rules_own == {
+        "job_error_action": mine, "job_error_value": mine, "job_action": mine, "job_value": mine,
+        "others_error_action": {**zero, "succeeded": 1},
+        "others_error_value": {**zero, "succeeded": 1}, "run_value": zero}
+    shorter = got({"kind": "retry_after", "delay_s": 120})       # same action, another value
+    assert (shorter["job_error_action"], shorter["job_error_value"]) == (mine, zero)
+    assert (shorter["others_error_action"]["succeeded"], shorter["others_error_value"]) == (1, zero)
+    assert set(map(str, got({"kind": "retry"}).values())) == {str(zero)}        # another action
+    # Asked for the run whose first re-run failed: that is this run's own record.
+    assert got({"kind": "retry_after", "delay_s": 240}, ids=runs["orders", "c"])["run_value"] == {
+        **zero, "failed_same": 1}
+    # Another error type on the same job: only the scopes that ignore the error type.
+    other = ledger.precedents(conn, ids.job_id, None, "s3_slowdown",
+                              {"kind": "retry_after", "delay_s": 240}, now)
+    assert (other["job_error_action"], other["job_action"], other["others_error_action"]) == (
+        zero, mine, zero)
+    assert got({"kind": "retry_after", "delay_s": 240}, env="production")["job_action"] == zero
+    # As known an hour ago: nothing had been observed yet.
+    before = got({"kind": "retry_after", "delay_s": 240}, at=now - datetime.timedelta(hours=1))
+    assert set(map(str, before.values())) == {str(zero)}
+
+
 def test_only_verified_overrides_reach_other_runs(conn, evidence):
     fid, a, cls, sug = fail(conn, evidence, run_of(key="A"))
     decide(conn, fid, cls, sug)

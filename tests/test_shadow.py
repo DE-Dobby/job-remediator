@@ -16,6 +16,7 @@ RETRY_RULE = {"rule_id": 18, "error_code": "commit_conflict", "action": "retry",
               "condition": None, "max_retries": None, "delay_s": None, "allowed_delays": [120]}
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
 ORDERS = "lake.sales.orders"
+ALTERNATIVE = "after waiting 120 seconds"
 
 
 # ---------------------------------------------------------------- candidates
@@ -73,7 +74,7 @@ def declare(world, job, safe):
 
 def test_both_candidates_are_scored_and_stored_and_the_rule_still_decides(world):
     declare(world, "orders", "yes")
-    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] == 120 else 0.4)
+    fake = FakeJev(lambda state: 0.9 if ALTERNATIVE in state["candidate"]["action"] else 0.4)
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
     led = world["ledger"]
     # The rule's: its own delay (240s plus the failure's share of the 60s jitter).
@@ -83,8 +84,8 @@ def test_both_candidates_are_scored_and_stored_and_the_rule_still_decides(world)
         (1, "retry_after", d.delay_s, True), (2, "retry_after", 120, True)]
     assert [(j["candidate_id"], j["judge"], j["judge_version"], j["prompt_version"],
              j["policy_id"], j["status"], j["score"], j["latency_ms"]) for j in led.judgments] == [
-        (1, "jev", "jev-fake", "v1", 1, "ok", 0.4, 180),
-        (2, "jev", "jev-fake", "v1", 1, "ok", 0.9, 180)]
+        (1, "jev", "jev-fake", "v2", 1, "ok", 0.4, 180),
+        (2, "jev", "jev-fake", "v2", 1, "ok", 0.9, 180)]
     assert all(j["context"] == s and j["context_as_of"] is not None
                for j, s in zip(led.judgments, fake.states))            # exactly what was sent
     [dec] = led.decisions
@@ -100,8 +101,8 @@ def test_an_alternative_needs_declared_rerun_safety(world):
     first, second = world["ledger"].candidates
     assert (first["eligible"], second["eligible"]) == (True, False)
     assert second["ineligible_reason"].startswith("re-run safety is 'unknown'")
-    assert [s["candidate"]["delay_s"] for s in fake.states] == [d.delay_s]
-    assert fake.states[0]["rerun"] == {"outputs_declared": False, "rerun_safe": "unknown"}
+    assert [s["candidate"]["action"] for s in fake.states] == [
+        f"re-run with no change after waiting {d.delay_s} seconds"]
 
 
 def test_an_unsafe_job_gets_no_alternative_either(world):
@@ -137,11 +138,62 @@ def test_an_adjustment_is_scored_with_its_own_knob(world):
     _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"}, jev=fake)
     assert d.applied == {PARTITIONS: "200"}
     [state] = fake.states
-    assert state["candidate"] == {"kind": "adjust", "target_path": PARTITIONS, "from": "8",
-                                  "to": "200", "delay_s": None}
-    assert state["error_type"] == {"error_code": "skew_partition",
-                                   "failure_mode": state["error_type"]["failure_mode"],
-                                   "rule_provenance": "reproduced"}
+    assert state["candidate"] == {
+        "action": f"change {PARTITIONS} from 8 to 200 and re-run", "kind": "adjust",
+        "changes_a_setting": True, "ladder": {"step": 1, "steps": 3, "steps_left_after": 2}}
+    assert state["failure"]["error_type"] == "skew_partition"
+    assert set(state["track_record"].values()) == {"never tried"}
+
+
+def test_the_track_record_is_what_the_same_action_did_before(world):
+    """Run 1: 200 partitions fail again, 400 complete. Run 2 starts from the verified 400,
+    so its failure is asked about 800: a value never tried, on a setting with a record."""
+    world["play"]("skew_agg", "r1", {1: "skew_agg", 2: "skew_agg", 3: None})
+    fake = FakeJev()
+    world["play"]("skew_agg", "r2", {1: "skew_agg", 2: None}, jev=fake)
+    [state] = fake.states
+    assert state["candidate"]["action"] == f"change {PARTITIONS} from 400 to 800 and re-run"
+    assert state["track_record"] == {
+        "this_exact_change_on_this_job": "never tried",
+        "this_kind_of_change_on_this_job": "completed 1 of 2 times",
+        "this_exact_change_on_other_jobs_with_this_error": "never tried",
+        "this_kind_of_change_on_other_jobs_with_this_error": "never tried",
+        "already_tried_in_this_run": "never tried"}
+    # Another job with the same error: the first job's record is the other jobs' record.
+    fake = FakeJev()
+    world["play"]("skew_agg_2", "r1", {1: "skew_agg"}, jev=fake)
+    record = fake.states[0]["track_record"]
+    assert record["this_exact_change_on_this_job"] == "never tried"
+    assert record["this_exact_change_on_other_jobs_with_this_error"] == "failed again 1 of 1 times"
+    assert record["this_kind_of_change_on_other_jobs_with_this_error"] == "completed 2 of 3 times"
+
+
+def test_delay_bands_and_ladder_positions():
+    assert [candidates.delay_band(d) for d in (None, 0, 30, 120, 241, 300, 600, 3600)] == [
+        "none", "none", "under_60s", "60s_to_180s", "180s_to_360s", "180s_to_360s",
+        "360s_to_900s", "over_900s"]
+    rule = {"steps": ["512m", "640m", "1g"]}
+    step = {"kind": "adjust", "to_value": "1g", "rule_snapshot": rule}
+    assert candidates.ladder(step) == {"step": 3, "steps": 3, "steps_left_after": 0}
+    assert candidates.ladder({**step, "to_value": "640m"})["steps_left_after"] == 1
+    assert candidates.ladder({**step, "to_value": "2g"}) is None        # not one of the steps
+    assert candidates.ladder({"kind": "retry", "rule_snapshot": rule}) is None
+
+
+def test_evidence_ranges_are_names_not_numbers(evidence):
+    """What stands behind a classification leaves as a range written in the code."""
+    ev = evidence("skew_agg")
+    poison(ev)
+    got = core.jobtypes.get("spark").ranges(ev, {})
+    assert set(got) == {"executors_failed", "failed_stage_tasks", "spill_to_task_heap",
+                        "shuffle_partition_to_task_heap", "slowest_task_to_median",
+                        "heap_peak_to_limit"}
+    assert got["spill_to_task_heap"] in ("under_half", "half_to_2x", "over_2x")
+    assert got["slowest_task_to_median"] == "over_5x"
+    assert jev.unsafe_strings(got) == []
+    assert not any(ch.isdigit() and v.replace("_", "").isdigit() for v in got.values() for ch in v)
+    empty = core.jobtypes.get("spark").ranges({"config": {}}, {})
+    assert set(empty.values()) == {"unknown", "none"}
 
 
 @pytest.mark.parametrize("fixture", sorted(set(JOBS) | set(NAMED)))
@@ -231,7 +283,7 @@ def test_with_thresholds_the_first_accepted_is_stored_as_the_suggestion_only(wor
     """Shadow with thresholds set: Jev prefers the other delay, the rule still uses its own."""
     declare(world, "orders", "yes")
     world["ledger"].policy = {"policy_id": 7, "mode": "shadow", "t_reject": 0.2, "t_accept": 0.8}
-    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] == 120 else 0.4)
+    fake = FakeJev(lambda state: 0.9 if ALTERNATIVE in state["candidate"]["action"] else 0.4)
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
     [dec] = world["ledger"].decisions
     assert d.action == "retry_after" and d.delay_s >= 240
@@ -239,7 +291,7 @@ def test_with_thresholds_the_first_accepted_is_stored_as_the_suggestion_only(wor
     assert {j["policy_id"] for j in world["ledger"].judgments} == {7}
     # Both accepted: the first in generation order wins, not the highest score.
     world["play"]("orders", "r2", {1: "commit_conflict"},
-                  jev=FakeJev(lambda state: 0.99 if state["candidate"]["delay_s"] == 120 else 0.85))
+                  jev=FakeJev(lambda state: 0.99 if ALTERNATIVE in state["candidate"]["action"] else 0.85))
     assert world["ledger"].decisions[-1]["suggestion_id"] == 3
 
 
@@ -248,8 +300,7 @@ def test_with_thresholds_the_first_accepted_is_stored_as_the_suggestion_only(wor
 SECRETS = ["SECRETJOB", "SECRETRUN", "SECRETDAG", "SECRETTASK", "secret-table", "s3a://secret-bucket",
            "secret-host.internal", "hunter2", "SecretPipelineException", "secret message",
            "secret-pod", "SECRET_CONDITION/with path", "secret-user"]
-STATE_KEYS = {"failure", "error_type", "signals", "this_run", "this_job", "same_table",
-              "upstream", "rerun", "candidate"}
+STATE_KEYS = {"failure", "candidate", "track_record"}
 
 
 def poison(ev, shape=False):
@@ -306,16 +357,18 @@ def test_no_raw_text_conf_value_or_identifier_is_sent_to_jev(world, fixture):
         for secret in SECRETS:
             assert secret.lower() not in sent.lower(), (secret, sent)
         assert set(state) == STATE_KEYS
-        assert state["failure"]["job"] == "job A"
-        assert set(state["candidate"]) == {"kind", "target_path", "from", "to", "delay_s"}
+        assert set(state["candidate"]) == {"action", "kind", "changes_a_setting", "ladder"}
+        assert set(state["failure"]) == {"error_type", "failure_mode", "attempt",
+                                         "attempts_allowed", "signals", "evidence",
+                                         "other_jobs_failing_on_same_table"}
         assert jev.unsafe_strings(state) == []
         # Signals are keys from the fixed vocabulary, nothing else.
-        assert all(isinstance(k, str) and "secret" not in k.lower() for k in state["signals"])
+        assert all(isinstance(k, str) and "secret" not in k.lower()
+                   for k in state["failure"]["signals"])
     # The same holds for what is kept: the stored context is what was sent.
     assert [j["context"] for j in led.judgments] == fake.states
     if fixture == "commit_conflict":
-        assert fake.states[0]["same_table"] == {"targets_declared": True, "window_s": 600,
-                                                "other_failures": 1, "other_writers": 1}
+        assert fake.states[0]["failure"]["other_jobs_failing_on_same_table"] == 1
 
 
 def test_signals_never_carry_text_a_job_wrote(evidence):
@@ -336,23 +389,31 @@ def test_the_context_is_built_only_from_the_listed_facts():
            "error_text": "secret message", "error_class": "SecretPipelineException",
            "evidence": ["secret message"]}
     ctx = shadow.build_context(
-        run=run, cls=cls, provenance="by_name", signal_keys=["exit_code=1"], max_tries=3,
-        asis_retries=1, asis_cap=2, history={"retry": {"succeeded": 3, "failed_same": 1}},
-        group=None, rerun=None, window_s=600,
+        run=run, cls=cls, signal_keys=["exit_code=1"], max_tries=3, group=None,
+        evidence={"spill_to_task_heap": "over_2x", "heap_peak_to_limit": "unknown",
+                  "executors_failed": "none"},
+        precedent={"job_value": {"succeeded": 3, "failed_same": 1, "failed_other": 0},
+                   "job_action": {"succeeded": 0, "failed_same": 1, "failed_other": 1},
+                   "others_error_value": {"succeeded": 0, "failed_same": 0, "failed_other": 0}},
+        ladder=None,
         candidate={"kind": "retry_after", "delay_s": 120, "rule_snapshot": {"x": "secret message"},
                    "ineligible_reason": "secret message", "candidate_key": "retry_after|||120"})
     assert ctx == {
-        "failure": {"job": "job A", "job_type": "spark", "job_kind": "batch", "attempt": 2,
-                    "max_attempts": 3},
-        "error_type": {"error_code": "commit_conflict", "failure_mode": "commit_failed",
-                       "rule_provenance": "by_name"},
-        "signals": ["exit_code=1"],
-        "this_run": {"earlier_attempts": 1, "as_is_reruns": 1, "as_is_cap": 2},
-        "this_job": {"window_days": 30, "outcomes": {"retry": {"succeeded": 3, "failed_same": 1}}},
-        "same_table": "unknown", "upstream": "unknown",       # unknown is said, not left out
-        "rerun": {"outputs_declared": "unknown", "rerun_safe": "unknown"},
-        "candidate": {"kind": "retry_after", "target_path": None, "from": None, "to": None,
-                      "delay_s": 120}}
+        "failure": {"error_type": "commit_conflict", "failure_mode": "commit_failed",
+                    "attempt": 2, "attempts_allowed": 3, "signals": ["exit_code=1"],
+                    "evidence": {"spill_to_task_heap": "over_2x"},     # only what says something
+                    "other_jobs_failing_on_same_table": "not applicable"},
+        "candidate": {"action": "re-run with no change after waiting 120 seconds",
+                      "kind": "retry_after", "changes_a_setting": False,
+                      "ladder": "not applicable"},
+        "track_record": {
+            "this_exact_change_on_this_job": "completed 3 of 4 times",
+            "this_kind_of_change_on_this_job": "failed again 2 of 2 times",
+            "this_exact_change_on_other_jobs_with_this_error": "never tried",
+            # A record that could not be read is unknown, not "never tried".
+            "this_kind_of_change_on_other_jobs_with_this_error": "unknown",
+            "already_tried_in_this_run": "unknown"}}
+    assert jev.unsafe_strings(ctx) == []
 
 
 def test_a_state_that_holds_free_text_is_not_sent(world):

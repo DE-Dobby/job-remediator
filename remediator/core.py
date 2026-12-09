@@ -419,19 +419,16 @@ def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
             chosen = stored[0]["candidate_id"] if stored else None
             client = jev.from_env() if jev_client == "env" else jev_client
             if client is not None and any(c["eligible"] for c in stored):
-                history = ledger.history_counts(conn, ids.job_id, cls["error_code"], as_of,
-                                                env=config.ENV)
-                provenance = ledger.error_provenance(conn, cls["error_code"])
-                cap = sug.get("max_retries")
+                evidence = jt.ranges(ev, cls) if hasattr(jt, "ranges") else None
+                ladders = {c["candidate_key"]: candidates.ladder(c) for c in cands}
 
                 def context_for(c: dict) -> dict:
                     return shadow.build_context(
-                        run=run, cls=cls, provenance=provenance,
-                        signal_keys=[s[0] for s in signals], max_tries=config.MAX_TRIES,
-                        asis_retries=asis,
-                        asis_cap=config.MAX_ASIS_RETRIES if cap is None else cap,
-                        history=history, group=group, rerun=rerun,
-                        window_s=config.INCIDENT_WINDOW_S, candidate=c)
+                        run=run, cls=cls, signal_keys=[s[0] for s in signals],
+                        max_tries=config.MAX_TRIES, group=group, candidate=c,
+                        evidence=evidence, ladder=ladders.get(c["candidate_key"]),
+                        precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
+                                                    cls["error_code"], c, as_of, env=config.ENV))
                 suggestion = shadow.score(conn, ledger, client, stored, context_for, policy,
                                           as_of, log)
         except Exception as exc:           # noqa: BLE001 - shadow never changes the outcome
