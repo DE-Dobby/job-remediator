@@ -179,7 +179,8 @@ The task runner sends it as `retry_delay_seconds`; the API server stores it in
 `task_instance.retry_delay_override`, and `TaskInstance.next_retry_datetime()` uses it
 instead of the task's `retry_delay` for that retry (read in
 `airflow/sdk/execution_time/task_runner.py` and `airflow/models/taskinstance.py`, 3.3.2).
-This path was read, not run: no DAG run with a delayed retry was observed yet.
+Seen on the cluster: a `commit_conflict` decision of 270s failed at 07:27:02 and its next
+attempt was submitted at 07:31:37.
 
 `retry_policy` (AIP-105) landed in Airflow **3.3**. The judgment sits there: it runs
 synchronously in the worker process between catching the exception and deciding the task's

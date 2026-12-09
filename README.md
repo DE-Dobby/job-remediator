@@ -40,7 +40,7 @@ flowchart LR
    |---|---|
    | `adjust` | one setting moves one step, then the job re-runs |
    | `retry` | the job re-runs as-is |
-   | `retry_after` | the job re-runs as-is after the rule's `delay_s` seconds |
+   | `retry_after` | the job re-runs as-is after the rule's `delay_s` seconds (plus up to its `jitter_s`, fixed per failure) |
    | `escalate` | no re-run; the failure is marked for a human |
 
 4. **Re-run** through Airflow's `retry_policy`. The next attempt applies every setting
@@ -121,18 +121,20 @@ in `error_types` and `remediation_rules`.
 
 Memory and shuffle-shape failures, told apart by weighing exit codes, the failed stage's
 shape and the SQL plan. Six of the nine reproduction jobs in [`faults/`](faults/) cover
-`python_mem` (two modes), `driver`, `jdbc_partition`, `skew_partition` and
-`non_resource`; `heap` and `jvm_overhead` are the other outcomes of the same two
-branches (exit 52, exit 137) and have no job of their own. The other three jobs are the
-writers that [reproduce a commit conflict](#reproducing-a-commit-conflict).
+`python_mem` (two modes), `driver`, `jdbc_partition`, `heap` and `non_resource`;
+`skew_partition` and `jvm_overhead` are the other outcomes of the same two branches
+(exit 52, exit 137) and have no job of their own (see
+[Limitations](#limitations) on `skew_agg`). The other three jobs are the writers that
+[reproduce a commit conflict](#reproducing-a-commit-conflict).
 
 | Error type | Evidence | Action |
 |---|---|---|
 | `python_mem` | Python MemoryError, or OOMKilled with a Python operator | `adjust` `pyspark.memory` ↑ or Arrow batch size ↓ |
 | `jvm_overhead` | executor OOMKilled (137), no Python in the plan | `adjust` `executor.memoryOverhead` ↑ |
 | `driver` | broadcast build failed, `maxResultSize` exceeded | `adjust` `driver.memory` ↑ |
+| `driver` | driver container OOMKilled (137) | `adjust` `driver.memoryOverhead` ↑ |
 | `jdbc_partition` | failed stage has one task and a JDBC scan | `adjust` JDBC partition count ↑ |
-| `skew_partition` | executor exit 52, large task max/median spread with spill | `adjust` `spark.sql.shuffle.partitions` ↑ |
+| `skew_partition` | executor exit 52, one partition read 5x the shuffle bytes of the others, with spill | `adjust` `spark.sql.shuffle.partitions` ↑ |
 | `heap` | executor exit 52, OutOfMemoryError | `adjust` `executor.memory` ↑ |
 | `non_resource` | ANSI error class, `AnalysisException`, … | `escalate` |
 
@@ -152,7 +154,7 @@ memory branch, in this order:
 | `source_missing` | `PATH_NOT_FOUND`, `FAILED_READ_FILE.FILE_NOT_EXIST`, `FileNotFoundException` on a URI | `retry_after` 600s |
 | `commit_state_unknown` | Iceberg `CommitStateUnknownException` | `escalate` (a re-run could commit twice) |
 | `pod_evicted` | pod `status.reason=Evicted`, or a `DisruptionTarget` condition (preemption) | `retry` |
-| `commit_conflict` | Iceberg `CommitFailedException`, `ValidationException` naming conflicting files | `retry` |
+| `commit_conflict` | Iceberg `CommitFailedException`, `ValidationException` naming conflicting files | `retry_after` 240–300s |
 | `s3_slowdown` | S3A `AWSServiceThrottledException`, `SlowDown`, `Status Code: 503` | `retry_after` 120s |
 | `auth_expired` | Iceberg REST `NotAuthorizedException` (401), `ForbiddenException` (403), S3 `ExpiredToken` | `retry`, once |
 | `catalog_unavailable` | Iceberg REST `ServiceUnavailableException`, `ServiceFailureException`, `RESTException`, HttpClient connect/timeout | `retry` |
@@ -162,7 +164,7 @@ Six more `adjust` types (`serializer_buffer`, `broadcast_timeout`, `disk_space`,
 `s3_throttle`, `shuffle_fetch`, `executor_lost`) come from documented defaults and were
 not reproduced either. Whatever matches nothing is `unknown` → `escalate`.
 
-27 error types and 30 rules in total. Rules live in Postgres, not in code:
+27 error types and 31 rules in total. Rules live in Postgres, not in code:
 
 ```sql
 UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
@@ -215,22 +217,25 @@ make ops-db             # once: migration 05
 make outputs            # load the declared write targets
 . infra/airflow/env.sh
 for w in a b c; do .venv/bin/airflow dags trigger spark_commit_conflict_$w; done
-make failures           # commit_conflict rows, decision retry
+make failures           # commit_conflict rows, decision retry_after
 ```
 
 Trigger the three together: a writer that runs alone never conflicts and completes. The
 group is in the `incident` and `incident_member` tables, and one task log has the
 `ALERT incident ...` line.
 
-**Run on the cluster** (k3d on one machine, 2026-12-09). One writer completed. The other
-two failed with `CommitFailedException` on their first commits, were classified
-`commit_conflict` and re-run as-is, lost again each time (the winner keeps committing for
-its three minutes, and a re-run starts 15 seconds later), and stopped at the third
-attempt: `reached the maximum of 3 attempts`. Their six failures were one incident with
-one `ALERT` line. A loser is re-run to completion only when the writer it lost to has
-finished by then; that was seen once, in a run where the writers did not all overlap.
-The test fixture's log is from an earlier run of three writers with `spark-submit` in
-Docker.
+**Run on the cluster** (k3d on one machine, 2026-12-09). All three writers completed, in
+about 13 minutes. One completed on its first attempt. The other two failed with
+`CommitFailedException` on their first commits, were classified `commit_conflict` and
+told to wait (270s and 286s: the rule's 240s plus each failure's jitter); Airflow held
+the retries that long. Back together, one of the two lost again, waited again and
+completed on its third attempt, the last one a run has. The three failures were one
+incident with one `ALERT` line.
+
+The delay has to outlast the writer the commit was lost to. 240s is longer than one run
+of these writers (about 200s); with the earlier immediate re-run both losers used up
+their three attempts within a minute. The test fixture's log is from an earlier run of
+three writers with `spark-submit` in Docker.
 
 ## Tests
 
@@ -294,14 +299,23 @@ when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` a
   streaming jobs yet.
 - A verified setting stays applied until someone folds it into the job and deletes the
   row from `job_overrides`. There is no expiry and no command for it yet.
-- The node-capacity check covers executor memory only, not the driver. It reads the
-  nodes' free memory at the moment of the judgment, so pods of other jobs running then
-  count: two reproduction jobs run side by side had their adjustment stopped as
-  "exceeds the node's free memory".
-- `skew_partition` rests on the slowest task of the failed stage taking 5x the median.
-  On a faster machine the tasks of `skew_agg` die of the OOM within seconds of each
-  other and the same job is classified `heap` (seen in one of two first attempts).
-- A driver container that is OOMKilled (exit 137) has no branch: it is `unknown`.
+- The node-capacity check asks whether a value could ever be scheduled: the container
+  (executor, or driver for a `driver.*` setting) against the largest node's allocatable
+  memory less `REMEDIATOR_NODE_HEADROOM_MB`. It does not look at what is free now, so a
+  value that fits no node at the moment is submitted and waits Pending until other
+  pods finish.
+- `skew_agg` does not reproduce `skew_partition`. Its hot key is collected into one
+  row per key (`collect_list`), and no partition count splits a row: on the cluster the
+  job failed 3 of 3 times with `shuffle.partitions=200` at 640m and completed 3 of 3
+  times with `executor.memory=1g` at 8 partitions. It is classified `heap` every time,
+  whichever stage dies. `skew_partition` is now read from the bytes each partition of
+  the failed stage read from the shuffle, not from task times, and is covered by unit
+  tests only; the shipped `skew_agg` fixture predates that and still carries task times.
+  A partition whose failing task died before it had read most of its input can be
+  missed, and is then `heap`.
+- A driver OOMKill is told from exit 137 on the driver pod. The lever is
+  `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
+  on a deliberately small driver; the rule's steps are starting values.
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
 - Tested end to end on the cluster only with the nine reproduction jobs in
@@ -316,6 +330,10 @@ when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` a
   exception the driver died with, where the log shows one (the Java exception under
   py4j's wrapper, or `Exception in thread "main"`); otherwise the first exception that
   is not a known consequence.
+- The `commit_conflict` delay is sized for the reproduction writers. A real writer's
+  run time is not known to the rule; a loser re-run while the other writer is still
+  committing loses again and spends an attempt. With three writers the last loser needs
+  all three attempts.
 - `retry` and `retry_after` re-run the whole job. Whether that is safe after a partial
   write can be declared per job (`config/job_outputs.yaml`), but the rules do not check
   it: it only gates the alternative candidate a model is asked about.
