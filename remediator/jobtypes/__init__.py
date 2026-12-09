@@ -5,8 +5,9 @@ know what a SparkApplication, an executor or a History Server is. A job type sup
 that: where the failed job's record is, how to read its evidence, how to classify it,
 and how to read a setting out of its configuration.
 
-Spark is the only job type today; it reads its evidence from Kubernetes or from an
-Airflow task log (jobtypes/spark). To add one (a plain Kubernetes pod, a
+Two job types today: Spark, which reads its evidence from Kubernetes or from an
+Airflow task log (jobtypes/spark), and a plain Airflow task, read from its task log
+(jobtypes/airflow_task). To add one (a plain Kubernetes pod, a
 SQL engine), implement JobType and register it; its error codes and levers go into
 error_types and remediation_rules like Spark's.
 """
@@ -31,6 +32,8 @@ class JobType(Protocol):
         failed_at   end time, or None
         config      the configuration it ran with; must hold `conf` and `env` dicts
         unit        {cluster, namespace, uid} of the failed unit, if the collector has it
+        resource    optional: {kind, value, key} of the file or address the failure
+                    points at; failures with one error_code and one key are grouped
     """
 
     name: str
@@ -79,6 +82,7 @@ class JobType(Protocol):
 # name -> "module:attribute" of a JobType instance, imported on first use
 _REGISTRY: dict[str, str] = {
     "spark": "remediator.jobtypes.spark:JOB_TYPE",
+    "airflow_task": "remediator.jobtypes.airflow_task:JOB_TYPE",
 }
 _loaded: dict[str, JobType] = {}
 

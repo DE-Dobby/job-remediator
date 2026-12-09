@@ -327,17 +327,23 @@ def _check_candidates(cands: list[dict], run, cls, sug, stop, cfg, prev, blocked
         c["eligible"], c["ineligible_reason"] = why is None, why
 
 
-def _group(conn, failure_id: int, cls: dict, as_of, log) -> dict | None:
-    """Put a commit_conflict failure in the suspected incident of its write target.
+def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None = None) -> dict | None:
+    """Put a failure in the suspected incident it belongs to, if any: a commit_conflict
+    in the one of its write target, a failure that points at a resource (a file, an
+    address) in the one of that resource.
 
-    The group only saves alerts: N writers losing commits on one table are one thing to
-    look at. It changes no decision. Grouping must not stop a judgment, so its own
-    errors are logged and the failure goes on ungrouped.
+    The group only saves alerts: N writers losing commits on one table, or one
+    unreadable file failing a task every hour, are one thing to look at. It changes no
+    decision. Grouping must not stop a judgment, so its own errors are logged and the
+    failure goes on ungrouped.
     """
-    if cls["error_code"] != "commit_conflict":
+    by_resource = cls["error_code"] != "commit_conflict"
+    if by_resource and not (resource or {}).get("key"):
         return None
     try:
-        g = ledger.group_commit_conflict(conn, failure_id, as_of, config.INCIDENT_WINDOW_S)
+        g = (ledger.group_by_resource(conn, failure_id, as_of, config.RESOURCE_WINDOW_S)
+             if by_resource else
+             ledger.group_commit_conflict(conn, failure_id, as_of, config.INCIDENT_WINDOW_S))
     except Exception as exc:               # noqa: BLE001
         log(f"could not group the failure - {type(exc).__name__}: {exc}")
         try:
@@ -346,8 +352,10 @@ def _group(conn, failure_id: int, cls: dict, as_of, log) -> dict | None:
             pass
         return None
     if g["incident_id"]:
+        what = (f"{cls['error_code']} on {resource['key']}" if by_resource
+                else "commit_conflict on a shared write target")
         head = (f"incident {g['incident_id']} (suspected, confidence {g['confidence']}): "
-                f"commit_conflict on a shared write target, {g['members']} failures")
+                f"{what}, {g['members']} failures")
         log(f"ALERT {head}" if g["alert"] else f"{head}; already reported, no new alert")
     return g
 
@@ -411,7 +419,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         asis = ledger.asis_retries(conn, ids, run)
         stop = stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
                            asis_retries=asis)
-        group = _group(conn, fid, cls, as_of, log)
+        group = _group(conn, fid, cls, as_of, log, ev.get("resource"))
 
         # Shadow: candidates, code checks, Jev. Nothing below reads the scores.
         policy = chosen = suggestion = None

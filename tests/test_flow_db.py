@@ -32,7 +32,8 @@ def db(monkeypatch, evidence):
         cur.execute(f"CREATE SCHEMA {schema}")
         cur.execute(f"SET search_path TO {schema}")
         for f in ("01-ops-schema.sql", "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
-                  "05-ops-migrate-ontology.sql", "02-ops-seed.sql"):
+                  "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
+                  "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
     opened = []

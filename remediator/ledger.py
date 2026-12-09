@@ -255,9 +255,10 @@ def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None, ids: Ids | Non
                                   rule_id, suggest_path, suggest_from, suggest_to,
                                   no_suggest_reason, raw, run_key, attempt, job_type, job_kind,
                                   action, delay_s, job_id, job_run_id, attempt_id,
-                                  unit_cluster, unit_namespace, unit_uid, classifier_ver)
+                                  unit_cluster, unit_namespace, unit_uid, classifier_ver,
+                                  resource_key)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                    %s,%s,%s,%s,%s,%s,%s)
+                    %s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (unit_cluster, unit_namespace, unit_uid) DO NOTHING
             RETURNING failure_id""",
             (ev["app_name"], ev["run_id"], run.job if run else ev["job_name"],
@@ -272,7 +273,8 @@ def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None, ids: Ids | Non
              run.job_type if run else job_type, run.job_kind if run else "batch",
              sug.get("action"), sug.get("delay_s"),
              ids.job_id if ids else None, ids.job_run_id if ids else None, attempt_id,
-             cluster, namespace, uid, classifier_ver))
+             cluster, namespace, uid, classifier_ver,
+             (ev.get("resource") or {}).get("key")))
         row = cur.fetchone()
         if row:
             fid = row[0]
@@ -871,5 +873,90 @@ def group_commit_conflict(conn, failure_id: int, as_of, window_s: int) -> dict:
                            alert=first)
             else:
                 out["alert"] = out["alert"] or first
+    conn.commit()
+    return out
+
+
+def group_by_resource(conn, failure_id: int, as_of, window_s: int) -> dict:
+    """Group a failure with earlier ones of the same error type on the same resource.
+
+    The resource is what the failure points at (failures.resource_key): a file it could
+    not open, an address that refused it. Whose task, run or job type it was does not
+    matter: one unreadable file failing a task every hour is one thing to look at.
+
+    It has to be the same scheduler deployment, though (the unit's cluster): a path or
+    a loopback address names a different thing on another host.
+
+    Looks only at the past: failures with this error_code and this key, not later than
+    this one, that had been collected by as_of. The failure joins the open incident of
+    that key if one of its members failed inside the window before it. Otherwise, if
+    another such failure is inside the window, the two open a new incident. A failure
+    with no earlier one in the window stays alone: its own alert is the first word, and
+    it is the one alert of the incident the next failure opens. So nobody who joins or
+    opens a resource incident alerts again.
+
+    Returns:
+        {"resource_key": the key or None, "others": earlier failures in the window,
+         "incident_id": the incident or None, "members": its size, "confidence": its
+         confidence (1 - 1/members, a placeholder), "alert": always False with an
+         incident; without one the caller's own alert stands}
+    """
+    out = {"resource_key": None, "others": 0, "incident_id": None, "members": 0,
+           "confidence": None, "alert": False}
+    with conn.cursor() as cur:
+        cur.execute("""SELECT error_code, resource_key, COALESCE(failed_at, collected_at),
+                              unit_cluster
+                       FROM failures WHERE failure_id = %s""", (failure_id,))
+        row = cur.fetchone()
+        if not row or not row[1]:
+            conn.commit()
+            return out
+        code, key, at, cluster = row
+        out["resource_key"] = key
+        # Two failures judged at the same moment must not open two incidents.
+        cur.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                    (_INCIDENT_LOCK + 1, f"{cluster}|{code}|{key}"))
+        cur.execute("""
+            SELECT o.failure_id, COALESCE(o.failed_at, o.collected_at)
+            FROM failures o
+            WHERE o.error_code = %s AND o.resource_key = %s AND o.failure_id <> %s
+              AND o.unit_cluster IS NOT DISTINCT FROM %s
+              AND COALESCE(o.failed_at, o.collected_at) >  %s - make_interval(secs => %s)
+              AND COALESCE(o.failed_at, o.collected_at) <= %s          -- the past only
+              AND o.collected_at <= %s                                 -- had arrived
+            ORDER BY 2""", (code, key, failure_id, cluster, at, window_s, at, as_of))
+        earlier = cur.fetchall()
+        out["others"] = len(earlier)
+        if not earlier:
+            conn.commit()
+            return out
+        cur.execute("""
+            SELECT i.incident_id FROM incident i
+            WHERE i.error_code = %s AND i.resource_key = %s
+              AND i.closed_at IS NULL AND i.status IN ('suspected', 'confirmed')
+              AND EXISTS (SELECT 1 FROM incident_member m
+                          WHERE m.incident_id = i.incident_id AND m.failure_id = ANY(%s))
+            ORDER BY i.incident_id DESC LIMIT 1""", (code, key, [r[0] for r in earlier]))
+        row = cur.fetchone()
+        if row:
+            incident_id = row[0]
+        else:
+            # Opened as of its first member, whose own alert already went out.
+            cur.execute("""INSERT INTO incident (error_code, resource_key, status, opened_at,
+                                                 alerted_at)
+                           VALUES (%s, %s, 'suspected', %s, %s) RETURNING incident_id""",
+                        (code, key, earlier[0][1], earlier[0][1]))
+            incident_id = cur.fetchone()[0]
+        for fid in [r[0] for r in earlier] + [failure_id]:
+            cur.execute("""INSERT INTO incident_member (incident_id, failure_id, method)
+                           VALUES (%s,%s,'rule') ON CONFLICT DO NOTHING""", (incident_id, fid))
+        cur.execute("SELECT count(*) FROM incident_member WHERE incident_id = %s", (incident_id,))
+        size = cur.fetchone()[0]
+        confidence = round(1 - 1 / size, 3)
+        cur.execute("UPDATE incident SET confidence = %s WHERE incident_id = %s",
+                    (confidence, incident_id))
+        cur.execute("""UPDATE incident_member SET confidence = %s
+                       WHERE incident_id = %s AND confidence IS NULL""", (confidence, incident_id))
+        out.update(incident_id=incident_id, members=size, confidence=confidence)
     conn.commit()
     return out

@@ -200,7 +200,8 @@ class FakeLedger:
             f = {"failure_id": len(self.failures) + 1, "unit": unit, "app_name": ev["app_name"],
                  "run": run, "ids": ids, "failed_at": _ts(ev.get("failed_at")),
                  "collected": self.clock, "signals": signals or [],
-                 "classifier_ver": classifier_ver, **cls, **sug}
+                 "classifier_ver": classifier_ver,
+                 "resource_key": (ev.get("resource") or {}).get("key"), **cls, **sug}
             self.failures.append(f)
         elif ids and f["run"] is None:
             f.update(run=run, ids=ids)
@@ -354,6 +355,34 @@ class FakeLedger:
                 else "yes" if vals and all(v == "yes" for v in vals) else "unknown")
         return {"declared": bool(vals), "rerun_safe": safe}
 
+    def group_by_resource(self, conn, failure_id, as_of, window_s):
+        f = self.failures[failure_id - 1]
+        out = {"resource_key": f["resource_key"], "others": 0, "incident_id": None,
+               "members": 0, "confidence": None, "alert": False}
+        if not f["resource_key"]:
+            return out
+        window = datetime.timedelta(seconds=window_s)
+        earlier = [o for o in self.failures
+                   if o is not f and o["error_code"] == f["error_code"]
+                   and o["resource_key"] == f["resource_key"] and o["unit"][0] == f["unit"][0]
+                   and f["failed_at"] - window < o["failed_at"] <= f["failed_at"]]
+        out["others"] = len(earlier)
+        if not earlier:
+            return out
+        ids = {o["failure_id"] for o in earlier}
+        inc = next((i for i in self.incidents if i.get("resource_key") == f["resource_key"]
+                    and i["error_code"] == f["error_code"] and ids & i["members"]), None)
+        if inc is None:
+            inc = {"incident_id": len(self.incidents) + 1, "members": set(), "alerted": True,
+                   "status": "suspected", "resource_key": f["resource_key"],
+                   "error_code": f["error_code"]}
+            self.incidents.append(inc)
+        inc["members"] |= ids | {failure_id}
+        inc["confidence"] = round(1 - 1 / len(inc["members"]), 3)
+        out.update(incident_id=inc["incident_id"], members=len(inc["members"]),
+                   confidence=inc["confidence"])
+        return out
+
     def group_commit_conflict(self, conn, failure_id, as_of, window_s):
         f = self.failures[failure_id - 1]
         mine = self.outputs.get(f["ids"].job_id, {})
@@ -373,7 +402,7 @@ class FakeLedger:
         inc = next((i for i in self.incidents if set(ids) & i["members"]), None)
         if inc is None:
             inc = {"incident_id": len(self.incidents) + 1, "members": set(), "alerted": False,
-                   "status": "suspected"}
+                   "status": "suspected", "error_code": "commit_conflict"}
             self.incidents.append(inc)
         inc["members"] |= set(ids)
         first, inc["alerted"] = not inc["alerted"], True

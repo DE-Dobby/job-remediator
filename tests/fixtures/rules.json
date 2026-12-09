@@ -29,7 +29,10 @@
     "pod_evicted": true,
     "maintenance_guard": false,
     "ingest_protection": true,
-    "scheduler_api_unreachable": true
+    "scheduler_api_unreachable": true,
+    "permission_denied": false,
+    "service_unreachable": true,
+    "http_read_timeout": true
   },
   "rules": [
     {
@@ -580,6 +583,48 @@
       "max_retries": 1,
       "allowed_delays": null,
       "jitter_s": null
+    },
+    {
+      "rule_id": 35,
+      "error_code": "permission_denied",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null
+    },
+    {
+      "rule_id": 36,
+      "error_code": "service_unreachable",
+      "condition": null,
+      "action": "retry_after",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": 300,
+      "max_retries": 2,
+      "allowed_delays": null,
+      "jitter_s": null
+    },
+    {
+      "rule_id": 37,
+      "error_code": "http_read_timeout",
+      "condition": null,
+      "action": "retry_after",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": 120,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null
     }
   ],
   "provenance": {
@@ -612,6 +657,9 @@
     "pod_evicted": "by_name",
     "maintenance_guard": "by_name",
     "ingest_protection": "by_name",
-    "scheduler_api_unreachable": "by_name"
+    "scheduler_api_unreachable": "by_name",
+    "permission_denied": "by_name",
+    "service_unreachable": "by_name",
+    "http_read_timeout": "by_name"
   }
 }

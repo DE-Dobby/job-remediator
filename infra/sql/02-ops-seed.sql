@@ -302,6 +302,42 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('scheduler_api_unreachable', 1, 'retry_after', 600,  1)
 ON CONFLICT (error_code, priority) DO NOTHING;
 
+-- Failures of a plain Airflow task (job type airflow_task), told apart by what Python
+-- and Airflow print. All three were read in production task logs.
+INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
+  -- Python: OSError with errno 13 (EACCES) is raised as PermissionError and printed
+  -- "[Errno 13] Permission denied: '<path>'". The file's owner or mode has to change;
+  -- the next attempt opens the same file as the same user.
+  ('permission_denied',   'access to a file was refused',
+   'PermissionError, or "[Errno 13] Permission denied", in the exception the task failed with',
+   false),
+  -- Python: errno 111 (ECONNREFUSED) is raised as ConnectionRefusedError, "[Errno 111]
+  -- Connection refused"; urllib wraps it as URLError "<urlopen error [Errno 111]
+  -- Connection refused>". Nothing listens at the address: the service is down or
+  -- restarting.
+  ('service_unreachable', 'a service the task calls refused the connection',
+   'ConnectionRefusedError, or "[Errno 111] Connection refused", in the exception the task failed with',
+   true),
+  -- requests / httpx / urllib3: ReadTimeout, "Read timed out". Airflow task SDK: its
+  -- client's timeout reaches the task as AirflowRuntimeError "API_SERVER_ERROR:
+  -- {... 'message': 'timed out', 'exception_type': 'ReadTimeout'}".
+  ('http_read_timeout',   'a request was not answered in time',
+   'ReadTimeout or "Read timed out" in the exception the task failed with, the Airflow API server''s included',
+   true)
+ON CONFLICT (error_code) DO NOTHING;
+
+-- delay_s and max_retries are starting values, not measured ones.
+INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
+  ('permission_denied',   1, 'escalate',    NULL, NULL),
+  -- A restart takes minutes. After two waits it is an outage, and a human's.
+  ('service_unreachable', 1, 'retry_after', 300,  2),
+  ('http_read_timeout',   1, 'retry_after', 120,  NULL)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
+UPDATE error_types SET job_type = 'airflow_task'
+WHERE error_code IN ('permission_denied', 'service_unreachable', 'http_read_timeout')
+  AND job_type <> 'airflow_task';
+
 -- The types whose rule was checked on a reproduction job (faults/jobs). Every other
 -- type is known by name only, from the cited source.
 UPDATE error_types SET provenance = 'reproduced'

@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set"
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
 SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
-              "05-ops-migrate-ontology.sql")
+              "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql")
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
@@ -126,8 +126,8 @@ def test_migrations_keep_old_rows_and_can_run_twice(base):
                        INSERT INTO runs (run_id, job_name) VALUES ('old-app', 'worked')""")
     _run(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
     assert q(base, "SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') "
-                   "FROM error_types") == [(30 + 1, 30 + 1)]
-    assert q(base, "SELECT count(*) FROM remediation_rules") == [(34 + 1,)]
+                   "FROM error_types") == [(33 + 1, 30 + 1)]
+    assert q(base, "SELECT count(*) FROM remediation_rules") == [(37 + 1,)]
     assert q(base, "SELECT action FROM remediation_rules WHERE error_code = 'old'") == [("adjust",)]
     # Old rows are still there. The failure's name stands in for the uid it never had.
     assert q(base, "SELECT unit_uid, attempt_id, decision FROM failures") == [
@@ -614,6 +614,66 @@ def test_no_group_outside_the_window_or_without_a_shared_declared_target(conn, e
     other_cause, *_ = fail(conn, evidence, run_of("writer_b", "r9"), "s3_slowdown", 21)
     assert group(conn, other_cause)["others"] == 0                     # not a commit conflict
     assert q(conn, "SELECT count(*) FROM incident") == [(0,)]
+
+
+def refused(conn, job, hours, key="path:/opt/app/credentials", code="permission_denied",
+            cluster="af"):
+    """Store a plain task's failure that points at a resource, `hours` after T0."""
+    run = RunIdentity(job, f"r{hours}", 1, job_type="airflow_task", scheduler="airflow:test",
+                      workflow_id="dag_checks", task_id=job)
+    name = f"{job}-{hours}"
+    ev = {"app_name": name, "run_id": name, "job_name": job, "state": "FAILED",
+          "failed_at": (T0 + datetime.timedelta(hours=hours)).isoformat(),
+          "config": {"conf": {}, "env": {}}, "unit": {"cluster": cluster, "namespace": "d", "uid": name},
+          "resource": {"kind": "path", "value": key.split(":", 1)[1], "key": key} if key else None}
+    cls = {"error_code": code, "failure_mode": None, "evidence": ["x"]}
+    return ledger.store_failure(conn, ev, cls, {"action": "escalate"}, run,
+                                ledger.ensure_run(conn, run))
+
+
+def by_resource(conn, fid, window_s=86400):
+    return ledger.group_by_resource(conn, fid, datetime.datetime.now(datetime.timezone.utc),
+                                    window_s)
+
+
+def test_failures_on_one_resource_become_one_incident_whoever_failed(conn):
+    a = refused(conn, "check_a", 0)
+    first = by_resource(conn, a)
+    assert (first["resource_key"], first["others"], first["incident_id"]) == (
+        "path:/opt/app/credentials", 0, None)          # alone: its own alert stands
+    b = refused(conn, "check_b", 1)                    # another task, an hour later
+    g = by_resource(conn, b)
+    assert (g["others"], g["members"], g["alert"]) == (1, 2, False)
+    assert g["confidence"] == pytest.approx(0.5)
+    c = refused(conn, "check_a", 2)
+    g3 = by_resource(conn, c)
+    assert (g3["incident_id"], g3["members"], g3["alert"]) == (g["incident_id"], 3, False)
+    assert by_resource(conn, b)["members"] == 3        # repeatable
+    assert q(conn, "SELECT error_code, resource_key, dataset_id, status, opened_at, alerted_at "
+                   "FROM incident") == [
+        ("permission_denied", "path:/opt/app/credentials", None, "suspected", T0, T0)]
+    assert sorted(r[0] for r in q(conn, "SELECT failure_id FROM incident_member")) == [a, b, c]
+    assert q(conn, "SELECT count(*) FROM failures WHERE resource_key IS NOT NULL") == [(3,)]
+
+
+def test_resource_groups_keep_apart_by_key_type_window_and_time(conn):
+    a = refused(conn, "check_a", 0)
+    other_key = refused(conn, "check_b", 1, key="path:/opt/app/other")
+    other_type = refused(conn, "check_c", 1, code="service_unreachable")
+    nothing = refused(conn, "check_d", 1, key=None)
+    other_host = refused(conn, "check_e", 1, cluster="another-airflow")
+    for fid in (other_key, other_type, nothing, other_host):
+        assert by_resource(conn, fid)["incident_id"] is None
+    late = refused(conn, "check_a", 30)                # 30 hours after a, window 24
+    assert by_resource(conn, late)["others"] == 0
+    assert by_resource(conn, a)["others"] == 0         # later failures are not a's past
+    long_ago = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    again = refused(conn, "check_a", 31)
+    assert ledger.group_by_resource(conn, again, long_ago, 86400)["others"] == 0
+    assert q(conn, "SELECT count(*) FROM incident") == [(0,)]
+    g = by_resource(conn, again)                       # late and again: a new incident
+    assert (g["members"], q(conn, "SELECT opened_at FROM incident")) == (
+        2, [(T0 + datetime.timedelta(hours=30),)])
 
 
 def test_a_target_declared_after_the_failure_does_not_group_it(conn, evidence):

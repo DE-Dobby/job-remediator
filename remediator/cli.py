@@ -8,7 +8,8 @@ adapter calling core.
     python -m remediator.cli judge <job> <run_key> <attempt> [--scheduler S --workflow W --task T]
     python -m remediator.cli declare-outputs [file]        # load declared write targets
     python -m remediator.cli outcomes                      # close outcomes past their window
-    python -m remediator.cli observe [--log-dir DIR] [--dag DAG]   # record only; alias: replay
+    python -m remediator.cli [--job-type T] observe [--log-dir DIR] [--dag DAG]...
+                                                           # record only; alias: replay
 
 Only `judge` decides. `classify` and `reclassify` collect and classify: they create no
 candidates, call no model and make no decision. `observe` stores the decision the rules
@@ -147,58 +148,71 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
     return jobs
 
 
-def observe(dag: str | None, scheduler: str, log=print) -> list[dict]:
-    """Record a decision for every failed attempt the airflow_log collector finds.
+def observe(jt, dags: list[str] | None, scheduler: str, log=print) -> list[dict]:
+    """Record a decision for every failed attempt in the Airflow task log directory.
 
-    Attempts are taken in order within a run, so each is judged knowing the ones before
-    it. An attempt already recorded keeps its first decision.
+    Attempts are taken in the order they failed, so each is judged, and grouped, knowing
+    the ones before it. An attempt already recorded keeps its first decision.
 
     Args:
-        dag: only this dag_id, or None for all.
+        jt: the job type the tasks are judged as: 'airflow_task', or 'spark' with the
+            airflow_log collector.
+        dags: only these dag_ids, or None for all.
         scheduler: name of the Airflow deployment the logs come from.
 
     Returns:
         One row per failed attempt: unit, dag, run, task, attempt, error_code,
-        failure_mode, action, reason, duration_s, and what the scheduler did next:
-        `next` is 'none' (no later attempt on record), 'failed' or 'not_failed', and
-        `wasted_s` is the duration of a later attempt the scheduler ran although the
-        decision here was to stop.
+        failure_mode, action, reason, duration_s, incident_id, `alert` (False when the
+        failure joined an incident somebody was already told about), and what the
+        scheduler did next: `next` is 'none' (no later attempt on record), 'failed' or
+        'not_failed', and `wasted_s` is the duration of a later attempt the scheduler
+        ran although the decision here was to stop.
     """
-    from remediator.jobtypes.spark import airflow_log, source
-    if source() is not airflow_log:
-        raise SystemExit("observe reads Airflow task logs: set REMEDIATOR_SPARK_COLLECTOR="
-                         "airflow_log and REMEDIATOR_AIRFLOW_LOG_DIR (or --log-dir)")
-    units = [(airflow_log.parse_path(u), u) for u in airflow_log.failed_units()]
-    units = [(i, u) for i, u in units
-             if i["attempt"] and i["run_id"] and (dag is None or i["dag_id"] == dag)]
-    units.sort(key=lambda x: (x[0]["dag_id"], x[0]["run_id"], x[0]["task_id"],
-                              x[0]["map_index"], x[0]["attempt"]))
+    from remediator.jobtypes import tasklog
+    if jt.name == "spark":
+        from remediator.jobtypes.spark import airflow_log, source
+        if source() is not airflow_log:
+            raise SystemExit("observe reads Airflow task logs: set REMEDIATOR_SPARK_COLLECTOR="
+                             "airflow_log, or pass --job-type airflow_task for tasks that "
+                             "are not Spark jobs")
+    units = [(tasklog.parse_path(u), u) for u in jt.failed_units()]
+    units = [(i, u, jt.collect(u)) for i, u in units
+             if i["attempt"] and i["run_id"] and (not dags or i["dag_id"] in dags)]
+    units.sort(key=lambda x: (x[2]["failed_at"] or "", x[1]))
     rows = []
-    for ident, unit in units:
+    for ident, unit, _ev in units:
         run = core.RunIdentity(ident["task_id"], ident["run_id"], ident["attempt"],
-                               scheduler=scheduler, workflow_id=ident["dag_id"],
-                               task_id=ident["task_id"], map_index=ident["map_index"])
+                               job_type=jt.name, scheduler=scheduler,
+                               workflow_id=ident["dag_id"], task_id=ident["task_id"],
+                               map_index=ident["map_index"])
         core.observe(run, log=lambda _m: None)
         later = dataclasses.replace(run, attempt=run.attempt + 1)
-        nxt = airflow_log.collect(airflow_log.unit_name(later)) if airflow_log.find(later) else None
+        nxt = jt.collect(jt.unit_name(later)) if jt.find(later) else None
         conn = ledger.connect()
         try:
             with conn.cursor() as cur:
-                cur.execute("""SELECT f.error_code, f.failure_mode, d.action, d.reason,
-                                      (f.raw->>'duration_s')::float
-                               FROM failures f JOIN decision d USING (failure_id)
-                               WHERE f.app_name = %s""", (unit,))
-                code, mode, action, reason, duration = cur.fetchone()
+                cur.execute("""
+                    SELECT f.error_code, f.failure_mode, d.action, d.reason,
+                           (f.raw->>'duration_s')::float, m.incident_id,
+                           m.incident_id IS NULL OR f.failure_id =
+                             (SELECT min(x.failure_id) FROM incident_member x
+                              WHERE x.incident_id = m.incident_id)
+                    FROM failures f JOIN decision d USING (failure_id)
+                    LEFT JOIN incident_member m USING (failure_id)
+                    WHERE f.unit_cluster = %s AND f.unit_uid = %s
+                    ORDER BY m.incident_id LIMIT 1""", (scheduler, unit))
+                code, mode, action, reason, duration, incident, alert = cur.fetchone()
         finally:
             conn.close()
         rows.append({
             "unit": unit, **ident, "error_code": code, "failure_mode": mode, "action": action,
-            "reason": reason, "duration_s": duration,
+            "reason": reason, "duration_s": duration, "incident_id": incident, "alert": alert,
             "next": "none" if nxt is None else "failed" if nxt["state"] == "FAILED" else "not_failed",
             "wasted_s": nxt["duration_s"] if nxt and action == rules.ESCALATE else None})
         r = rows[-1]
         log(f"{r['dag_id']} {r['run_id']} {r['task_id']} try {r['attempt']}: "
             f"{code}{'/' + mode if mode else ''} -> {action}"
+            + (f"; incident {incident}{'' if alert else ', no new alert'}" if incident else "")
             + (f"; the scheduler ran try {r['attempt'] + 1} anyway ({r['wasted_s']:.0f}s, "
                f"{r['next']})" if r["wasted_s"] is not None else
                f"; try {r['attempt'] + 1} {r['next']}" if nxt else ""))
@@ -208,7 +222,8 @@ def observe(dag: str | None, scheduler: str, log=print) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. See the module docstring for the usage forms."""
     ap = argparse.ArgumentParser(prog="python -m remediator.cli")
-    ap.add_argument("--job-type", default="spark")
+    ap.add_argument("--job-type", default="spark",
+                    help="spark (default) or airflow_task: a task that is not a Spark job")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("collect", help="print the collected signals of one failed unit")
     p.add_argument("app")
@@ -235,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
                             "attempts; nothing is returned or applied")
     p.add_argument("--log-dir", help="Airflow task log directory "
                                      "(default: REMEDIATOR_AIRFLOW_LOG_DIR)")
-    p.add_argument("--dag", help="only this dag_id")
+    p.add_argument("--dag", action="append", help="only this dag_id; may be repeated")
     p.add_argument("--scheduler", default=config.SCHEDULER,
                    help="name of the Airflow deployment the logs come from")
     p.add_argument("--json", action="store_true", help="print the rows as JSON")
@@ -274,13 +289,17 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd in ("observe", "replay"):
         if args.log_dir:
             config.AIRFLOW_LOG_DIR = args.log_dir
-        rows = observe(args.dag, args.scheduler, log=(lambda _m: None) if args.json else print)
+        config.SCHEDULER = args.scheduler      # the collectors name the unit's cluster by it
+        rows = observe(jt, args.dag, args.scheduler,
+                       log=(lambda _m: None) if args.json else print)
         if args.json:
             print(json.dumps(rows, ensure_ascii=False, indent=2))
         else:
             wasted = [r for r in rows if r["wasted_s"] is not None]
             print(f"{len(rows)} failed attempt(s) recorded; {len(wasted)} later attempt(s) "
-                  f"ran after a decision to stop ({sum(r['wasted_s'] for r in wasted):.0f}s)")
+                  f"ran after a decision to stop ({sum(r['wasted_s'] for r in wasted):.0f}s); "
+                  f"{sum(r['alert'] for r in rows)} alert(s), "
+                  f"{len({r['incident_id'] for r in rows if r['incident_id']})} incident(s)")
     elif args.cmd == "judge":
         run = core.RunIdentity(args.job, args.run_key, args.attempt, job_type=args.job_type,
                                scheduler=args.scheduler, workflow_id=args.workflow,
