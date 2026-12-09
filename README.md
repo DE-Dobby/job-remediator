@@ -120,7 +120,7 @@ in `error_types` and `remediation_rules`.
 ## What it handles
 
 Memory and shuffle-shape failures, told apart by weighing exit codes, the failed stage's
-shape and the SQL plan. The six reproduction jobs in [`faults/`](faults/) cover
+shape and the SQL plan. Six reproduction jobs in [`faults/`](faults/) cover
 `python_mem` (two modes), `driver`, `jdbc_partition`, `skew_partition` and
 `non_resource`; `heap` and `jvm_overhead` are the other outcomes of the same two
 branches (exit 52, exit 137) and have no job of their own.
@@ -194,6 +194,37 @@ Trigger one of the failure-reproduction DAGs:
 
 Full Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). `make help` lists
 every target.
+
+### Reproducing a commit conflict
+
+`commit_conflict_a`, `_b` and `_c` are one job
+([`faults/jobs/iceberg_commit_conflict.py`](faults/jobs/iceberg_commit_conflict.py)) run as
+three writers of one Iceberg table, `lake.repro.orders`. Each replaces the same partition
+again and again for three minutes; the table has `commit.retry.num-retries=0`, so a writer
+whose commit lost to another fails with `CommitFailedException`. The catalog is Iceberg's
+JDBC catalog in the `ops` Postgres database, the files are on MinIO
+(`s3a://landing/iceberg`). The three share a declared write target
+(`config/job_outputs.yaml`), which is what groups their failures into one incident.
+
+```sh
+make image              # once: the image now carries the Iceberg runtime
+make ops-db             # once: migration 05
+make outputs            # load the declared write targets
+. infra/airflow/env.sh
+for w in a b c; do .venv/bin/airflow dags trigger spark_commit_conflict_$w; done
+make failures           # commit_conflict rows, decision retry
+```
+
+Trigger the three together: a writer that runs alone never conflicts and completes. Two
+are expected to fail and be re-run, the third to complete. The incident is in the
+`incident` and `incident_member` tables, and the second failure's task log has the one
+`ALERT incident ...` line.
+
+**Not run on the cluster.** The job was run outside it, three writers at once with
+`spark-submit` in Docker (Spark 4.1.4, Iceberg 1.12.0, JDBC catalog on a Postgres, files
+on local disk): two failed with `CommitFailedException` on their first commit, one
+completed. The test fixture's log is from that run. The image build, the s3a warehouse,
+the DAGs and the grouping against the live ledger have not been run.
 
 The cluster context, History Server URL and ops database address default to the local
 stack. To point elsewhere, set the `REMEDIATOR_*` variables listed in
@@ -321,6 +352,7 @@ data/           source data generation (DuckDB)
 | Component | Version |
 |---|---|
 | Spark | 4.1.4 |
+| Iceberg (commit-conflict jobs only) | 1.12.0 (`iceberg-spark-runtime-4.1_2.13`) |
 | Airflow | 3.3.2 |
 | apache-airflow-providers-cncf-kubernetes | 10.22.0 |
 | kubeflow spark-operator | chart 2.5.2 |
