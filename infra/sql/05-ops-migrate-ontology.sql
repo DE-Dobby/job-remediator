@@ -124,6 +124,12 @@ ALTER TABLE error_types
 ALTER TABLE remediation_rules
   ADD COLUMN IF NOT EXISTS allowed_delays jsonb;
 
+-- A retry_after rule may spread its re-runs: each failure waits delay_s plus 0..jitter_s
+-- seconds (fixed per failure), so jobs that failed together do not all come back at
+-- the same second.
+ALTER TABLE remediation_rules
+  ADD COLUMN IF NOT EXISTS jitter_s int CHECK (jitter_s >= 0);
+
 -- ---------------------------------------------------------------- judgment (2.2)
 
 -- One concrete action for one failure, with a copy of the rule it came from.

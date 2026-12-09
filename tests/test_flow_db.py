@@ -106,7 +106,7 @@ def test_retry_chain_outcomes_and_caps(db):
     assert db["q"]("""SELECT d.action, o.status, d.candidate_id IS NOT NULL
                       FROM decision d JOIN outcome o USING (decision_id)
                       ORDER BY d.decision_id""") == [
-        ("retry", "failed_same", True), ("retry", "failed_other", True),
+        ("retry_after", "failed_same", True), ("retry_after", "failed_other", True),
         ("escalate", "not_run", False)]
     assert db["q"]("SELECT try_number, decision_id FROM attempt ORDER BY 1") == [
         (1, None), (2, 1), (3, 2)]
@@ -119,12 +119,12 @@ def test_commit_conflict_group_and_shadow_scores(db):
                for j in ("writer_a", "writer_b", "writer_c")]
     assert ledger.sync_outputs(db["conn"], writers)["opened"] == 3
     db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
-    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] else 0.4)
+    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] == 120 else 0.4)
     out = [db["play"](job, "r1", {1: "commit_conflict"}, jev=fake, failed_at=at)[1]
            for job, at in (("writer_a", "2026-11-20T03:00:00Z"), ("writer_b", "2026-11-20T03:04:00Z"),
                            ("writer_c", "2026-11-20T03:08:00Z"))]
     assert [(d.action, d.incident_id, d.alert) for d in out] == [
-        ("retry", None, True), ("retry", 1, True), ("retry", 1, False)]
+        ("retry_after", None, True), ("retry_after", 1, True), ("retry_after", 1, False)]
     assert db["q"]("SELECT status, (SELECT count(*) FROM incident_member) FROM incident") == [
         ("suspected", 3)]
     assert sum("ALERT incident 1" in line for line in db["log"]) == 1
@@ -135,11 +135,12 @@ def test_commit_conflict_group_and_shadow_scores(db):
                              j.context->'failure'->>'job'
                       FROM candidate c JOIN judgment j USING (candidate_id)
                       WHERE c.failure_id = 2 ORDER BY c.position""") == [
-        (1, "retry", None, True, "jev", "jev-fake", "v1", "ok", 0.4, True, "retry", "job A"),
+        (1, "retry_after", out[1].delay_s, True, "jev", "jev-fake", "v1", "ok", 0.4, True,
+         "retry_after", "job A"),
         (2, "retry_after", 120, True, "jev", "jev-fake", "v1", "ok", 0.9, True, "retry_after", "job A")]
     assert db["q"]("SELECT count(*) FROM judgment") == [(6,)]
     assert db["q"]("SELECT DISTINCT decided_by, action, suggestion_id FROM decision") == [
-        ("rule", "retry", None)]
+        ("rule", "retry_after", None)]
     assert fake.states[2]["same_table"] == {"targets_declared": True, "window_s": 600,
                                             "other_failures": 1, "other_writers": 1}
     assert db["q"]("SELECT count(*) FROM signals WHERE key = 'exception=CommitFailedException'") == [(3,)]
@@ -147,7 +148,7 @@ def test_commit_conflict_group_and_shadow_scores(db):
 
 def test_jev_failing_is_recorded_and_the_rule_stands(db):
     _, d = db["play"]("orders", "r1", {1: "commit_conflict"}, jev=FakeJev(RuntimeError("down")))
-    assert d.action == "retry"
+    assert d.action == "retry_after"
     assert db["q"]("SELECT status, score, context IS NOT NULL FROM judgment") == [("error", None, True)]
     assert db["q"]("SELECT position, eligible FROM candidate ORDER BY 1") == [(1, True), (2, False)]
 
@@ -184,7 +185,8 @@ def test_the_shipped_declaration_groups_the_commit_conflict_writers(db):
                               scheduler="airflow:local", workflow_id=f"spark_{job}",
                               task_id="run")[1])
     assert [(d.error_code, d.action, d.incident_id, d.alert) for d in out] == [
-        ("commit_conflict", "retry", None, True), ("commit_conflict", "retry", 1, True)]
+        ("commit_conflict", "retry_after", None, True),
+        ("commit_conflict", "retry_after", 1, True)]
     assert db["q"]("""SELECT i.status, d.identifier, count(*)
                       FROM incident i JOIN dataset d USING (dataset_id)
                       JOIN incident_member m USING (incident_id) GROUP BY 1, 2""") == [

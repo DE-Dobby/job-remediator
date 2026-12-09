@@ -269,7 +269,7 @@ def test_an_unjudged_earlier_attempt_is_picked_up(world, monkeypatch, evidence):
 # ---------------------------------------------------------------- flows without a setting
 
 def test_transient_failure_is_rerun_as_is(world):
-    _, submitted, d = world["play"]("orders_daily", "r1", {1: "commit_conflict", 2: None})
+    _, submitted, d = world["play"]("orders_daily", "r1", {1: "catalog_unavailable", 2: None})
     assert submitted == [{}, {}] and d is None
     led = world["ledger"]
     assert led.overrides == []
@@ -279,9 +279,9 @@ def test_transient_failure_is_rerun_as_is(world):
 
 
 def test_retry_decision(world):
-    _, _, d = world["play"]("orders_daily", "r1", {1: "commit_conflict"})
-    assert d == core.Decision(True, "retrying as-is", "commit_conflict", 1, None, "retry", None,
-                              decision_id=1)
+    _, _, d = world["play"]("orders_daily", "r1", {1: "catalog_unavailable"})
+    assert d == core.Decision(True, "retrying as-is", "catalog_unavailable", 1, None, "retry",
+                              None, decision_id=1)
 
 
 def test_retry_after_carries_the_rules_delay(world):
@@ -381,7 +381,8 @@ def test_outcomes_are_states_separate_from_results(world):
     assert by_job == {
         "a": [("adjust", "succeeded")],
         # the retry met the same error; that retry met another one; the cap then escalated
-        "b": [("retry", "failed_same"), ("retry", "failed_other"), ("escalate", "not_run")],
+        "b": [("retry_after", "failed_same"), ("retry_after", "failed_other"),
+              ("escalate", "not_run")],
         "c": [("escalate", "not_run")]}
 
 
@@ -436,7 +437,7 @@ def test_commit_conflicts_on_one_declared_target_alert_once(world):
     assert (inc["members"], inc["status"], inc["confidence"]) == ({1, 2, 3}, "suspected", 0.667)
     assert sum("ALERT incident 1" in line for line in world["log"]) == 1
     # The group changes no decision: every writer is still re-run by its rule.
-    assert [d.action for d in (a, b, c)] == ["retry", "retry", "retry"]
+    assert [d.action for d in (a, b, c)] == ["retry_after"] * 3
 
 
 def test_no_group_without_a_declared_shared_target(world):
@@ -469,5 +470,5 @@ def test_a_grouping_error_does_not_stop_the_judgment(world, monkeypatch):
         raise RuntimeError("database went away")
     monkeypatch.setattr(world["ledger"], "group_commit_conflict", broken)
     _, _, d = world["play"]("writer_a", "r1", {1: "commit_conflict"})
-    assert (d.action, d.incident_id) == ("retry", None)
+    assert (d.action, d.incident_id) == ("retry_after", None)
     assert any("could not group" in line for line in world["log"])

@@ -384,6 +384,12 @@ def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
     try:
         ids = ledger.ensure_run(conn, run)
         sug, rule, retryable = _suggest(conn, jt, cls, ev["config"])
+        if sug.get("action") == rules.RETRY_AFTER and sug.get("jitter_s"):
+            # This failure's own wait, fixed by its identity. Set before anything is
+            # stored, so the failure, the candidate and the decision all carry it and
+            # judging the failure again finds the same number.
+            sug["delay_s"] = rules.jittered_delay(
+                sug["delay_s"], sug["jitter_s"], str((ev.get("unit") or {}).get("uid") or app))
         fid = ledger.store_failure(conn, ev, cls, sug, run, ids, jt.store_details,
                                    signals=signals, classifier_ver=jt.classifier_version)
         log(f"judged {app} -> {cls['error_code']}"

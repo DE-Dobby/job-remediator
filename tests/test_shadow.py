@@ -73,12 +73,14 @@ def declare(world, job, safe):
 
 def test_both_candidates_are_scored_and_stored_and_the_rule_still_decides(world):
     declare(world, "orders", "yes")
-    fake = FakeJev(lambda state: 0.9 if state["candidate"]["kind"] == "retry_after" else 0.4)
+    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] == 120 else 0.4)
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
     led = world["ledger"]
-    assert (d.action, d.delay_s, d.reason) == ("retry", None, "retrying as-is")   # the rule's
+    # The rule's: its own delay (240s plus the failure's share of the 60s jitter).
+    assert d.action == "retry_after" and 240 <= d.delay_s <= 300
+    assert d.reason == f"retrying as-is after {d.delay_s}s"
     assert [(c["position"], c["kind"], c["delay_s"], c["eligible"]) for c in led.candidates] == [
-        (1, "retry", None, True), (2, "retry_after", 120, True)]
+        (1, "retry_after", d.delay_s, True), (2, "retry_after", 120, True)]
     assert [(j["candidate_id"], j["judge"], j["judge_version"], j["prompt_version"],
              j["policy_id"], j["status"], j["score"], j["latency_ms"]) for j in led.judgments] == [
         (1, "jev", "jev-fake", "v1", 1, "ok", 0.4, 180),
@@ -94,11 +96,11 @@ def test_an_alternative_needs_declared_rerun_safety(world):
     """Undeclared outputs: the rule's own answer is scored, the alternative is stored as
     not eligible and never sent."""
     fake = FakeJev()
-    world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
+    _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
     first, second = world["ledger"].candidates
     assert (first["eligible"], second["eligible"]) == (True, False)
     assert second["ineligible_reason"].startswith("re-run safety is 'unknown'")
-    assert [s["candidate"]["kind"] for s in fake.states] == ["retry"]
+    assert [s["candidate"]["delay_s"] for s in fake.states] == [d.delay_s]
     assert fake.states[0]["rerun"] == {"outputs_declared": False, "rerun_safe": "unknown"}
 
 
@@ -165,7 +167,7 @@ def test_the_decision_is_the_same_with_and_without_jev(world, monkeypatch, evide
 ])
 def test_a_failed_jev_call_is_recorded_and_the_rule_stands(world, answer, status):
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=FakeJev(answer))
-    assert (d.retry, d.action) == (True, "retry")
+    assert (d.retry, d.action) == (True, "retry_after")
     [j] = world["ledger"].judgments
     assert (j["status"], j["score"]) == (status, None)
     assert world["ledger"].decisions[0]["suggestion_id"] is None
@@ -176,12 +178,12 @@ def test_a_broken_judgment_store_does_not_stop_the_decision(world, monkeypatch):
         raise RuntimeError("database went away")
     monkeypatch.setattr(world["ledger"], "store_judgment", broken)
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=FakeJev())
-    assert d.action == "retry" and len(world["ledger"].decisions) == 1
+    assert d.action == "retry_after" and len(world["ledger"].decisions) == 1
 
 
 def test_without_a_key_nothing_is_sent_and_candidates_are_still_stored(world):
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev="env")
-    assert d.action == "retry"
+    assert d.action == "retry_after"
     assert len(world["ledger"].candidates) == 2 and world["ledger"].judgments == []
 
 
@@ -226,18 +228,18 @@ def test_bands():
 
 
 def test_with_thresholds_the_first_accepted_is_stored_as_the_suggestion_only(world):
-    """Shadow with thresholds set: Jev prefers the delay, the rule still re-runs at once."""
+    """Shadow with thresholds set: Jev prefers the other delay, the rule still uses its own."""
     declare(world, "orders", "yes")
     world["ledger"].policy = {"policy_id": 7, "mode": "shadow", "t_reject": 0.2, "t_accept": 0.8}
-    fake = FakeJev(lambda state: 0.9 if state["candidate"]["kind"] == "retry_after" else 0.4)
+    fake = FakeJev(lambda state: 0.9 if state["candidate"]["delay_s"] == 120 else 0.4)
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
     [dec] = world["ledger"].decisions
-    assert (d.action, d.delay_s) == ("retry", None)
+    assert d.action == "retry_after" and d.delay_s >= 240
     assert (dec["candidate_id"], dec["suggestion_id"], dec["policy_id"]) == (1, 2, 7)
     assert {j["policy_id"] for j in world["ledger"].judgments} == {7}
     # Both accepted: the first in generation order wins, not the highest score.
     world["play"]("orders", "r2", {1: "commit_conflict"},
-                  jev=FakeJev(lambda state: 0.99 if state["candidate"]["delay_s"] else 0.85))
+                  jev=FakeJev(lambda state: 0.99 if state["candidate"]["delay_s"] == 120 else 0.85))
     assert world["ledger"].decisions[-1]["suggestion_id"] == 3
 
 

@@ -4,7 +4,7 @@ A rule has an action kind:
 
     adjust       move one lever one step, then re-run
     retry        re-run as-is
-    retry_after  re-run as-is after the rule's delay_s seconds
+    retry_after  re-run as-is after the rule's delay_s seconds, plus up to its jitter_s
     escalate     do not re-run; the failure waits for a human
 
 The rules live in Postgres (remediation_rules), not in code. This module is
@@ -116,7 +116,7 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
 
     Returns:
         Always `action`. For adjust: the rule and the from/to values. For retry and
-        retry_after: the rule, its max_retries and delay_s. For escalate:
+        retry_after: the rule, its max_retries, delay_s and, if set, jitter_s. For escalate:
         no_suggest_reason, also when an adjust rule cannot move (ceiling, unmet
         condition) or nothing is registered.
     """
@@ -134,6 +134,8 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
                    "max_retries": r.get("max_retries")}
             if action == RETRY_AFTER:
                 out["delay_s"] = int(r["delay_s"])
+                if r.get("jitter_s"):
+                    out["jitter_s"] = int(r["jitter_s"])
             return out
         steps = [str(s) for s in r["steps"]]
         cur_val = current_value(r["target_path"], cfg)
@@ -170,7 +172,7 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
         cur.execute("SELECT retryable FROM error_types WHERE error_code = %s", (error_code,))
         row = cur.fetchone()
         cur.execute("""SELECT rule_id, condition, action, target_path, direction, steps,
-                              step_default, delay_s, max_retries, allowed_delays
+                              step_default, delay_s, max_retries, allowed_delays, jitter_s
                        FROM remediation_rules WHERE error_code = %s ORDER BY priority""",
                     (error_code,))
         rules = [dict(r) for r in cur.fetchall()]
@@ -183,3 +185,15 @@ def suggest(conn, error_code: str, cfg: dict, mode: str | None,
     retryable, rules = load(conn, error_code)
     return choose(error_code, retryable, rules, cfg, mode, current_value, default_value)
 
+
+def jittered_delay(delay_s: int, jitter_s: int | None, seed: str) -> int:
+    """Return delay_s plus 0..jitter_s seconds, fixed by `seed`.
+
+    The spread keeps jobs that failed together from all coming back at the same second.
+    It is derived from the failure's identity, not drawn: judging the same failure again
+    gives the same delay.
+    """
+    if not jitter_s or jitter_s <= 0:
+        return int(delay_s)
+    import hashlib
+    return int(delay_s) + int(hashlib.sha256(seed.encode()).hexdigest(), 16) % (int(jitter_s) + 1)

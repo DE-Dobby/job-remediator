@@ -353,9 +353,10 @@ def test_outcome_states(conn, evidence):
 
     same, *_ = chain("same", "commit_conflict")
     other, *_ = chain("other", "s3_slowdown")
-    late, ids, nxt = chain("late", None, window=-10)             # the window is already over
+    # The window starts after the rule's delay (240s here), so it is set well before it.
+    late, ids, nxt = chain("late", None, window=-3600)           # the window is already over
     ledger.finish_attempt(conn, ids, nxt, None, "COMPLETED")
-    silent, *_ = chain("silent", None, window=-10)
+    silent, *_ = chain("silent", None, window=-3600)
     waiting, *_ = chain("waiting", None)
     assert [outcome(conn, d) for d in (same, other, late, silent, waiting)] == [
         "failed_same", "failed_other", "unobserved", "pending", "pending"]
@@ -382,7 +383,7 @@ def test_history_counts_only_results_once_per_run(conn, evidence):
     decide(conn, fid2, cls2, sug2, action="escalate")            # not_run: not counted
     now = datetime.datetime.now(datetime.timezone.utc)
     assert ledger.history_counts(conn, ids.job_id, "commit_conflict", now) == {
-        "retry": {"succeeded": 2, "failed_same": 1, "failed_other": 1}}
+        "retry_after": {"succeeded": 2, "failed_same": 1, "failed_other": 1}}
     assert ledger.history_counts(conn, ids.job_id, "commit_conflict", now, env="production") == {}
     # As known an hour ago: nothing had been observed yet.
     assert ledger.history_counts(conn, ids.job_id, "commit_conflict",

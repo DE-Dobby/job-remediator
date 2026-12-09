@@ -241,8 +241,11 @@ ON CONFLICT (error_code) DO NOTHING;
 
 -- delay_s and max_retries are starting values, not measured ones.
 INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
-  -- The re-run reads the table's new state, so the same conflict does not repeat.
-  ('commit_conflict',      1, 'retry',       NULL, NULL),
+  -- The re-run reads the table's new state, but only once the writer it lost to is
+  -- done: re-run at once it loses to the same writer again (seen on the cluster: three
+  -- attempts lost in a minute against a writer that committed for three). 240s is longer
+  -- than one run of the reproduction writers (about 200s); jitter_s is set below.
+  ('commit_conflict',      1, 'retry_after', 240,  NULL),
   -- A re-run could commit the same data twice. Someone has to look at the table first.
   ('commit_state_unknown', 1, 'escalate',    NULL, NULL),
   -- S3 asks for a lower request rate; going again at once is the opposite.
@@ -273,7 +276,12 @@ WHERE error_code IN ('heap', 'jvm_overhead', 'python_mem', 'skew_partition',
                      'jdbc_partition', 'driver', 'non_resource')
   AND provenance <> 'reproduced';
 
--- A delay the commit_conflict rule allows instead of an immediate re-run. It only makes
--- a second candidate for shadow scoring; 120 is a placeholder, not a measured value.
+-- A delay the commit_conflict rule allows instead of its own. It only makes a second
+-- candidate for shadow scoring; 120 is a placeholder, not a measured value.
 UPDATE remediation_rules SET allowed_delays = '[120]'
 WHERE error_code = 'commit_conflict' AND priority = 1 AND allowed_delays IS NULL;
+
+-- Writers that lost a commit together wait 240..300s, not all exactly 240.
+UPDATE remediation_rules SET jitter_s = 60
+WHERE error_code = 'commit_conflict' AND priority = 1 AND action = 'retry_after'
+  AND jitter_s IS NULL;

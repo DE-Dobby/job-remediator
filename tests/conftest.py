@@ -31,7 +31,7 @@ JOBS = ("udf_oom_killed", "udf_pyspark_memory", "jdbc_single_partition",
         "skew_agg", "ansi_error", "driver_broadcast")
 # fixture -> (error_code, failure_mode, the rule's action)
 NAMED = {
-    "commit_conflict": ("commit_conflict", "commit_failed", "retry"),
+    "commit_conflict": ("commit_conflict", "commit_failed", "retry_after"),
     "commit_state_unknown": ("commit_state_unknown", "commit_state_unknown", "escalate"),
     "s3_slowdown": ("s3_slowdown", "throttled_503", "retry_after"),
     "auth_expired": ("auth_expired", "rest_401", "retry"),

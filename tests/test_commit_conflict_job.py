@@ -49,7 +49,8 @@ def test_a_lost_commit_is_classified_commit_conflict(evidence, ruleset):
     retryable, rows = ruleset("commit_conflict")
     sug = core.rules.choose("commit_conflict", retryable, rows, ev["config"],
                             cls["failure_mode"], SPARK.current_value)
-    assert sug["action"] == "retry"
+    # Re-run, but not at once: the writer it lost to is still committing.
+    assert (sug["action"], sug["delay_s"], sug["jitter_s"]) == ("retry_after", 240, 60)
 
 
 def test_the_fixture_is_the_jobs_own_configuration(evidence):
@@ -89,7 +90,7 @@ def test_two_writers_that_lose_are_one_incident_and_one_alert(declared):
                    **identity("commit_conflict_c"))
     assert a is None                                           # the winner has no failure
     assert [(d.error_code, d.action, d.retry) for d in (b, c)] == [
-        ("commit_conflict", "retry", True)] * 2                # each is re-run by the rule
+        ("commit_conflict", "retry_after", True)] * 2          # each is re-run by the rule
     assert (b.incident_id, b.alert) == (None, True)            # nothing before the first one
     assert (c.incident_id, c.alert) == (1, True)               # the group's one alert
     [incident] = led.incidents
@@ -110,7 +111,7 @@ def test_a_writer_that_loses_again_on_its_retry_joins_the_same_incident(declared
     jt.submit(again, core.overrides_for(again, log=lambda m: None))
     core.record_attempt(again, {}, False, log=lambda m: None)
     d = core.judge(again, log=declared["log"].append, jev_client=None)
-    assert (d.action, d.incident_id, d.alert) == ("retry", b.incident_id, False)
+    assert (d.action, d.incident_id, d.alert) == ("retry_after", b.incident_id, False)
     assert len(led.incidents) == 1 and len(led.incidents[0]["members"]) == 3
     # The retry that failed the same way is a result for the first decision.
     assert led.outcomes[b.decision_id] == "failed_same"
@@ -120,10 +121,11 @@ def test_rerun_safety_is_declared_so_the_delay_alternative_is_eligible(declared)
     """The writers' output is declared re-run safe, so both candidates may be scored."""
     from tests.conftest import FakeJev
     fake = FakeJev()
-    declared["play"]("commit_conflict_b", "r1", {1: FIXTURE}, jev=fake,
-                     **identity("commit_conflict_b"))
+    _, _, d = declared["play"]("commit_conflict_b", "r1", {1: FIXTURE}, jev=fake,
+                               **identity("commit_conflict_b"))
+    assert 240 <= d.delay_s <= 300                             # the rule's delay, jittered
     assert [(c["kind"], c["delay_s"], c["eligible"]) for c in declared["ledger"].candidates] == [
-        ("retry", None, True), ("retry_after", 120, True)]
+        ("retry_after", d.delay_s, True), ("retry_after", 120, True)]
     assert fake.states[0]["rerun"] == {"outputs_declared": True, "rerun_safe": "yes"}
 
 
