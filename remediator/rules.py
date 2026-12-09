@@ -104,7 +104,8 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
         rules: remediation_rules rows for error_code, lowest priority first. Each has
             rule_id, condition and action; an adjust rule also target_path, direction,
             steps and step_default; retry_after also delay_s. A row without an action
-            is an adjust rule.
+            is an adjust rule. `allowed_delays` is not read here: it only makes
+            candidates for scoring (candidates.py), never the rule's answer.
         cfg: the failed run's config snapshot.
         mode: failure_mode, for rules whose condition is 'mode:<value>'.
         current_value: the job type's reader, (target_path, cfg) -> value or None.
@@ -163,7 +164,7 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
         cur.execute("SELECT retryable FROM error_types WHERE error_code = %s", (error_code,))
         row = cur.fetchone()
         cur.execute("""SELECT rule_id, condition, action, target_path, direction, steps,
-                              step_default, delay_s, max_retries
+                              step_default, delay_s, max_retries, allowed_delays
                        FROM remediation_rules WHERE error_code = %s ORDER BY priority""",
                     (error_code,))
         rules = [dict(r) for r in cur.fetchall()]

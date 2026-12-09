@@ -45,7 +45,8 @@
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 2,
@@ -61,7 +62,8 @@
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 3,
@@ -78,7 +80,8 @@
       "step_default": "64m",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 4,
@@ -94,7 +97,8 @@
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 5,
@@ -111,7 +115,8 @@
       "step_default": "64m",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 6,
@@ -128,7 +133,8 @@
       "step_default": "1",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 7,
@@ -144,7 +150,8 @@
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 8,
@@ -160,7 +167,8 @@
       "step_default": "200",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 9,
@@ -177,7 +185,8 @@
       "step_default": "64m",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 10,
@@ -193,7 +202,8 @@
       "step_default": "10485760",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 11,
@@ -209,7 +219,8 @@
       "step_default": "300",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 12,
@@ -225,7 +236,8 @@
       "step_default": "200",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 13,
@@ -241,7 +253,8 @@
       "step_default": "500",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 14,
@@ -257,7 +270,8 @@
       "step_default": "3",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 15,
@@ -273,7 +287,8 @@
       "step_default": "120s",
       "action": "adjust",
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 16,
@@ -285,7 +300,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 17,
@@ -297,7 +313,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 18,
@@ -309,7 +326,10 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": [
+        120
+      ]
     },
     {
       "rule_id": 19,
@@ -321,7 +341,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 20,
@@ -333,7 +354,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": 120,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 21,
@@ -345,7 +367,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": 1
+      "max_retries": 1,
+      "allowed_delays": null
     },
     {
       "rule_id": 22,
@@ -357,7 +380,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 23,
@@ -369,7 +393,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 24,
@@ -381,7 +406,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": 600,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 25,
@@ -393,7 +419,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 26,
@@ -405,7 +432,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 27,
@@ -417,7 +445,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 28,
@@ -429,7 +458,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 29,
@@ -441,7 +471,8 @@
       "steps": null,
       "step_default": null,
       "delay_s": 300,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     },
     {
       "rule_id": 30,
@@ -453,7 +484,37 @@
       "steps": null,
       "step_default": null,
       "delay_s": null,
-      "max_retries": null
+      "max_retries": null,
+      "allowed_delays": null
     }
-  ]
+  ],
+  "provenance": {
+    "heap": "reproduced",
+    "jvm_overhead": "reproduced",
+    "python_mem": "reproduced",
+    "skew_partition": "reproduced",
+    "jdbc_partition": "reproduced",
+    "driver": "reproduced",
+    "non_resource": "reproduced",
+    "unknown": "by_name",
+    "serializer_buffer": "by_name",
+    "broadcast_timeout": "by_name",
+    "disk_space": "by_name",
+    "s3_throttle": "by_name",
+    "shuffle_fetch": "by_name",
+    "executor_lost": "by_name",
+    "commit_conflict": "by_name",
+    "commit_state_unknown": "by_name",
+    "s3_slowdown": "by_name",
+    "auth_expired": "by_name",
+    "catalog_unavailable": "by_name",
+    "network_transient": "by_name",
+    "source_missing": "by_name",
+    "data_format": "by_name",
+    "dependency_missing": "by_name",
+    "image_pull": "by_name",
+    "pod_unschedulable": "by_name",
+    "quota_exceeded": "by_name",
+    "pod_evicted": "by_name"
+  }
 }

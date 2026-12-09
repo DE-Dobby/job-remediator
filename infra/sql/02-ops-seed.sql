@@ -1,7 +1,7 @@
 -- Seed data. detect_summary mirrors the classifier's branch conditions; steps are the
 -- values that actually recovered the reproduction jobs.
--- Run after 04-ops-migrate-actions.sql: rules carry an action kind. A rule without one
--- is 'adjust'.
+-- Run after 05-ops-migrate-ontology.sql: rules carry an action kind (a rule without one
+-- is 'adjust'), error types a provenance and as-is rules their allowed delays.
 
 INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
   ('heap',           'JVM heap exhausted',
@@ -257,3 +257,15 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('quota_exceeded',       1, 'retry_after', 300,  NULL),
   ('pod_evicted',          1, 'retry',       NULL, NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;
+
+-- The types whose rule was checked on a reproduction job (faults/jobs). Every other
+-- type is known by name only, from the cited source.
+UPDATE error_types SET provenance = 'reproduced'
+WHERE error_code IN ('heap', 'jvm_overhead', 'python_mem', 'skew_partition',
+                     'jdbc_partition', 'driver', 'non_resource')
+  AND provenance <> 'reproduced';
+
+-- A delay the commit_conflict rule allows instead of an immediate re-run. It only makes
+-- a second candidate for shadow scoring; 120 is a placeholder, not a measured value.
+UPDATE remediation_rules SET allowed_delays = '[120]'
+WHERE error_code = 'commit_conflict' AND priority = 1 AND allowed_delays IS NULL;
