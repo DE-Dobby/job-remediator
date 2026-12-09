@@ -1,5 +1,7 @@
 # job-remediator
 
+[![test](https://github.com/DE-Dobby/job-remediator/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DE-Dobby/job-remediator/actions/workflows/test.yml)
+
 Classifies why a job failed and decides what to do about it: change the one setting that
 matches the cause and re-run, re-run as-is (now or after a delay), or stop and leave it
 for a human. Today it handles Spark jobs on Kubernetes (spark-operator) scheduled by
@@ -258,6 +260,11 @@ its log is the real driver log of the Docker run, the rest of it is hand-built.
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only
 when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
 `tests/test_flow_db.py`).
+
+CI (`.github/workflows/test.yml`) runs `make test` twice on every push and pull request
+to `main`: once with Airflow installed, so the adapter tests run, and once against a
+Postgres 17 with `REMEDIATOR_TEST_DSN` set. It installs `requirements-test.txt`, uses no
+secrets and never calls Jev; the tests about the private evaluation set are skipped.
 
 ## Roadmap
 

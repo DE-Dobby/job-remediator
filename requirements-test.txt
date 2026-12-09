@@ -1,0 +1,5 @@
+# What `make test` needs. Airflow is not listed: tests/test_airflow_adapter.py is skipped
+# without it, and it is installed with its own constraints file (see README, Quick start).
+pytest==9.2.0
+PyYAML==6.0.3
+psycopg2-binary==2.9.13
