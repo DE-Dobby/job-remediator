@@ -1,0 +1,231 @@
+{
+  "app_name": "few-partitions-1f88aa28-t1-2jwi0y1l",
+  "job_name": "few_partitions",
+  "run_id": "few-partitions-1f88aa28-t1",
+  "spark_app_id": "spark-c9c7d6e0a95e414dbb93d287c58556da",
+  "state": "FAILED",
+  "error_message": "driver container failed with ExitCode: 1, Reason: Error",
+  "failed_at": "2026-12-09T07:47:13Z",
+  "started_at": "2026-12-09T07:46:57Z",
+  "duration_s": 16.0,
+  "config": {
+    "app_type": "Python",
+    "driver_memory": "1g",
+    "driver_cores": 1,
+    "driver_overhead": null,
+    "executor_memory": "640m",
+    "executor_cores": 1,
+    "executor_instances": 2,
+    "executor_overhead": null,
+    "conf": {
+      "spark.driver.extraClassPath": "/opt/extra-jars/bundle-2.29.52.jar",
+      "spark.eventLog.dir": "s3a://spark-events/",
+      "spark.eventLog.enabled": "true",
+      "spark.eventLog.logStageExecutorMetrics": "true",
+      "spark.executor.extraClassPath": "/opt/extra-jars/bundle-2.29.52.jar",
+      "spark.executor.metrics.pollingInterval": "1000",
+      "spark.executor.processTreeMetrics.enabled": "true",
+      "spark.hadoop.fs.s3a.connection.ssl.enabled": "false",
+      "spark.hadoop.fs.s3a.endpoint": "http://minio.storage.svc.cluster.local:9000",
+      "spark.hadoop.fs.s3a.endpoint.region": "us-east-1",
+      "spark.hadoop.fs.s3a.path.style.access": "true",
+      "spark.kubernetes.executor.deleteOnTermination": "false",
+      "spark.sql.files.maxPartitionBytes": "16m",
+      "spark.sql.shuffle.partitions": "2"
+    },
+    "env": {
+      "AWS_REGION": "us-east-1",
+      "SPARK_APPLICATION_NAME": "few-partitions-1f88aa28-t1-2jwi0y1l"
+    }
+  },
+  "executors": [
+    {
+      "pod_name": "few-partitions-fff625a259c523e0-exec-1",
+      "executor_id": "1",
+      "role": "executor",
+      "exit_code": 52,
+      "reason": "Error",
+      "phase": "Failed",
+      "pod_reason": null,
+      "pod_message": null,
+      "waiting_reason": null,
+      "unschedulable": null,
+      "disruption": null,
+      "jvm_heap_peak": 644319736,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    },
+    {
+      "pod_name": "few-partitions-fff625a259c523e0-exec-2",
+      "executor_id": "2",
+      "role": "executor",
+      "exit_code": 52,
+      "reason": "Error",
+      "phase": "Failed",
+      "pod_reason": null,
+      "pod_message": null,
+      "waiting_reason": null,
+      "unschedulable": null,
+      "disruption": null,
+      "jvm_heap_peak": 644127456,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    }
+  ],
+  "driver": {
+    "pod_name": "few-partitions-1f88aa28-t1-2jwi0y1l-driver",
+    "executor_id": "driver",
+    "role": "driver",
+    "exit_code": 1,
+    "reason": "Error",
+    "phase": "Failed",
+    "pod_reason": null,
+    "pod_message": null,
+    "waiting_reason": null,
+    "unschedulable": null,
+    "disruption": null
+  },
+  "oom_killed": [],
+  "jvm_oom_exit": [
+    {
+      "pod_name": "few-partitions-fff625a259c523e0-exec-1",
+      "executor_id": "1",
+      "role": "executor",
+      "exit_code": 52,
+      "reason": "Error",
+      "phase": "Failed",
+      "pod_reason": null,
+      "pod_message": null,
+      "waiting_reason": null,
+      "unschedulable": null,
+      "disruption": null,
+      "jvm_heap_peak": 644319736,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    },
+    {
+      "pod_name": "few-partitions-fff625a259c523e0-exec-2",
+      "executor_id": "2",
+      "role": "executor",
+      "exit_code": 52,
+      "reason": "Error",
+      "phase": "Failed",
+      "pod_reason": null,
+      "pod_message": null,
+      "waiting_reason": null,
+      "unschedulable": null,
+      "disruption": null,
+      "jvm_heap_peak": 644127456,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    }
+  ],
+  "log": {
+    "exceptions": [
+      {
+        "class": "java.lang.OutOfMemoryError",
+        "message": "Java heap space"
+      },
+      {
+        "class": "java.util.concurrent.RejectedExecutionException",
+        "message": "Task org.apache.spark.executor.Executor$TaskRunner@1040df56 rejected from java.util.concurrent.ThreadPoolExecutor@525a8df[Shutting down, pool size = 1, active threads = 1, queued tasks = 0, completed tasks = 24]"
+      },
+      {
+        "class": "java.util.concurrent.RejectedExecutionException",
+        "message": "Task org.apache.spark.executor.Executor$TaskRunner@687d513 rejected from java.util.concurrent.ThreadPoolExecutor@525a8df[Shutting down, pool size = 1, active threads = 1, queued tasks = 0, completed tasks = 24]"
+      },
+      {
+        "class": "java.util.concurrent.RejectedExecutionException",
+        "message": "Task org.apache.spark.executor.Executor$TaskRunner@145871e rejected from java.util.concurrent.ThreadPoolExecutor@525a8df[Shutting down, pool size = 1, active threads = 1, queued tasks = 0, completed tasks = 24]"
+      },
+      {
+        "class": "py4j.protocol.Py4JJavaError",
+        "message": "An error occurred while calling o267.save."
+      },
+      {
+        "class": "org.apache.spark.SparkException",
+        "message": "Job aborted due to stage failure: Task 1 in stage 2.0 failed 4 times, most recent failure: Lost task 1.3 in stage 2.0 (TID 52) (10.42.1.133 executor 2): java.util.concurrent.RejectedExecutionException: Task org.apache.spark.executor.Executor$TaskRunner@145871e rejected from java.util.concurrent.Thre"
+      }
+    ],
+    "error_classes": [],
+    "error_class": "java.lang.OutOfMemoryError",
+    "error_text": "Java heap space",
+    "failing_exception": {
+      "class": "org.apache.spark.SparkException",
+      "message": "Job aborted due to stage failure: Task 1 in stage 2.0 failed 4 times, most recent failure: Lost task 1.3 in stage 2.0 (TID 52) (10.42.1.133 executor 2): java.util.concurrent.RejectedExecutionException: Task org.apache.spark.executor.Executor$TaskRunner@145871e rejected from java.util.concurrent.Thre"
+    },
+    "python_exc": {
+      "class": "py4j.protocol.Py4JJavaError",
+      "message": "An error occurred while calling o267.save."
+    },
+    "python_memory_error": false,
+    "jvm_oom": true,
+    "offheap_alloc": false,
+    "gc_overhead": false,
+    "broadcast_build": false,
+    "max_result_size": false,
+    "no_space": false,
+    "s3_pool": false,
+    "kryo_buffer": false,
+    "fetch_failed": false,
+    "heartbeat_timeout": false,
+    "broadcast_timeout": false,
+    "exit137": false,
+    "exit52": false,
+    "non_resource_class": null,
+    "non_resource_exception": null,
+    "first_error": "java.lang.OutOfMemoryError: Java heap space",
+    "excerpt": ""
+  },
+  "history": {
+    "failed_stages": [
+      {
+        "stage_id": 2,
+        "attempt_id": 0,
+        "num_tasks": 2,
+        "shuffle_read": 0,
+        "spill": 0,
+        "task_max_ms": 1048,
+        "task_median_ms": 7,
+        "read_tasks": 0,
+        "read_max_bytes": null,
+        "read_max_records": null,
+        "read_rest_bytes": null,
+        "read_rest_records": null,
+        "shuffle_input": 1167951346,
+        "failure_reason": "Job aborted due to stage failure: Task 1 in stage 2.0 failed 4 times, most recent failure: Lost task 1.3 in stage 2.0 (TID 52) (10.42.1.133 executor 2): java.util.concurrent.RejectedExecutionException"
+      }
+    ],
+    "executor_peaks": [
+      {
+        "executor_id": "driver",
+        "jvm_heap_peak": 184017032,
+        "jvm_rss_peak": null,
+        "python_rss_peak": null
+      },
+      {
+        "executor_id": "2",
+        "jvm_heap_peak": 644127456,
+        "jvm_rss_peak": null,
+        "python_rss_peak": null
+      },
+      {
+        "executor_id": "1",
+        "jvm_heap_peak": 644319736,
+        "jvm_rss_peak": null,
+        "python_rss_peak": null
+      }
+    ],
+    "sql_ops": [
+      "Range",
+      "Project",
+      "WholeStageCodegen (1)",
+      "ObjectHashAggregate",
+      "Exchange",
+      "ObjectHashAggregate",
+      "AdaptiveSparkPlan",
+      "OverwriteByExpression"
+    ],
+    "sql_has_python": false
+  }
+}

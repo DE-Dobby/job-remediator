@@ -316,6 +316,26 @@ def _median(values: list) -> float:
     return v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2
 
 
+def unread_shuffle_bytes(stages: list[dict]) -> int:
+    """Return the shuffle bytes that were written and not read by a stage that completed:
+    the input that was waiting for the stage that failed.
+
+    A task that dies of an OutOfMemoryError often reports nothing, so the failed stage's
+    own shuffle read can be 0 although it had a gigabyte to read. What the stages before
+    it wrote is on record: everything completed stages wrote, less what completed stages
+    read. (Adaptive execution runs each stage as its own job, so this is taken over the
+    whole application, not one job.) With more than one unfinished stage the figure is
+    their input together.
+
+    Args:
+        stages: the application's stage list, every status.
+    """
+    done = [s for s in stages if s.get("status") == "COMPLETE"]
+    written = sum(s.get("shuffleWriteBytes") or 0 for s in done)
+    read = sum(s.get("shuffleReadBytes") or 0 for s in done)
+    return max(0, written - read)
+
+
 def task_read_spread(tasks: list[dict]) -> dict:
     """Measure how unevenly a stage's partitions read their shuffle input, in bytes.
 
@@ -362,9 +382,13 @@ def history_signals(app_id: str) -> dict:
 
     Returns:
         failed_stages, executor_peaks, sql_ops and whether the plan has Python operators.
+        Each failed stage carries its shape, its task times, the byte spread of its
+        partitions (task_read_spread) and `shuffle_input` (unread_shuffle_bytes).
     """
     stages, peaks, sql_ops = [], [], []
-    for s in (history(f"applications/{app_id}/stages?status=FAILED") or []):
+    failed = history(f"applications/{app_id}/stages?status=FAILED") or []
+    waiting = unread_shuffle_bytes(history(f"applications/{app_id}/stages") or []) if failed else 0
+    for s in failed:
         # Per-task numbers are absent from the stage list, so each stage needs a detail
         # call. They are what the skew check reads.
         detail = history(f"applications/{app_id}/stages/{s.get('stageId')}/"
@@ -381,6 +405,7 @@ def history_signals(app_id: str) -> dict:
             "task_max_ms": tasks[-1] if tasks else None,
             "task_median_ms": tasks[len(tasks) // 2] if tasks else None,
             **task_read_spread(raw),
+            "shuffle_input": waiting,
             "failure_reason": (s.get("failureReason") or "")[:500] or None,
         })
     for e in (history(f"applications/{app_id}/executors") or []):

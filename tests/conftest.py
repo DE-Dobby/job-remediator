@@ -3,6 +3,11 @@
 tests/fixtures/<job>.json   collector output for one failed run of each
                             failure-reproduction job (JOBS), in the shape
                             jobtypes/spark/collector.collect() returns
+tests/fixtures/few_partitions.json
+                            the same for faults/jobs/few_partitions.py, captured on the
+                            cluster after the byte measures were added to the collector
+                            (the JOBS fixtures predate them); used by
+                            test_few_partitions.py only
 tests/fixtures/<type>.json  the same shape for the failure types detected by name
                             (NAMED). These were not captured from a cluster: each was
                             built by running collector.collect() over hand-written pod
