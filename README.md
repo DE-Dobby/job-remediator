@@ -86,9 +86,11 @@ still decide exactly as above; this records what a later judge needs:
   eligible one ("will the next attempt complete?"); the score is stored with the model,
   prompt and policy version and nothing reads it. It is on only when `JEV_API_KEY` is
   set in the worker's environment (never read from `.env`). What is sent comes from an
-  allow-list: error type, signal keys from a fixed vocabulary, counts and the
-  candidate's own knob; no log text, configuration value or name of a job, table, pod
-  or host. A slow, failing or malformed answer is stored as such.
+  allow-list: error type, signal keys from a fixed vocabulary, the numbers behind the
+  classification as ranges, the candidate's own knob, and what the same action did
+  before (for this job, for other jobs with this error, in this run) as a count in
+  words; no log text, other configuration value or name of a job, table, pod or host.
+  A slow, failing or malformed answer is stored as such.
 
 ### Three parts
 
@@ -349,9 +351,17 @@ when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` a
 - `retry` and `retry_after` re-run the whole job. Whether that is safe after a partial
   write can be declared per job (`config/job_outputs.yaml`), but the rules do not check
   it: it only gates the alternative candidate a model is asked about.
-- Jev only scores, in shadow mode. No threshold is set, nothing it says is acted on, and
-  its scores have not been compared with outcomes: that it can judge failures at all is
-  untested. It was exercised with a fake client only, never against the live API. A
+- Jev only scores, in shadow mode. No threshold is set and nothing it says is acted on.
+  Its scores were compared with outcomes on a small set only: 73 labeled pairs from the
+  owner's ledger (42 ran, 31 are labeled from other runs of the same job), all from the
+  ten reproduction jobs. The set is kept privately and is not in this repository:
+  `python -m remediator.jev_eval build` makes one from your own ledger, and
+  `REMEDIATOR_JEV_EVAL` says where it is (default `private/jev_eval.json`, a folder git
+  ignores); without it `replay` stops and the tests that read it are skipped. On the jobs held out from choosing the
+  prompt the AUC was 0.89 (0.83 on the pairs that ran); in one cluster run after that,
+  the 8 re-runs that completed scored 0.64 on average and the 4 that failed 0.27. Most
+  of the separation comes from the track record: a change with no record scores near
+  the middle, and the commit-conflict delays are not told apart. A
   failure waits for up to two Jev calls (`REMEDIATOR_JEV_TIMEOUT_S`, default 3s each)
   before the retry decision is returned.
 - Grouping is for `commit_conflict` only, between jobs whose write targets were declared
@@ -383,6 +393,8 @@ remediator/
   candidates.py   the concrete actions a failure could be answered with
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds
   jev.py          Jev client (typesafe.ai)
+  jev_eval.py     labeled (failure, candidate) pairs from the ledger; replay and AUC
+                  (the set itself is private: REMEDIATOR_JEV_EVAL)
   ledger.py       all SQL: identity, failures, decisions, outcomes, overrides, incidents
   config.py       settings from the environment
   cli.py          collect / classify / reclassify / judge / declare-outputs / outcomes

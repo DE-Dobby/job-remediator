@@ -628,6 +628,14 @@ RE-RUN     outputs declared, re-run safe: yes
 CANDIDATE  retry_after 120s
 ```
 
+As built (prompt v2), the context is shorter than this sketch: the failure (error type,
+signal keys, the numbers behind the classification as ranges), the candidate as one
+sentence, and a track record per scope ("this exact change on this job: completed 2 of
+3 times"). The sketch's layout, sent as raw counters with many `unknown`s, kept every
+score within 0.1 of 0.5; `remediator/jev_eval.py` is how the two were compared, on a
+labeled set built from the ledger that is kept privately (`REMEDIATOR_JEV_EVAL`), not in
+the repository.
+
 ### 6.5 Question, output and decision
 
 One call per candidate, each independent; the scores need not add up to 1.
