@@ -6,14 +6,13 @@ Four sources:
     driver log            exceptions and their messages
     History Server REST   failed stage shape, executor peaks, failed SQL plan
 
-Usage: python -m remediator.collector <app-name>
+CLI: python -m remediator.cli collect <app-name>
 """
 from __future__ import annotations
 
 import json
 import re
 import subprocess
-import sys
 import urllib.error
 import urllib.request
 
@@ -379,19 +378,3 @@ def collect(app_name: str) -> dict:
         "log": log_signals(driver_pod),
         "history": hist,
     }
-
-
-def main() -> int:
-    """CLI entry point: print the collected signals for one application."""
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: collector.py <app-name>")
-    try:
-        ev = collect(sys.argv[1])
-    except JobNotFound as exc:
-        raise SystemExit(str(exc))
-    print(json.dumps(ev, ensure_ascii=False, indent=2))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

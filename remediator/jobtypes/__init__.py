@@ -1,0 +1,84 @@
+"""Job types: everything that depends on what kind of job failed.
+
+The core knows how to judge an attempt, keep overrides and stop retrying. It does not
+know what a SparkApplication, an executor or a History Server is. A job type supplies
+that: where the failed job's record is, how to read its evidence, how to classify it,
+and how to read a setting out of its configuration.
+
+Spark on Kubernetes is the only job type today. To add one (a plain Kubernetes pod, a
+SQL engine), implement JobType and register it; its error codes and levers go into
+error_types and remediation_rules like Spark's.
+"""
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from remediator.core import RunIdentity
+
+
+class JobType(Protocol):
+    """What the core needs from a job type.
+
+    collect() returns the evidence dict. The core reads these keys from it and stores
+    the whole dict as `raw`, so a failure can be re-classified later:
+        app_name    unique name of the failed unit (one per attempt)
+        run_id      id of the attempt; may equal app_name
+        job_name    stable job name, or None if it cannot be told
+        state       'FAILED' when the attempt failed
+        failed_at   end time, or None
+        config      the configuration it ran with; must hold `conf` and `env` dicts
+    """
+
+    name: str
+
+    def unit_name(self, run: RunIdentity) -> str:
+        """Return the name (or name prefix) to submit this attempt under."""
+
+    def find(self, run: RunIdentity) -> str | None:
+        """Return the app_name of the unit this attempt submitted, or None."""
+
+    def collect(self, app_name: str) -> dict:
+        """Collect the evidence for one unit. Raises JobNotFound if it does not exist."""
+
+    def classify(self, ev: dict) -> dict:
+        """Return error_code, failure_mode, evidence, error_class and error_text."""
+
+    def current_value(self, path: str, cfg: dict):
+        """Return the value a rule's target_path has in a config snapshot, or None."""
+
+    def blocked(self, cfg: dict, path: str, value: str) -> str | None:
+        """Return why this value must not be applied (it cannot run), or None."""
+
+    def usage(self, ev: dict) -> tuple[float | None, float | None]:
+        """Return (duration_s, core_hours) of the attempt."""
+
+    def store_details(self, cur, failure_id: int, ev: dict) -> None:
+        """Write the job type's own detail rows for a stored failure."""
+
+    def failed_units(self) -> list[str]:
+        """Return the app_name of every unit currently in a failed state."""
+
+
+# name -> "module:attribute" of a JobType instance, imported on first use
+_REGISTRY: dict[str, str] = {
+    "spark": "remediator.jobtypes.spark:JOB_TYPE",
+}
+_loaded: dict[str, JobType] = {}
+
+
+def register(name: str, target: str) -> None:
+    """Register a job type as 'module:attribute' naming a JobType instance."""
+    _REGISTRY[name] = target
+    _loaded.pop(name, None)
+
+
+def get(name: str) -> JobType:
+    """Return the job type registered under name."""
+    if name not in _loaded:
+        if name not in _REGISTRY:
+            raise KeyError(f"unknown job type '{name}'. Known: {', '.join(_REGISTRY)}")
+        module, _, attr = _REGISTRY[name].partition(":")
+        _loaded[name] = getattr(importlib.import_module(module), attr)
+    return _loaded[name]

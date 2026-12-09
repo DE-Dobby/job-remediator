@@ -91,10 +91,10 @@ job: ## submit one job: make job JOB=udf_oom_killed [SET=path=value]
 	.venv/bin/python faults/submit.py $(JOB) $(if $(SET),--set $(SET),)
 
 classify: ## collect, classify and store failures: make classify [APP=<app-name>], else every FAILED
-	.venv/bin/python -m remediator.classifier $(if $(APP),$(APP),--all)
+	.venv/bin/python -m remediator.cli classify $(if $(APP),$(APP),--all)
 
 reclassify: ## re-classify stored raw and print differences (regression check). APPLY=1 writes them back
-	.venv/bin/python -m remediator.classifier --reclassify $(if $(APPLY),--apply,)
+	.venv/bin/python -m remediator.cli reclassify $(if $(APPLY),--apply,)
 
 failures: ## list stored failures and their suggestions
 	@set -a; source .env; set +a; \
