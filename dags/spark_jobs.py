@@ -29,7 +29,12 @@ JOBS_FILE = ROOT / "faults" / "jobs.yaml"
 
 
 def render(job: str, name: str, settings: dict) -> str:
-    """Render the SparkApplication manifest for one attempt, overrides applied."""
+    """Render the SparkApplication manifest for one attempt, overrides applied.
+
+    The manifest mounts the job code from the spark-jobs ConfigMap, so that is synced
+    first: without it the driver pod waits in ContainerCreating until the task times out.
+    """
+    submit.sync_jobs_configmap()
     cfg = yaml.safe_load(JOBS_FILE.read_text())
     spec = submit.resolve(cfg, job, [f"{path}={value}" for path, value in settings.items()])
     return yaml.safe_dump(submit.build_manifest(cfg, job, spec, name, submit.load_env()),
