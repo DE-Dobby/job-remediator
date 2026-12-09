@@ -136,8 +136,8 @@ writers that [reproduce a commit conflict](#reproducing-a-commit-conflict).
 | `heap` | executor exit 52, OutOfMemoryError | `adjust` `executor.memory` ↑ |
 | `non_resource` | ANSI error class, `AnalysisException`, … | `escalate` |
 
-Detected by name only, **not reproduced on a cluster** (`commit_conflict` was reproduced
-outside it, see below). The evidence is an exception class, a Spark error condition or a
+Detected by name only, **not reproduced on a cluster** (except `commit_conflict`, see
+below). The evidence is an exception class, a Spark error condition or a
 Kubernetes pod status field; each name's source is cited next to the type in
 [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql). They are tested after every
 memory branch, in this order:
@@ -218,16 +218,19 @@ for w in a b c; do .venv/bin/airflow dags trigger spark_commit_conflict_$w; done
 make failures           # commit_conflict rows, decision retry
 ```
 
-Trigger the three together: a writer that runs alone never conflicts and completes. Two
-are expected to fail and be re-run, the third to complete. The group is in the
-`incident` and `incident_member` tables, and one task log has the `ALERT incident ...`
-line.
+Trigger the three together: a writer that runs alone never conflicts and completes. The
+group is in the `incident` and `incident_member` tables, and one task log has the
+`ALERT incident ...` line.
 
-**Not run on the cluster.** Three writers were run at once with `spark-submit` in Docker
-(Spark 4.1.4, Iceberg 1.12.0, JDBC catalog on a Postgres, files on local disk): two
-failed with `CommitFailedException` on their first commit, one completed. The test
-fixture's log is from that run. The image build, the s3a warehouse, the DAGs and the
-grouping against the live ledger have not been run.
+**Run on the cluster** (k3d on one machine, 2026-12-09). One writer completed. The other
+two failed with `CommitFailedException` on their first commits, were classified
+`commit_conflict` and re-run as-is, lost again each time (the winner keeps committing for
+its three minutes, and a re-run starts 15 seconds later), and stopped at the third
+attempt: `reached the maximum of 3 attempts`. Their six failures were one incident with
+one `ALERT` line. A loser is re-run to completion only when the writer it lost to has
+finished by then; that was seen once, in a run where the writers did not all overlap.
+The test fixture's log is from an earlier run of three writers with `spark-submit` in
+Docker.
 
 ## Tests
 
@@ -291,13 +294,19 @@ when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` a
   streaming jobs yet.
 - A verified setting stays applied until someone folds it into the job and deletes the
   row from `job_overrides`. There is no expiry and no command for it yet.
-- The node-capacity check covers executor memory only, not the driver.
+- The node-capacity check covers executor memory only, not the driver. It reads the
+  nodes' free memory at the moment of the judgment, so pods of other jobs running then
+  count: two reproduction jobs run side by side had their adjustment stopped as
+  "exceeds the node's free memory".
+- `skew_partition` rests on the slowest task of the failed stage taking 5x the median.
+  On a faster machine the tasks of `skew_agg` die of the OOM within seconds of each
+  other and the same job is classified `heap` (seen in one of two first attempts).
+- A driver container that is OOMKilled (exit 137) has no branch: it is `unknown`.
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
-- Tested end to end on the cluster only with the six original reproduction jobs in
-  [`faults/`](faults/). The three commit-conflict writers ran only outside it. The types
-  detected by name (see [What it handles](#what-it-handles)) were never produced on a
-  cluster: the names are from source and documentation, the fixtures are hand-written,
+- Tested end to end on the cluster only with the nine reproduction jobs in
+  [`faults/`](faults/). The other types detected by name (see
+  [What it handles](#what-it-handles)) were never produced on a cluster: the names are from source and documentation, the fixtures are hand-written,
   and the delays and retry caps are starting values, not measured ones.
 - The error type of a failure detected by name is still chosen from every exception in
   the driver log, not only the one that ended the job. An exception that was logged and
