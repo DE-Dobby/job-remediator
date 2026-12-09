@@ -180,7 +180,17 @@ before every Spark branch:
 `scheduler_api_unreachable` and `maintenance_guard` were read in production task logs;
 `ingest_protection` is known from one job's exit codes only and no log of it was seen.
 
-30 error types and 34 rules in total. Rules live in Postgres, not in code:
+Three belong to a plain Airflow task (job type `airflow_task`, see
+[A task that is not a Spark job](#a-task-that-is-not-a-spark-job)). They go by what
+Python and Airflow print, and all three were read in production task logs:
+
+| Error type | Evidence | Action |
+|---|---|---|
+| `permission_denied` | `PermissionError`, `[Errno 13] Permission denied: '<path>'` | `escalate` |
+| `service_unreachable` | `ConnectionRefusedError`, `[Errno 111] Connection refused` (also inside urllib's `URLError`) | `retry_after` 300s, twice, then `escalate` |
+| `http_read_timeout` | `ReadTimeout`, `Read timed out`, or the task SDK's `API_SERVER_ERROR … 'exception_type': 'ReadTimeout'` | `retry_after` 120s |
+
+33 error types and 37 rules in total. Rules live in Postgres, not in code:
 
 ```sql
 UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
@@ -275,19 +285,40 @@ them cannot fire and no `adjust` rule has a current value to step from. Storage 
 while collecting, before the evidence is stored. The log is read from a directory;
 reading it over Airflow's REST API is not built.
 
+### A task that is not a Spark job
+
+Job type `airflow_task` judges any other Airflow task from the same task logs:
+the exception it failed with and its causes, the task runner's own error when the task
+never ran, the last error lines, an exit code if the log states one, and the try
+number. Nothing Spark is parsed and there is no setting to move, so its rules only
+re-run as-is, re-run later, or escalate. A failure that matches nothing is `unknown` →
+`escalate`. The `retry_after` caps count attempts of one run.
+
+Such a failure usually points at something: the file it could not open, the address
+that refused it. The job type writes that as a normalized key (`path:/etc/app/creds`,
+`endpoint:10.0.0.5:8080`, `service:scheduler_api`), and failures with the same error
+type and the same key, in the same Airflow deployment, become one incident, whichever
+task or run they came from. This reuses the incident tables with `resource_key` in
+place of a declared write target. The first failure alerts on its own; every later one
+within `REMEDIATOR_RESOURCE_WINDOW_S` (default one day) of the last joins the incident
+and alerts nobody (`Decision.alert` is false). Grouping never changes a decision.
+
 ### Recording only
 
 ```sh
 REMEDIATOR_SPARK_COLLECTOR=airflow_log \
-  python -m remediator.cli observe --log-dir /path/to/airflow/logs --dag my_dag --scheduler airflow:prod-a
+  python -m remediator.cli observe --log-dir /path/to/airflow/logs --dag my_spark_dag --scheduler airflow:prod-a
+python -m remediator.cli --job-type airflow_task \
+  observe --log-dir /path/to/airflow/logs --dag my_check_dag --dag my_watch_dag --scheduler airflow:prod-a
 ```
 
 `observe` (alias `replay`) goes through every failed attempt in the log directory, in
-order within a run, and stores what the rules would have decided: the failure, its
+the order they failed, and stores what the rules would have decided: the failure, its
 candidates and a decision with `mode = 'observe'`. Then it stops. Nothing is returned
 to a scheduler, no row is written to `job_overrides` even for an `adjust`, and no model
-is called. It prints one line per failed attempt and says when the scheduler ran a later
-attempt although the decision was to stop. Run again, it changes nothing. The outcome of
+is called. It prints one line per failed attempt, says when the scheduler ran a later
+attempt although the decision was to stop, and ends with how many alerts and incidents
+the failures came to. Run again, it changes nothing. The outcome of
 such a decision stays `pending` and closes as `unobserved`: the scheduler's next attempt
 was its own, not this decision being executed.
 
@@ -310,10 +341,11 @@ leaves.
 Fixtures: seven are cluster captures, one per reproduction job that is not a writer. Fourteen, for the
 types detected by name, are the collector's output over hand-written pod objects and
 driver-log text in the cited source's message format. One is the commit-conflict writer:
-its log is the real driver log of the Docker run, the rest of it is hand-built. Five
-Airflow task logs (`tests/fixtures/task_logs/`) are hand-written, with made-up tables
-and paths: two follow failures read in production logs, two are written from a job's
-exit codes, one is a task that did not fail.
+its log is the real driver log of the Docker run, the rest of it is hand-built. Thirteen
+Airflow task logs (`tests/fixtures/task_logs/`) are hand-written, with made-up tables,
+hosts and paths: five for Spark inside a task (two follow failures read in production
+logs, two are written from a job's exit codes, one did not fail) and eight for plain
+tasks (`plain/`), in the wording Python, requests and the Airflow task SDK print.
 
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only
 when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
@@ -360,9 +392,13 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 
 ## Limitations
 
-- Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full,
-  Spark run by `spark-submit` inside an Airflow task from its task log only, and for
-  that only by `observe` (the Airflow adapters submit SparkApplications).
+- Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full;
+  Spark run by `spark-submit` inside an Airflow task, and plain Airflow tasks, from
+  their task logs only, and for those only by `observe` (the Airflow adapters submit
+  SparkApplications).
+- A resource incident stays inside one Airflow deployment, and a cap on re-runs inside
+  one run: a service that is down fails every scheduled run once, each is told to wait
+  and re-run, and only the incident says they are one outage.
 - The task-log collector knows one job's conventions: the `spark| ` prefix, the
   `rc=<n>` line, exit code 3 and the Korean wording of its candidate-cap guard. Another
   job's task log gives the task's exception and the driver's exceptions, nothing more.
@@ -471,7 +507,8 @@ remediator/
                   observe (record only)
   jobtypes/       job-type boundary; spark/ = collector (Kubernetes), airflow_log (task
                   log), classifier, patterns (failure signatures by name), signals
-                  (fixed vocabulary), capacity check
+                  (fixed vocabulary), capacity check; airflow_task/ = a task that is
+                  not a Spark job; tasklog.py = reading Airflow task logs
   adapters/       scheduler adapters; airflow.py, airflow_spark.py
 config/         declared write targets of jobs
 docs/           ontology.md: the design; its first version is what is built

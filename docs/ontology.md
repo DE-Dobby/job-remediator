@@ -8,7 +8,7 @@ knows is the local k3d stack.
 ## 1. Purpose and scope
 
 Today each failed attempt is judged alone: collect its signals, classify them into one of
-30 error types, follow the rule for that type. That is right when the cause sits inside
+33 error types, follow the rule for that type. That is right when the cause sits inside
 the job (a heap too small). It says nothing when the cause is shared:
 
 - Three jobs write the same Iceberg table and lose commits to each other.
