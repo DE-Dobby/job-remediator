@@ -222,7 +222,7 @@ attempt 1   evaluate_start ts=...530.279  try_number=1 max_tries=2
 attempt 2   evaluate_start ts=...561.032  (the next attempt started after it)
 ```
 
-A real `collector.collect()` took 1.2s and the next attempt started afterwards. The log
+A real `collect()` took 1.2s and the next attempt started afterwards. The log
 goes to the **task log**, with `ti_id` and `try_number` attached.
 
 `retries=2` means **three attempts**: `max_tries` is printed as the retry count and
@@ -270,20 +270,27 @@ uncollected CR.
 ## The operating DAG
 
 `dags/spark_jobs.py` - one DAG per job (`spark_<job name>`), reflecting all of the above.
+The DAG file only lists the jobs and renders their manifests. The operator and the retry
+policy are in `remediator/adapters/`, and they call the scheduler-neutral core.
 
 ```
 task fails
-  -> RetryPolicy.evaluate()   collect, classify, suggest, write one job_overrides row
+  -> RetryPolicy.evaluate()   core.judge(): collect, classify, suggest, write one override
   -> Airflow runs the next attempt
-  -> the task merges the override and submits (with a per-attempt CR name)
+  -> the task reads the job's overrides (core.overrides_for), merges them and submits
+     (with a per-attempt CR name)
+task succeeds
+  -> this run's overrides are marked verified and apply to later DAG runs too
 ```
+
+Overrides written by a DAG run that then stopped are not applied to the next DAG run.
 
 ### Measured - recovery with no human involvement
 
 ```
 t1  arrow=1g    FAILED 67s  python_mem/container_sigkill  -> override arrow=256m
 t2  arrow=256m  FAILED 62s  python_mem/container_sigkill  -> override arrow=64m
-t3  arrow=64m   COMPLETED 24s                             -> waiting to be folded into the DAG
+t3  arrow=64m   COMPLETED 24s                             -> verified; kept until folded into the DAG
 ```
 
 `non_resource` **stops after one attempt** (`ansi_error`, `retryable=false`).
@@ -292,7 +299,7 @@ t3  arrow=64m   COMPLETED 24s                             -> waiting to be folde
 
 | Condition | Note |
 |---|---|
-| `MAX_TRIES` attempts reached | |
+| `MAX_TRIES` attempts reached | `REMEDIATOR_MAX_TRIES`, default 3 |
 | `retryable=false` (`non_resource`, `unknown`) | configuration cannot fix it |
 | no suggestion | lever at its ceiling, rule conditions unmet |
 | node free memory exceeded | the pod would stay Pending forever |
