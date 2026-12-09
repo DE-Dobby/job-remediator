@@ -13,6 +13,7 @@ import json
 import sys
 
 from remediator import classifier, collector, config
+from remediator.errors import JobNotFound
 
 MAX_TRIES = config.MAX_TRIES
 NODE_HEADROOM_MB = config.NODE_HEADROOM_MB
@@ -286,7 +287,7 @@ def reconcile(conn, job: str, dag_run_id: str, try_number: int, log=print) -> in
             classifier.store(conn, ev, cls, sug)
             log(f"safety net: picked up attempt {t}'s unjudged failure - {app} -> {cls['error_code']}")
             picked += 1
-        except SystemExit as exc:
+        except JobNotFound as exc:
             log(f"safety net: could not collect {app} - {exc}")
     return picked
 

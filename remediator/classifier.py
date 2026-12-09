@@ -19,6 +19,7 @@ import psycopg2
 import psycopg2.extras
 
 from remediator import collector, config
+from remediator.errors import JobNotFound
 
 SKEW_RATIO = 5          # task max / median at or above this counts as skew
 
@@ -469,7 +470,7 @@ def main() -> int:
     for a in apps:
         try:
             handle(a, store_row=not args.no_store)
-        except SystemExit as exc:
+        except JobNotFound as exc:
             print(f"[{a}] skipped: {exc}")
     return 0
 

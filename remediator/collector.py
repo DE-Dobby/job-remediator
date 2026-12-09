@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 from remediator import config
+from remediator.errors import JobNotFound
 
 NAMESPACE = config.NAMESPACE
 LOG_TAIL = 4000          # max driver log lines to read
@@ -314,11 +315,11 @@ def collect(app_name: str) -> dict:
         and History Server signals.
 
     Raises:
-        SystemExit: if the SparkApplication does not exist.
+        JobNotFound: if the SparkApplication does not exist.
     """
     cr = kubectl_json("-n", NAMESPACE, "get", "sparkapplication", app_name)
     if not cr:
-        raise SystemExit(f"SparkApplication '{app_name}' not found")
+        raise JobNotFound(f"SparkApplication '{app_name}' not found")
 
     status = cr.get("status", {})
     spec = cr.get("spec", {})
@@ -382,7 +383,10 @@ def main() -> int:
     """CLI entry point: print the collected signals for one application."""
     if len(sys.argv) != 2:
         raise SystemExit("usage: collector.py <app-name>")
-    ev = collect(sys.argv[1])
+    try:
+        ev = collect(sys.argv[1])
+    except JobNotFound as exc:
+        raise SystemExit(str(exc))
     print(json.dumps(ev, ensure_ascii=False, indent=2))
     return 0
 
