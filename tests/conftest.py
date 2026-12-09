@@ -8,6 +8,14 @@ tests/fixtures/<type>.json  the same shape for the failure types detected by nam
                             built by running collector.collect() over hand-written pod
                             objects and driver log text, the log following the cited
                             source's message format
+tests/fixtures/iceberg_commit_conflict.json
+                            one writer of faults/jobs/iceberg_commit_conflict.py that lost
+                            its commit. The `log` part is collector.parse_log() over a
+                            real driver log: three writers were run at once with
+                            spark-submit (Spark 4.1.4, Iceberg 1.12.0, JDBC catalog on a
+                            Postgres) in Docker, not on the cluster, so the paths in the
+                            message are file: paths. The CR, pod and config parts are
+                            hand-built from the job's rendered manifest
 tests/fixtures/rules.json   error_types.retryable and remediation_rules, a copy of
                             infra/sql/02-ops-seed.sql in the shape rules.load() returns
 """
@@ -455,7 +463,7 @@ def world(monkeypatch, evidence, ruleset):
         monkeypatch.setattr(jobtypes, "get", lambda name: jt)
         submitted, decision = [], None
         for attempt in sorted(script):
-            run = core.RunIdentity(job, run_key, attempt, scheduler="test", **identity)
+            run = core.RunIdentity(job, run_key, attempt, **{"scheduler": "test", **identity})
             settings = core.overrides_for(run, log=state["log"].append)
             jt.submit(run, settings)
             submitted.append(settings)

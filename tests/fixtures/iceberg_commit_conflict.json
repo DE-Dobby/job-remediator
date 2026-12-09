@@ -1,0 +1,122 @@
+{
+  "app_name": "commit-conflict-b-3eb46f90-t1-k3x9w2ab",
+  "job_name": "commit_conflict_b",
+  "run_id": "commit-conflict-b-3eb46f90-t1-k3x9w2ab",
+  "spark_app_id": "spark-5d0c1e7a9b3f4c2e8a6d1f0b7c9e2a41",
+  "state": "FAILED",
+  "error_message": "driver container failed",
+  "failed_at": "2026-12-09T05:34:05Z",
+  "started_at": "2026-12-09T05:33:20Z",
+  "duration_s": 45.0,
+  "config": {
+    "app_type": "Python",
+    "driver_memory": "1g",
+    "driver_cores": 1,
+    "executor_memory": "640m",
+    "executor_cores": 1,
+    "executor_instances": 1,
+    "executor_overhead": null,
+    "conf": {
+      "spark.eventLog.enabled": "true",
+      "spark.eventLog.dir": "s3a://spark-events/",
+      "spark.hadoop.fs.s3a.endpoint": "http://minio.storage.svc.cluster.local:9000",
+      "spark.hadoop.fs.s3a.endpoint.region": "us-east-1",
+      "spark.hadoop.fs.s3a.path.style.access": "true",
+      "spark.hadoop.fs.s3a.connection.ssl.enabled": "false",
+      "spark.driver.extraClassPath": "/opt/extra-jars/bundle-2.29.52.jar",
+      "spark.executor.extraClassPath": "/opt/extra-jars/bundle-2.29.52.jar",
+      "spark.executor.processTreeMetrics.enabled": "true",
+      "spark.executor.metrics.pollingInterval": "1000",
+      "spark.eventLog.logStageExecutorMetrics": "true",
+      "spark.kubernetes.executor.deleteOnTermination": "false",
+      "spark.sql.files.maxPartitionBytes": "16m",
+      "spark.sql.catalog.lake": "org.apache.iceberg.spark.SparkCatalog",
+      "spark.sql.catalog.lake.type": "jdbc",
+      "spark.sql.catalog.lake.uri": "jdbc:postgresql://postgres.storage.svc.cluster.local:5432/ops",
+      "spark.sql.catalog.lake.jdbc.schema-version": "V1",
+      "spark.sql.catalog.lake.warehouse": "s3a://landing/iceberg"
+    },
+    "env": {
+      "AWS_REGION": "us-east-1",
+      "WRITER": "b",
+      "DURATION_S": "180"
+    }
+  },
+  "executors": [
+    {
+      "pod_name": "commit-conflict-b-3eb46f90-t1-k3x9w2ab-exec-1",
+      "executor_id": "1",
+      "role": "executor",
+      "exit_code": 143,
+      "reason": "Error",
+      "phase": "Failed",
+      "pod_reason": null,
+      "pod_message": null,
+      "waiting_reason": null,
+      "unschedulable": null,
+      "disruption": null
+    }
+  ],
+  "driver": {
+    "pod_name": "commit-conflict-b-3eb46f90-t1-k3x9w2ab-driver",
+    "executor_id": "driver",
+    "role": "driver",
+    "exit_code": 1,
+    "reason": "Error",
+    "phase": "Failed",
+    "pod_reason": null,
+    "pod_message": null,
+    "waiting_reason": null,
+    "unschedulable": null,
+    "disruption": null
+  },
+  "oom_killed": [],
+  "jvm_oom_exit": [],
+  "log": {
+    "exceptions": [
+      {
+        "class": "java.lang.NoSuchMethodException",
+        "message": "Cannot find method: register"
+      },
+      {
+        "class": "py4j.protocol.Py4JJavaError",
+        "message": "An error occurred while calling o68.overwritePartitions."
+      },
+      {
+        "class": "org.apache.iceberg.exceptions.CommitFailedException",
+        "message": "Cannot commit repro.orders: metadata location file:/wh/iceberg/repro/orders/metadata/00000-04c306b8-970c-4844-bc7c-0a89f818bc7e.metadata.json has changed from file:/wh/iceberg/repro/orders/metadata/00001-0d84d20f-c355-46a8-8de9-49491f742547.metadata.json"
+      }
+    ],
+    "error_classes": [],
+    "error_class": "java.lang.NoSuchMethodException",
+    "error_text": "Cannot find method: register",
+    "python_exc": {
+      "class": "py4j.protocol.Py4JJavaError",
+      "message": "An error occurred while calling o68.overwritePartitions."
+    },
+    "python_memory_error": false,
+    "jvm_oom": false,
+    "offheap_alloc": false,
+    "gc_overhead": false,
+    "broadcast_build": false,
+    "max_result_size": false,
+    "no_space": false,
+    "s3_pool": false,
+    "kryo_buffer": false,
+    "fetch_failed": false,
+    "heartbeat_timeout": false,
+    "broadcast_timeout": false,
+    "exit137": false,
+    "exit52": false,
+    "non_resource_class": null,
+    "non_resource_exception": null,
+    "first_error": "java.lang.NoSuchMethodException: Cannot find method: register",
+    "excerpt": "WARNING: Using incubator modules: jdk.incubator.vector\n26/12/09 05:34:00 WARN NativeCodeLoader: Unable to load native-hadoop library for your platform... using builtin-java classes where applicable\n26/12/09 05:34:02 WARN CreateTableExec: Table repro.orders was created concurrently. Ignoring.\n26/12/09 05:34:04 INFO FormatModelRegistry: Unable to call register for (org.apache.iceberg.flink.data.FlinkFormatModels). Check for missing jars on the classpath: java.lang.NoSuchMethodException: Cannot find method: register\npy4j.protocol.Py4JJavaError: An error occurred while calling o68.overwritePartitions.\n: org.apache.iceberg.exceptions.CommitFailedException: Cannot commit repro.orders: metadata location file:/wh/iceberg/repro/orders/metadata/00000-04c306b8-970c-4844-bc7c-0a89f818bc7e.metadata.json has changed from file:/wh/iceberg/repro/orders/metadata/00001-0d84d20f-c355-46a8-8de9-49491f742547.metadata.json\n\tat org.apache.spark.sql.execution.QueryExecution$.withInternalError(QueryExecution.scala:717)\n\tSuppressed: org.apache.spark.util.Utils$OriginalTryStackTraceException: Full stacktrace of original doTryWithCallerStacktrace caller\n\t\tat org.apache.spark.sql.execution.QueryExecution$.withInternalError(QueryExecution.scala:717)"
+  },
+  "history": {
+    "failed_stages": [],
+    "executor_peaks": [],
+    "sql_ops": [],
+    "sql_has_python": false
+  }
+}

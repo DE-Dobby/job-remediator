@@ -43,7 +43,7 @@ def db(monkeypatch, evidence):
         monkeypatch.setattr(jobtypes, "get", lambda name: jt)
         submitted, decision = [], None
         for attempt in sorted(script):
-            run = RunIdentity(job, run_key, attempt, scheduler="test", **identity)
+            run = RunIdentity(job, run_key, attempt, **{"scheduler": "test", **identity})
             settings = core.overrides_for(run, log=log.append)
             jt.submit(run, settings)
             submitted.append(settings)
@@ -167,3 +167,26 @@ def test_jev_is_called_with_no_transaction_open(db):
     db["play"]("orders", "r1", {1: "commit_conflict"}, jev=FakeJev(answer))
     assert seen == [([TRANSACTION_STATUS_IDLE], [(1, 2, 0)])]
     assert db["q"]("SELECT count(*) FROM decision") == [(1,)]
+
+
+def test_the_shipped_declaration_groups_the_commit_conflict_writers(db):
+    """config/job_outputs.yaml through the real sync and the real grouping query, with
+    the fixture built from the job's real log and the identity the adapter reports."""
+    from remediator import cli
+    root = pathlib.Path(__file__).resolve().parent.parent
+    stats = ledger.sync_outputs(db["conn"], cli.load_outputs(root / "config" / "job_outputs.yaml"))
+    assert stats == {"opened": 3, "closed": 0, "kept": 0}
+    db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
+    out = []
+    for job, at in (("commit_conflict_b", "2026-12-09T05:34:04Z"),
+                    ("commit_conflict_c", "2026-12-09T05:34:05Z")):
+        out.append(db["play"](job, "r1", {1: "iceberg_commit_conflict"}, failed_at=at,
+                              scheduler="airflow:local", workflow_id=f"spark_{job}",
+                              task_id="run")[1])
+    assert [(d.error_code, d.action, d.incident_id, d.alert) for d in out] == [
+        ("commit_conflict", "retry", None, True), ("commit_conflict", "retry", 1, True)]
+    assert db["q"]("""SELECT i.status, d.identifier, count(*)
+                      FROM incident i JOIN dataset d USING (dataset_id)
+                      JOIN incident_member m USING (incident_id) GROUP BY 1, 2""") == [
+        ("suspected", "lake.repro.orders", 2)]
+    assert db["q"]("SELECT DISTINCT eligible FROM candidate") == [(True,)]   # declared safe
