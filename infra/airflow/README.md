@@ -171,8 +171,15 @@ Read out of the installed packages, not the documentation.
 ```
 airflow.sdk -> RetryPolicy, RetryDecision, ExceptionRetryPolicy, RetryRule, RetryAction
 RetryPolicy.evaluate(self, exception, try_number, max_tries, context=None) -> RetryDecision
-RetryDecision.retry / .fail / .default
+RetryDecision.retry(delay=None, reason=None) / .fail(reason=None) / .default()
 ```
+
+`RetryDecision.retry(delay=timedelta)` is how a `retry_after` decision reaches Airflow.
+The task runner sends it as `retry_delay_seconds`; the API server stores it in
+`task_instance.retry_delay_override`, and `TaskInstance.next_retry_datetime()` uses it
+instead of the task's `retry_delay` for that retry (read in
+`airflow/sdk/execution_time/task_runner.py` and `airflow/models/taskinstance.py`, 3.3.2).
+This path was read, not run: no DAG run with a delayed retry was observed yet.
 
 `retry_policy` (AIP-105) landed in Airflow **3.3**. The judgment sits there: it runs
 synchronously in the worker process between catching the exception and deciding the task's

@@ -1,7 +1,9 @@
 # job-remediator
 
-Classifies why a job failed, changes the one setting that matches the cause, and re-runs
-it. Today it handles Spark jobs on Kubernetes (spark-operator) scheduled by Airflow.
+Classifies why a job failed and decides what to do about it: change the one setting that
+matches the cause and re-run, re-run as-is (now or after a delay), or stop and leave it
+for a human. Today it handles Spark jobs on Kubernetes (spark-operator) scheduled by
+Airflow.
 
 > Experimental. Runs on a local k3d cluster; not run in production yet.
 
@@ -11,9 +13,11 @@ A batch job fails at 3 a.m. Nobody looks at it until morning. Then someone reads
 driver log, guesses, and doubles the memory. If the guess was wrong, the job fails again;
 if it was right, the job now holds more memory than it needs.
 
-Most of these failures have a known cause and a known fix. This project makes that
-decision from the evidence the failure leaves behind, and records every failure and fix
-so later decisions can build on them.
+Many of these failures have a known cause and a known response, and not all of them are
+configuration problems: a commit lost to a concurrent writer only needs a re-run, an
+upstream partition that has not landed needs a wait, a missing class needs a person.
+This project makes that decision from the evidence the failure leaves behind, and
+records every failure and decision so later ones can build on them.
 
 ## How it works
 
@@ -29,17 +33,31 @@ flowchart LR
 1. **Collect** signals from outside the job: the `SparkApplication` CR, pod exit codes
    (137 vs 52), the driver log, and the Spark History Server.
 2. **Classify** the failure into an error type.
-3. **Change one setting by one step**, following rules stored in Postgres.
+3. **Decide** by the rule stored in Postgres for that error type. A rule has one of four
+   actions:
+
+   | Action | What happens |
+   |---|---|
+   | `adjust` | one setting moves one step, then the job re-runs |
+   | `retry` | the job re-runs as-is |
+   | `retry_after` | the job re-runs as-is after the rule's `delay_s` seconds |
+   | `escalate` | no re-run; the failure is marked for a human |
+
 4. **Re-run** through Airflow's `retry_policy`. The next attempt applies every setting
-   changed so far, not only the last one.
-5. **Stop** when configuration cannot fix it, the setting reached its ceiling, the same
-   suggestion comes back, or the new value would not fit on any node.
+   changed so far, not only the last one. A `retry_after` delay is passed to Airflow as
+   that retry's own delay.
+5. **Stop** (the decision becomes `escalate`) when the attempts are used up, the setting
+   reached its ceiling, the same suggestion comes back, the new value would not fit on
+   any node, or the run was already re-run as-is as often as allowed
+   (`REMEDIATOR_MAX_ASIS_RETRIES`, default 2, or the rule's `max_retries`).
 6. **Keep what worked.** When a run succeeds, the settings it changed are marked verified
    and later runs of that job start with them. Settings from a run that stopped are not
    carried over.
 
-Every failure, its evidence and the outcome of each attempt are stored, so a change to the
-classifier can be replayed against past failures (`make reclassify`).
+Every failure, its evidence, the rule's action and the final decision are stored, so a
+change to the classifier can be replayed against past failures (`make reclassify`), and
+the failures waiting for a human are one query: `WHERE decision = 'escalate'`
+(`make failures` lists them with the reason).
 
 ### Three parts
 
@@ -55,8 +73,12 @@ calls. An adapter only translates:
 ```python
 settings = core.overrides_for(run)            # before submitting: {target_path: value}
 core.record_attempt(run, settings, succeeded) # after the attempt ended
-decision = core.judge(run)                    # after a failure: retry or stop, and why
+decision = core.judge(run)                    # after a failure: what to do next, and why
 ```
+
+`decision.action` is one of the four actions above; `decision.retry` is false exactly for
+`escalate`, `decision.applied` holds the one changed setting of an `adjust`, and
+`decision.delay_s` the wait of a `retry_after`.
 
 Spark and Airflow are the only job type and adapter today. Another scheduler needs a new
 adapter; another kind of job needs a new job type (`jobtypes.JobType`) plus its own rows
@@ -64,21 +86,54 @@ in `error_types` and `remediation_rules`.
 
 ## What it handles
 
-| Error type | Evidence | Setting changed |
-|---|---|---|
-| `heap` | executor exit 52, OutOfMemoryError | `executor.memory` ↑ |
-| `jvm_overhead` | executor OOMKilled (137), no Python in the plan | `executor.memoryOverhead` ↑ |
-| `python_mem` | Python MemoryError, or OOMKilled with a Python operator | `pyspark.memory` ↑ or Arrow batch size ↓ |
-| `driver` | broadcast build failed, `maxResultSize` exceeded | `driver.memory` ↑ |
-| `jdbc_partition` | failed stage has one task and a JDBC scan | JDBC partition count ↑ |
-| `skew_partition` | executor exit 52, large task max/median spread with spill | `spark.sql.shuffle.partitions` ↑ |
-| `non_resource` | ANSI error class, `AnalysisException`, … | none — not retried |
+Memory and shuffle-shape failures, told apart by weighing exit codes, the failed stage's
+shape and the SQL plan. The six reproduction jobs in [`faults/`](faults/) cover
+`python_mem` (two modes), `driver`, `jdbc_partition`, `skew_partition` and
+`non_resource`; `heap` and `jvm_overhead` are the other outcomes of the same two
+branches (exit 52, exit 137) and have no job of their own.
 
-14 error types and 15 rules in total; see [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql).
-Rules live in Postgres, not in code:
+| Error type | Evidence | Action |
+|---|---|---|
+| `python_mem` | Python MemoryError, or OOMKilled with a Python operator | `adjust` `pyspark.memory` ↑ or Arrow batch size ↓ |
+| `jvm_overhead` | executor OOMKilled (137), no Python in the plan | `adjust` `executor.memoryOverhead` ↑ |
+| `driver` | broadcast build failed, `maxResultSize` exceeded | `adjust` `driver.memory` ↑ |
+| `jdbc_partition` | failed stage has one task and a JDBC scan | `adjust` JDBC partition count ↑ |
+| `skew_partition` | executor exit 52, large task max/median spread with spill | `adjust` `spark.sql.shuffle.partitions` ↑ |
+| `heap` | executor exit 52, OutOfMemoryError | `adjust` `executor.memory` ↑ |
+| `non_resource` | ANSI error class, `AnalysisException`, … | `escalate` |
+
+Detected by name only, **not reproduced on a cluster**. The evidence is an exception
+class, a Spark error condition or a Kubernetes pod status field; each name's source is
+cited next to the type in [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql). They
+are tested after every memory branch, in this order:
+
+| Error type | Evidence | Action |
+|---|---|---|
+| `image_pull` | driver (or every executor) waiting with `ImagePullBackOff` / `ErrImagePull` | `escalate` |
+| `pod_unschedulable` | driver (or every executor) Pending, `PodScheduled=False` / `Unschedulable` | `escalate` |
+| `quota_exceeded` | `exceeded quota` in the CR error message or the driver log | `retry_after` 300s |
+| `dependency_missing` | `ClassNotFoundException`, `NoClassDefFoundError`, `NoSuchMethodError`, Python `ModuleNotFoundError` / `ImportError` | `escalate` |
+| `data_format` | `FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH`, `CANNOT_READ_FILE_FOOTER`, `CANNOT_MERGE_SCHEMAS`, `ParquetDecodingException`, Iceberg `NotFoundException` | `escalate` |
+| `source_missing` | `PATH_NOT_FOUND`, `FAILED_READ_FILE.FILE_NOT_EXIST`, `FileNotFoundException` on a URI | `retry_after` 600s |
+| `commit_state_unknown` | Iceberg `CommitStateUnknownException` | `escalate` (a re-run could commit twice) |
+| `pod_evicted` | pod `status.reason=Evicted`, or a `DisruptionTarget` condition (preemption) | `retry` |
+| `commit_conflict` | Iceberg `CommitFailedException`, `ValidationException` naming conflicting files | `retry` |
+| `s3_slowdown` | S3A `AWSServiceThrottledException`, `SlowDown`, `Status Code: 503` | `retry_after` 120s |
+| `auth_expired` | Iceberg REST `NotAuthorizedException` (401), `ForbiddenException` (403), S3 `ExpiredToken` | `retry`, once |
+| `catalog_unavailable` | Iceberg REST `ServiceUnavailableException`, `ServiceFailureException`, `RESTException`, HttpClient connect/timeout | `retry` |
+| `network_transient` | `UnknownHostException`, connection reset/refused, socket timeout, and no fetch failure | `retry` |
+
+Six more `adjust` types (`serializer_buffer`, `broadcast_timeout`, `disk_space`,
+`s3_throttle`, `shuffle_fetch`, `executor_lost`) come from documented defaults and were
+not reproduced either. Whatever matches nothing is `unknown` → `escalate`.
+
+27 error types and 30 rules in total. Rules live in Postgres, not in code:
 
 ```sql
 UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
+UPDATE remediation_rules SET delay_s = 900 WHERE error_code = 'source_missing';
+UPDATE remediation_rules SET action = 'retry_after', delay_s = 300   -- instead of escalate
+  WHERE error_code = 'pod_unschedulable';
 ```
 
 ## Quick start
@@ -118,8 +173,11 @@ make test
 ```
 
 The tests need no cluster and no database. They classify stored evidence (JSON fixtures in
-the collector's output shape, one per failure-reproduction job), check the rule and stop
-logic, and play whole runs through the core. The SQL itself is tested only when
+the collector's output shape), check the rule and stop logic, and play whole runs through
+the core. Six fixtures are from the failure-reproduction jobs. The fourteen for the
+types detected by name are not cluster captures: they are the collector's output over
+hand-written pod objects and driver-log text that follows the cited source's message
+format. The SQL itself is tested only when
 `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py`).
 
 ## Roadmap
@@ -134,6 +192,18 @@ logic, and play whole runs through the core. The SQL itself is tested only when
       restart from the checkpoint
 - [ ] Use history further: a value that fixed a job is already kept for its later runs;
       next, learn from fixes of similar jobs
+- [ ] Hang and SLA detection. Everything today starts from a failed attempt; a job that
+      hangs (a driver waiting for executors that never schedule, a stuck commit) never
+      fails, so nothing is judged. No detector exists. Where it would live:
+      - the *scheduler* notices, because only it knows the deadline: in Airflow a task
+        `execution_timeout`, or a deadline alert, set per job
+      - the adapter turns that into a failed attempt with a reason the core can see
+        (`core.judge(run, signal="timeout")`), so a timeout is told apart from a crash
+      - the job type classifies it from what it can still collect from the live job
+        (pending pods, the running stage and its task spread, time since the last
+        completed task) into types such as `hang_no_executors` or `hang_stuck_stage`
+      - rules then decide as for any other type; the adapter must delete the still-running
+        job before a re-run, which it does not do today
 - [ ] Hand failures no rule matches to an AI agent, suggest-only at first
 - [ ] Build a knowledge graph of failures, causes, fixes and outcomes
 
@@ -148,21 +218,40 @@ logic, and play whole runs through the core. The SQL itself is tested only when
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
 - Tested end to end only against the six failure-reproduction jobs in [`faults/`](faults/).
+  The types detected by name (see [What it handles](#what-it-handles)) were never
+  produced on a cluster: the names are from source and documentation, the fixtures are
+  hand-written, and the delays and retry caps are starting values, not measured ones.
+- Detection by name looks at the whole driver log, not at what ended the job. An
+  exception that Spark or Iceberg logged and then recovered from (a commit retried
+  internally, a class probed and not found) can label a failure that had another cause.
+  Memory signals and deterministic causes are tested first to limit this.
+- `retry` and `retry_after` re-run the whole job. Whether that is safe after a partial
+  write is the job's own idempotency; the remediator does not check it.
+- Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,
+  which is also the Airflow task's `retries + 1`). A `retry_after` delay postpones an
+  attempt; it does not add one.
+- Only failed attempts are judged. A hung job is not detected (see Roadmap), and a
+  Pending or `ImagePullBackOff` pod is judged only once the scheduler gives up on the
+  task. The failed attempt's SparkApplication is kept for its evidence and not deleted,
+  so a Pending pod stays queued; this is why `pod_unschedulable` escalates.
+- `escalate` marks the failure in the ledger (`failures.decision`) and fails the task
+  with the reason. Notifying someone is left to the scheduler's own alerting.
 
 ## Project structure
 
 ```
 remediator/
   core.py         RunIdentity, judge, overrides_for, record_attempt, stop conditions
-  rules.py        rule engine: one lever, one step
+  rules.py        rule engine: adjust (one lever, one step), retry, retry_after, escalate
   ledger.py       all SQL: failures, runs, job_overrides
   config.py       settings from the environment
   cli.py          collect / classify / reclassify / judge
-  jobtypes/       job-type boundary; spark/ = collector, classifier, capacity check
+  jobtypes/       job-type boundary; spark/ = collector, classifier, patterns (failure
+                  signatures by name), capacity check
   adapters/       scheduler adapters; airflow.py, airflow_spark.py
 dags/           Airflow DAGs — one per job
 tests/          unit tests and JSON fixtures
-infra/          cluster, manifests, SQL schema and migration, Airflow setup
+infra/          cluster, manifests, SQL schema, migrations and seed, Airflow setup
 images/spark/   Spark image
 faults/         failure-reproduction jobs and their settings
 data/           source data generation (DuckDB)
