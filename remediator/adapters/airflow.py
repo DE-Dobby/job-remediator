@@ -3,9 +3,21 @@ core.judge. Nothing here depends on the job type.
 
     run_identity(job, context)   Airflow context -> RunIdentity
     Remediate(job)               a RetryPolicy: judge the failure, then retry or fail
+
+How a Decision maps onto Airflow 3.3's RetryDecision:
+
+    adjust, retry   RetryDecision.retry()            the task's own retry_delay applies
+    retry_after     RetryDecision.retry(delay=...)   stored as the task instance's
+                                                     retry_delay_override for this retry
+    escalate        RetryDecision.fail(reason=...)   the task fails; its on_failure
+                                                     callbacks and alerts are the hand-off
+
+The delay only postpones the next attempt; it does not add attempts. Every retry kind
+spends one of the task's `retries`.
 """
 from __future__ import annotations
 
+import datetime
 import logging
 
 from airflow.sdk import RetryDecision, RetryPolicy
@@ -49,4 +61,7 @@ class Remediate(RetryPolicy):
         d = core.judge(run_identity(self.job, context, try_number, self.job_type),
                        log=log.info)
         # Airflow's retries enforces the cap; a policy can only stop earlier.
-        return RetryDecision.retry() if d.retry else RetryDecision.fail(reason=d.reason)
+        if not d.retry:
+            return RetryDecision.fail(reason=d.reason)
+        delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
+        return RetryDecision.retry(delay=delay, reason=d.reason)

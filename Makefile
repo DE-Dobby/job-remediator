@@ -51,7 +51,7 @@ infra: ## deploy MinIO, Postgres, buckets, RBAC and the History Server
 	$(KUBECTL) -n storage wait --for=condition=complete job/minio-buckets --timeout=180s
 	$(KUBECTL) -n spark rollout status deploy/spark-history-server --timeout=180s
 
-ops-db: ## create the ops database and load the schema, migration and seed data (idempotent)
+ops-db: ## create the ops database and load the schema, migrations and seed data (idempotent)
 	@set -a; source .env; set +a; \
 	pod=$$($(KUBECTL) -n storage get pod -l app=postgres -o jsonpath='{.items[0].metadata.name}'); \
 	psql="$(KUBECTL) -n storage exec -i $$pod -- psql -U $$POSTGRES_USER"; \
@@ -60,6 +60,7 @@ ops-db: ## create the ops database and load the schema, migration and seed data 
 	$$psql -d ops -tAc "SELECT to_regclass('public.error_types') IS NOT NULL" | grep -q t \
 	  || $$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/01-ops-schema.sql; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/03-ops-migrate-seams.sql > /dev/null; \
+	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/04-ops-migrate-actions.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/02-ops-seed.sql > /dev/null; \
 	$$psql -d ops -c "SELECT (SELECT count(*) FROM error_types) AS error_types, \
 	  (SELECT count(*) FROM remediation_rules) AS rules, \
@@ -99,12 +100,13 @@ reclassify: ## re-classify stored raw and print differences (regression check). 
 test: ## run the unit tests (no cluster or database needed)
 	.venv/bin/python -m pytest
 
-failures: ## list stored failures and their suggestions
+failures: ## list stored failures, what the rule said and what was decided
 	@set -a; source .env; set +a; \
 	pod=$$($(KUBECTL) -n storage get pod -l app=postgres -o jsonpath='{.items[0].metadata.name}'); \
 	$(KUBECTL) -n storage exec -i $$pod -- psql -U $$POSTGRES_USER -d ops -c \
-	  "SELECT failure_id id, job_name, error_code, suggest_path, suggest_from AS from_, \
-	          suggest_to AS to_, coalesce(no_suggest_reason,'') AS note \
+	  "SELECT failure_id id, job_name, error_code, action, coalesce(decision,'-') AS decision, \
+	          suggest_path, suggest_from AS from_, suggest_to AS to_, \
+	          coalesce(decision_reason, no_suggest_reason, '') AS note \
 	   FROM failures ORDER BY failure_id DESC LIMIT 20" -c \
 	  "SELECT error_code, coalesce(failure_mode,'-') AS failure_mode, count(*) \
 	   FROM failures GROUP BY 1,2 ORDER BY 1,2"

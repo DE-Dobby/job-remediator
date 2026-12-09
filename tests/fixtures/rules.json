@@ -29,7 +29,10 @@
         "1280m",
         "1536m"
       ],
-      "step_default": null
+      "step_default": null,
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 2,
@@ -42,7 +45,10 @@
         "1536m",
         "2g"
       ],
-      "step_default": null
+      "step_default": null,
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 3,
@@ -56,7 +62,10 @@
         "64m",
         "16m"
       ],
-      "step_default": "64m"
+      "step_default": "64m",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 4,
@@ -69,7 +78,10 @@
         "512m",
         "1g"
       ],
-      "step_default": null
+      "step_default": null,
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 5,
@@ -83,7 +95,10 @@
         "64m",
         "16m"
       ],
-      "step_default": "64m"
+      "step_default": "64m",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 6,
@@ -97,7 +112,10 @@
         "8",
         "16"
       ],
-      "step_default": "1"
+      "step_default": "1",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 7,
@@ -110,7 +128,10 @@
         "1g",
         "2g"
       ],
-      "step_default": null
+      "step_default": null,
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 8,
@@ -123,7 +144,10 @@
         "400",
         "800"
       ],
-      "step_default": "200"
+      "step_default": "200",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 9,
@@ -137,7 +161,10 @@
         "256m",
         "512m"
       ],
-      "step_default": "64m"
+      "step_default": "64m",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 10,
@@ -150,7 +177,10 @@
         "2097152",
         "-1"
       ],
-      "step_default": "10485760"
+      "step_default": "10485760",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 11,
@@ -163,7 +193,10 @@
         "600",
         "1200"
       ],
-      "step_default": "300"
+      "step_default": "300",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 12,
@@ -176,7 +209,10 @@
         "400",
         "800"
       ],
-      "step_default": "200"
+      "step_default": "200",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 13,
@@ -189,7 +225,10 @@
         "1000",
         "2000"
       ],
-      "step_default": "500"
+      "step_default": "500",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 14,
@@ -202,7 +241,10 @@
         "6",
         "10"
       ],
-      "step_default": "3"
+      "step_default": "3",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
     },
     {
       "rule_id": 15,
@@ -215,7 +257,34 @@
         "300s",
         "600s"
       ],
-      "step_default": "120s"
+      "step_default": "120s",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null
+    },
+    {
+      "rule_id": 16,
+      "error_code": "non_resource",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null
+    },
+    {
+      "rule_id": 17,
+      "error_code": "unknown",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null
     }
   ]
 }

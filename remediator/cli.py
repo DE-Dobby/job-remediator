@@ -28,9 +28,13 @@ def _print_result(tag: str, cls: dict, sug: dict) -> None:
         print(f"  - {line}")
     if "suggest_path" in sug:
         arrow = "↑" if sug["direction"] == "up" else "↓"
-        print(f"  suggest {sug['suggest_path']}  {sug['suggest_from']} -> {sug['suggest_to']} {arrow}")
+        print(f"  adjust {sug['suggest_path']}  {sug['suggest_from']} -> {sug['suggest_to']} {arrow}")
+    elif sug["action"] == rules.RETRY_AFTER:
+        print(f"  retry as-is after {sug['delay_s']}s")
+    elif sug["action"] == rules.RETRY:
+        print("  retry as-is")
     else:
-        print(f"  no suggestion: {sug['no_suggest_reason']}")
+        print(f"  escalate: {sug['no_suggest_reason']}")
 
 
 def handle(jt, app_name: str, store_row: bool = True) -> dict:
@@ -79,6 +83,7 @@ def reclassify(apply: bool) -> int:
             # human reads, so a change in their wording has to reach the stored rows.
             same = (cls["error_code"] == r["error_code"]
                     and cls["failure_mode"] == r["failure_mode"]
+                    and sug.get("action") == r["action"]
                     and sug.get("suggest_to") == r["suggest_to"]
                     and cls["evidence"] == list(r["evidence"] or [])
                     and sug.get("no_suggest_reason") == r["no_suggest_reason"])
@@ -86,8 +91,10 @@ def reclassify(apply: bool) -> int:
                 continue
             changed += 1
             print(f"[{r['failure_id']}] {r['app_name']}")
-            print(f"  before {r['error_code']} / {r['failure_mode']} -> {r['suggest_to']}")
-            print(f"  now    {cls['error_code']} / {cls['failure_mode']} -> {sug.get('suggest_to')}")
+            print(f"  before {r['error_code']} / {r['failure_mode']} -> "
+                  f"{r['action']} {r['suggest_to'] or ''}")
+            print(f"  now    {cls['error_code']} / {cls['failure_mode']} -> "
+                  f"{sug.get('action')} {sug.get('suggest_to') or ''}")
             if apply:
                 ledger.update_classification(conn, r["failure_id"], cls, sug)
         print(f"\n{changed} of {len(rows)} changed{' (applied)' if apply and changed else ''}")

@@ -6,6 +6,7 @@ the value the local k3d stack uses.
     REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
     REMEDIATOR_DB_HOST / _PORT / _NAME / _USER / _PASSWORD   the ops database
     REMEDIATOR_MAX_TRIES      attempts per run, the first one included
+    REMEDIATOR_MAX_ASIS_RETRIES   re-runs without any change (retry, retry_after) per run
     REMEDIATOR_NODE_HEADROOM_MB   node memory left to the system
     REMEDIATOR_ENV_FILE       path of the .env file (default: <repo>/.env)
 """
@@ -45,6 +46,9 @@ DB_HOST = get("REMEDIATOR_DB_HOST", "localhost")
 DB_PORT = int(get("REMEDIATOR_DB_PORT", "15432"))
 DB_NAME = get("REMEDIATOR_DB_NAME", "ops")
 MAX_TRIES = int(get("REMEDIATOR_MAX_TRIES", "3"))
+# A re-run that changes nothing can only be justified a few times: after that the cause
+# is not transient. A rule's own max_retries overrides this.
+MAX_ASIS_RETRIES = int(get("REMEDIATOR_MAX_ASIS_RETRIES", "2"))
 # An executor pod stays Pending forever if the container total exceeds the node's free
 # memory. This much of allocatable is left to the system.
 NODE_HEADROOM_MB = int(get("REMEDIATOR_NODE_HEADROOM_MB", "600"))

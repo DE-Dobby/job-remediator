@@ -63,6 +63,50 @@ def test_same_cause_with_a_further_step_is_progress():
     assert stop_reason(2, HEAP, SUG, {}, other, never_blocked) is None
 
 
+def test_escalate_stops_with_the_rules_reason_even_at_the_attempt_cap():
+    sug = {"action": "escalate", "no_suggest_reason": "needs a human"}
+    assert stop_reason(1, HEAP, sug, {}, None, never_blocked) == "needs a human"
+    assert stop_reason(3, HEAP, sug, {}, None, never_blocked) == "needs a human"
+
+
+@pytest.mark.parametrize("sug", [{"action": "retry"}, {"action": "retry_after", "delay_s": 60}])
+def test_as_is_retries_are_capped_per_run(sug):
+    code = {"error_code": "commit_conflict"}
+
+    def blocked(cfg, path, value):
+        raise AssertionError("nothing is applied, so nothing is checked")
+    assert stop_reason(1, code, sug, {}, None, blocked, max_tries=9) is None
+    assert stop_reason(2, code, sug, {}, None, blocked, max_tries=9, asis_retries=1) is None
+    why = stop_reason(3, code, sug, {}, None, blocked, max_tries=9, asis_retries=2)
+    assert why == "commit_conflict: already re-run as-is 2 time(s) in this run (cap 2): not transient"
+    assert stop_reason(3, code, sug, {}, None, blocked, max_tries=9, asis_retries=2,
+                       max_asis=5) is None
+    assert stop_reason(3, code, sug, {}, None, blocked) == "reached the maximum of 3 attempts"
+
+
+def test_a_rules_own_cap_wins_over_the_global_one():
+    code = {"error_code": "auth_expired"}
+    sug = {"action": "retry", "max_retries": 1}
+    assert stop_reason(1, code, sug, {}, None, never_blocked, max_tries=9) is None
+    assert "cap 1" in stop_reason(2, code, sug, {}, None, never_blocked, max_tries=9,
+                                  asis_retries=1)
+    never = {"action": "retry", "max_retries": 0}
+    assert "cap 0" in stop_reason(1, code, never, {}, None, never_blocked)
+
+
+def test_the_same_as_is_retry_twice_is_not_called_no_progress():
+    prev = {"error_code": "commit_conflict", "suggest_path": None, "suggest_to": None}
+    assert stop_reason(2, {"error_code": "commit_conflict"}, {"action": "retry"}, {}, prev,
+                       never_blocked, asis_retries=1) is None
+
+
+def test_decision_retry_is_false_exactly_for_escalate():
+    assert core.Decision(False, "x").action == "escalate"
+    assert core.Decision(True, "x").action == "retry"
+    assert core.Decision(True, "x", applied={"a": "1"}).action == "adjust"
+    assert core.Decision(True, "x", action="retry_after", delay_s=60).delay_s == 60
+
+
 # ---------------------------------------------------------------- identity
 
 def test_spark_unit_name_is_stable_and_per_attempt():
@@ -105,8 +149,20 @@ class FakeLedger:
             r = f["run"]
             if r and (r.job, r.run_key, r.attempt) == (run.job, run.run_key, run.attempt - 1):
                 return {"error_code": f["error_code"], "suggest_path": f.get("suggest_path"),
-                        "suggest_to": f.get("suggest_to")}
+                        "suggest_to": f.get("suggest_to"),
+                        "failure_id": self.failures.index(f) + 1}
         return None
+
+    def record_decision(self, conn, app_name, decision, reason):
+        for f in self.failures:
+            if f["app_name"] == app_name:
+                f.update(decision=decision, decision_reason=reason)
+
+    def asis_retries(self, conn, run):
+        return sum(1 for f in self.failures
+                   if f["run"] and (f["run"].job, f["run"].run_key) == (run.job, run.run_key)
+                   and f["run"].attempt < run.attempt
+                   and f.get("decision") in ("retry", "retry_after"))
 
     def read_overrides(self, conn, job, run_key):
         best = {}
@@ -240,7 +296,8 @@ def test_same_lever_moves_one_step_per_attempt(world):
 def test_decision_carries_the_one_changed_setting(world):
     _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
     assert d == core.Decision(True, "retrying with the adjustment", "skew_partition", 1,
-                              {PARTITIONS: "200"})
+                              {PARTITIONS: "200"}, "adjust", None)
+    assert world["ledger"].failures[0]["decision"] == "adjust"
 
 
 def test_a_second_lever_keeps_the_first(world):
@@ -253,16 +310,25 @@ def test_a_second_lever_keeps_the_first(world):
 
 def test_non_retryable_failure_stops_at_once_and_writes_nothing(world):
     _, submitted, d = world["play"]("ansi_error", "r1", {1: "ansi_error", 2: None})
-    assert (d.retry, d.error_code, d.applied) == (False, "non_resource", None)
-    assert "retryable=false" in d.reason
+    assert (d.retry, d.action, d.error_code, d.applied) == (
+        False, "escalate", "non_resource", None)
+    assert d.reason == ("non_resource is not re-run: no setting or retry fixes it, "
+                        "it needs a human (escalate)")
     assert submitted == [{}] and world["ledger"].overrides == []
+    [failure] = world["ledger"].failures
+    assert (failure["action"], failure["decision"], failure["decision_reason"]) == (
+        "escalate", "escalate", d.reason)
 
 
 def test_stops_at_the_attempt_cap(world):
     _, submitted, d = world["play"](
         "skew_agg", "r1", {1: "skew_agg", 2: "skew_agg", 3: "skew_agg", 4: None})
     assert len(submitted) == 3
-    assert (d.retry, d.reason) == (False, "reached the maximum of 3 attempts")
+    assert (d.retry, d.action, d.reason) == (
+        False, "escalate", "reached the maximum of 3 attempts")
+    # The rule still said adjust; the stop condition is what escalated it.
+    last = world["ledger"].failures[-1]
+    assert (last["action"], last["decision"]) == ("adjust", "escalate")
 
 
 def test_blocked_value_stops_and_is_not_written(world):

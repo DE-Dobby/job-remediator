@@ -2,6 +2,7 @@
 
 Skipped when Airflow is not installed; nothing else in the suite needs it.
 """
+import datetime
 import types
 
 import pytest
@@ -23,15 +24,17 @@ def test_run_identity_from_a_task_context():
     assert adapter.run_identity("skew_agg", None, try_number=1).run_key == "unknown"
 
 
-@pytest.mark.parametrize("decision,action", [
-    (core.Decision(True, "retrying with the adjustment"), RetryAction.RETRY),
-    (core.Decision(False, "reached the maximum of 3 attempts"), RetryAction.FAIL),
+@pytest.mark.parametrize("decision,action,delay", [
+    (core.Decision(True, "retrying with the adjustment", applied={"executor.memory": "1g"}),
+     RetryAction.RETRY, None),
+    (core.Decision(True, "retrying as-is", action="retry"), RetryAction.RETRY, None),
+    (core.Decision(True, "retrying as-is after 300s", action="retry_after", delay_s=300),
+     RetryAction.RETRY, datetime.timedelta(seconds=300)),
+    (core.Decision(False, "reached the maximum of 3 attempts"), RetryAction.FAIL, None),
 ])
-def test_policy_maps_the_decision(monkeypatch, decision, action):
+def test_policy_maps_the_decision(monkeypatch, decision, action, delay):
     seen = []
     monkeypatch.setattr(core, "judge", lambda run, log: seen.append(run) or decision)
     out = adapter.Remediate("skew_agg").evaluate(RuntimeError("x"), 2, 2, {"run_id": "r1"})
-    assert out.action == action
+    assert (out.action, out.retry_delay, out.reason) == (action, delay, decision.reason)
     assert seen == [core.RunIdentity("skew_agg", "r1", 2, scheduler="airflow")]
-    if action == RetryAction.FAIL:
-        assert out.reason == decision.reason

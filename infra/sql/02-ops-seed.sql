@@ -1,5 +1,7 @@
 -- Seed data. detect_summary mirrors the classifier's branch conditions; steps are the
 -- values that actually recovered the reproduction jobs.
+-- Run after 04-ops-migrate-actions.sql: rules carry an action kind. A rule without one
+-- is 'adjust'.
 
 INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
   ('heap',           'JVM heap exhausted',
@@ -120,4 +122,15 @@ INSERT INTO remediation_rules
 
   ('executor_lost', 1, NULL,
    'conf.spark.network.timeout', 'up', '["120s","300s","600s"]', '120s')
+ON CONFLICT (error_code, priority) DO NOTHING;
+
+
+-- ------------------------------------------------------------------
+-- Rules that are not a setting change.
+-- ------------------------------------------------------------------
+-- Stated as rules rather than left to retryable=false, so that "this goes to a human"
+-- is a decision someone can read and change here.
+INSERT INTO remediation_rules (error_code, priority, action) VALUES
+  ('non_resource', 1, 'escalate'),
+  ('unknown',      1, 'escalate')
 ON CONFLICT (error_code, priority) DO NOTHING;

@@ -1,6 +1,7 @@
 """The ops database: failures, runs and overrides. All SQL lives here.
 
-    failures        one row per failed attempt: evidence, classification, suggestion
+    failures        one row per failed attempt: evidence, classification, suggestion,
+                    decision
     runs            one row per attempt: what it ran with and how it ended
     job_overrides   the changed settings a job's next attempt reads
 
@@ -53,8 +54,9 @@ def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None,
             INSERT INTO failures (app_name, run_id, job_name, failed_at, state, error_code,
                                   failure_mode, error_class, error_text, evidence, config,
                                   rule_id, suggest_path, suggest_from, suggest_to,
-                                  no_suggest_reason, raw, run_key, attempt, job_type, job_kind)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  no_suggest_reason, raw, run_key, attempt, job_type, job_kind,
+                                  action, delay_s)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (app_name) DO NOTHING RETURNING failure_id""",
             (ev["app_name"], ev["run_id"], run.job if run else ev["job_name"],
              ev["failed_at"], ev["state"],
@@ -65,7 +67,8 @@ def store_failure(conn, ev: dict, cls: dict, sug: dict, run=None,
              sug.get("suggest_to"), sug.get("no_suggest_reason"),
              json.dumps(ev, ensure_ascii=False),
              run.run_key if run else None, run.attempt if run else None,
-             run.job_type if run else job_type, run.job_kind if run else "batch"))
+             run.job_type if run else job_type, run.job_kind if run else "batch",
+             sug.get("action"), sug.get("delay_s")))
         row = cur.fetchone()
         if row is None:
             conn.rollback()
@@ -93,21 +96,44 @@ def previous_attempt(conn, run) -> dict | None:
     if run.attempt <= 1:
         return None
     with conn.cursor() as cur:
-        cur.execute("""SELECT error_code, suggest_path, suggest_to FROM failures
+        cur.execute("""SELECT error_code, suggest_path, suggest_to, failure_id FROM failures
                        WHERE job_name = %s AND run_key = %s AND attempt = %s
                        ORDER BY collected_at DESC LIMIT 1""",
                     (run.job, run.run_key, run.attempt - 1))
         row = cur.fetchone()
     if not row:
         return None
-    return {"error_code": row[0], "suggest_path": row[1], "suggest_to": row[2]}
+    return {"error_code": row[0], "suggest_path": row[1], "suggest_to": row[2],
+            "failure_id": row[3]}
+
+
+def record_decision(conn, app_name: str, decision: str, reason: str) -> None:
+    """Write what judge() did with a stored failure: the action taken, or 'escalate'.
+
+    Kept apart from the rule's own action (failures.action): a stop condition turns a
+    retry or an adjustment into an escalation, and both facts are worth keeping.
+    """
+    with conn.cursor() as cur:
+        cur.execute("UPDATE failures SET decision = %s, decision_reason = %s "
+                    "WHERE app_name = %s", (decision, reason, app_name))
+    conn.commit()
+
+
+def asis_retries(conn, run) -> int:
+    """Return how many earlier attempts of this run were re-run without any change."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT count(*) FROM failures
+                       WHERE job_name = %s AND run_key = %s AND attempt < %s
+                         AND decision IN ('retry', 'retry_after')""",
+                    (run.job, run.run_key, run.attempt))
+        return cur.fetchone()[0]
 
 
 def stored_failures(conn) -> list[dict]:
     """Return every stored failure with its raw signals, oldest first."""
     with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute("""SELECT failure_id, app_name, job_type, error_code, failure_mode,
-                              suggest_to, evidence, no_suggest_reason, raw
+                              action, suggest_to, evidence, no_suggest_reason, raw
                        FROM failures ORDER BY failure_id""")
         return [dict(r) for r in cur.fetchall()]
 
@@ -118,12 +144,14 @@ def update_classification(conn, failure_id: int, cls: dict, sug: dict) -> None:
         cur.execute("""UPDATE failures SET error_code=%s, failure_mode=%s,
                        error_class=%s, error_text=%s,
                        evidence=%s, rule_id=%s, suggest_path=%s, suggest_from=%s,
-                       suggest_to=%s, no_suggest_reason=%s WHERE failure_id=%s""",
+                       suggest_to=%s, no_suggest_reason=%s, action=%s, delay_s=%s
+                       WHERE failure_id=%s""",
                     (cls["error_code"], cls["failure_mode"],
                      cls.get("error_class"), cls.get("error_text"), cls["evidence"],
                      sug.get("rule_id"), sug.get("suggest_path"),
                      sug.get("suggest_from"), sug.get("suggest_to"),
-                     sug.get("no_suggest_reason"), failure_id))
+                     sug.get("no_suggest_reason"), sug.get("action"), sug.get("delay_s"),
+                     failure_id))
     conn.commit()
 
 

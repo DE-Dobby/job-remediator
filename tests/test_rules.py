@@ -31,8 +31,50 @@ def test_reproduction_jobs_first_step(evidence, ruleset, job):
 def test_non_retryable_gets_no_suggestion(evidence, ruleset):
     ev = evidence("ansi_error")
     sug = suggest(ruleset, classify(ev)["error_code"], ev["config"])
-    assert "suggest_path" not in sug
-    assert "retryable=false" in sug["no_suggest_reason"]
+    assert "suggest_path" not in sug and sug["action"] == "escalate"
+    assert "needs a human" in sug["no_suggest_reason"]
+
+
+def test_every_suggestion_names_its_action(evidence, ruleset):
+    cfg = evidence("skew_agg")["config"]
+    assert suggest(ruleset, "heap", cfg)["action"] == "adjust"
+    assert suggest(ruleset, "unknown", cfg)["action"] == "escalate"
+    cfg["executor_memory"] = "1536m"                           # at the ceiling
+    assert suggest(ruleset, "heap", cfg)["action"] == "escalate"
+    assert suggest(ruleset, "jdbc_partition", cfg)["action"] == "escalate"   # unmet
+    assert rules.choose("brand_new", None, [], cfg, None, current_value)["action"] == "escalate"
+
+
+def _rule(action, **kw):
+    return {"rule_id": 7, "condition": None, "action": action, "target_path": None,
+            "direction": None, "steps": None, "step_default": None, "delay_s": None,
+            "max_retries": None, **kw}
+
+
+def test_retry_rules_change_nothing(evidence):
+    cfg = evidence("skew_agg")["config"]
+    choose = lambda *rows, retryable=True: rules.choose(
+        "x", retryable, list(rows), cfg, "m", current_value)
+    assert choose(_rule("retry")) == {"action": "retry", "rule_id": 7, "max_retries": None}
+    assert choose(_rule("retry_after", delay_s=300, max_retries=1)) == {
+        "action": "retry_after", "rule_id": 7, "max_retries": 1, "delay_s": 300}
+    assert choose(_rule("escalate")) == {
+        "action": "escalate", "rule_id": 7,
+        "no_suggest_reason": "x is not re-run: no setting or retry fixes it, "
+                             "it needs a human (escalate)"}
+    # Conditions pick between kinds like they pick between levers.
+    picked = choose(_rule("escalate", condition="mode:other"), _rule("retry", rule_id=8))
+    assert (picked["action"], picked["rule_id"]) == ("retry", 8)
+    picked = choose(_rule("escalate", condition="mode:m"), _rule("retry", rule_id=8))
+    assert picked["action"] == "escalate"
+
+
+def test_retryable_false_overrides_a_retry_or_adjust_rule(evidence, ruleset):
+    cfg = evidence("skew_agg")["config"]
+    for rows in ([_rule("retry")], ruleset("heap")[1]):
+        sug = rules.choose("x", False, rows, cfg, None, current_value)
+        assert sug == {"action": "escalate", "no_suggest_reason":
+                       "x cannot be fixed by configuration or a re-run (retryable=false)"}
 
 
 def test_each_judgment_moves_one_step_until_the_ceiling(evidence, ruleset):

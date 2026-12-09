@@ -51,7 +51,7 @@ def base():
 
 @pytest.fixture
 def conn(base):
-    _run(base, "03-ops-migrate-seams.sql", "02-ops-seed.sql")
+    _run(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql", "02-ops-seed.sql")
     return base
 
 
@@ -64,14 +64,50 @@ def test_migration_keeps_old_rows_and_can_run_twice(base):
         cur.execute("""INSERT INTO job_overrides (job_name, target_path, value, succeeded_at)
                        VALUES ('worked', 'executor.memory', '1g', now()),
                               ('pending', 'executor.memory', '640m', NULL)""")
-    _run(base, "03-ops-migrate-seams.sql", "03-ops-migrate-seams.sql", "02-ops-seed.sql")
+    with base.cursor() as cur:
+        cur.execute("""INSERT INTO error_types VALUES ('old', 'old', 'old', true);
+                       INSERT INTO remediation_rules
+                         (error_code, target_path, direction, steps)
+                       VALUES ('old', 'executor.memory', 'up', '["1g"]')""")
+    _run(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
+         "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
+         "02-ops-seed.sql", "02-ops-seed.sql")
     assert settings(base, "worked", "any-run") == {"executor.memory": "1g"}
     assert settings(base, "pending", "any-run") == {}
     with base.cursor() as cur:
         cur.execute("SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') FROM error_types")
-        assert cur.fetchone() == (14, 14)
+        assert cur.fetchone() == (14 + 1, 14 + 1)
         cur.execute("SELECT count(*) FROM remediation_rules")
-        assert cur.fetchone() == (15,)
+        assert cur.fetchone() == (17 + 1,)
+        cur.execute("SELECT action FROM remediation_rules WHERE error_code = 'old'")
+        assert cur.fetchone() == ("adjust",)      # a rule from before the migration
+
+
+def test_seed_matches_the_rules_fixture(conn, ruleset):
+    """tests/fixtures/rules.json is what the other tests judge with; keep it the seed."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT error_code FROM error_types")
+        codes = [r[0] for r in cur.fetchall()]
+    for code in codes + ["brand_new"]:
+        retryable, rows = rules.load(conn, code)
+        want_retryable, want = ruleset(code)
+        strip = lambda rs: [{k: v for k, v in r.items() if k not in ("rule_id", "error_code")}
+                            for r in rs]
+        assert (code, retryable, strip(rows)) == (code, want_retryable, strip(want))
+
+
+def test_rule_shape_is_checked(conn):
+    import psycopg2
+    bad = ["('heap', 9, 'retry_after', NULL, NULL)",          # retry_after needs a delay
+           "('heap', 9, 'retry', 60, NULL)",                  # only retry_after has one
+           "('heap', 9, 'retry', NULL, 'executor.memory')",   # only adjust has a lever
+           "('heap', 9, 'adjust', NULL, NULL)",               # adjust needs one
+           "('heap', 9, 'page_someone', NULL, NULL)"]
+    for row in bad:
+        with conn.cursor() as cur, pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute("INSERT INTO remediation_rules "
+                        f"(error_code, priority, action, delay_s, target_path) VALUES {row}")
+        conn.rollback()
 
 
 def test_job_kind_accepts_only_batch_and_streaming(conn):
@@ -119,8 +155,21 @@ def test_failure_and_run_rows(conn, evidence):
     nxt = RunIdentity("skew_agg", "r1", 2, scheduler="airflow")
     assert ledger.previous_attempt(conn, run) is None
     assert ledger.previous_attempt(conn, nxt) == {
-        "error_code": "skew_partition", "suggest_path": PARTITIONS, "suggest_to": "200"}
+        "error_code": "skew_partition", "suggest_path": PARTITIONS, "suggest_to": "200",
+        "failure_id": fid}
     assert ledger.previous_attempt(conn, RunIdentity("skew_agg", "other", 2)) is None
+
+    # As-is retries are counted from the decisions of this run's earlier attempts.
+    assert ledger.asis_retries(conn, nxt) == 0                 # stored, not judged yet
+    ledger.record_decision(conn, ev["app_name"], "adjust", "retrying with the adjustment")
+    assert ledger.asis_retries(conn, nxt) == 0
+    ledger.record_decision(conn, ev["app_name"], "retry_after", "retrying as-is after 60s")
+    assert ledger.asis_retries(conn, nxt) == 1
+    assert ledger.asis_retries(conn, run) == 0                 # only earlier attempts
+    assert ledger.asis_retries(conn, RunIdentity("skew_agg", "other", 2)) == 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT action, delay_s, decision, decision_reason FROM failures")
+        assert cur.fetchall() == [("adjust", None, "retry_after", "retrying as-is after 60s")]
 
     ledger.record_run(conn, run, ev["app_name"], "FAILED", *SPARK.usage(ev))
     ledger.start_run(conn, nxt, "skew-agg-t2", {PARTITIONS: "200"}, fid)

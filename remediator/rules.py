@@ -1,4 +1,11 @@
-"""Remediation rules: pick one lever for an error_code and move it one step.
+"""Remediation rules: what to do about an error_code.
+
+A rule has an action kind:
+
+    adjust       move one lever one step, then re-run
+    retry        re-run as-is
+    retry_after  re-run as-is after the rule's delay_s seconds
+    escalate     do not re-run; the failure waits for a human
 
 The rules live in Postgres (remediation_rules), not in code. This module is
 job-type neutral: the job type supplies current_value(path, cfg) to read a setting
@@ -9,6 +16,9 @@ from __future__ import annotations
 from typing import Callable
 
 import psycopg2.extras
+
+ADJUST, RETRY, RETRY_AFTER, ESCALATE = "adjust", "retry", "retry_after", "escalate"
+AS_IS = (RETRY, RETRY_AFTER)        # re-runs that change nothing
 
 _UNIT = {"k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40, "s": 1, "ms": 0.001}
 
@@ -75,52 +85,76 @@ def condition_ok(cond: str | None, cfg: dict, mode: str | None,
     return False        # an unrecognised form never matches
 
 
+def _escalate(reason: str, rule_id: int | None = None) -> dict:
+    """Build the suggestion that hands the failure to a human."""
+    out = {"action": ESCALATE, "no_suggest_reason": reason}
+    if rule_id is not None:
+        out["rule_id"] = rule_id
+    return out
+
+
 def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict,
            mode: str | None, current_value: Callable) -> dict:
-    """Pick one lever from the given rules and move it one step. No database access.
+    """Pick the first rule whose condition holds and say what it asks for. No database
+    access.
 
     Args:
         error_code: the classification the rules were looked up by.
         retryable: error_types.retryable, or None if the error_code is not registered.
         rules: remediation_rules rows for error_code, lowest priority first. Each has
-            rule_id, condition, target_path, direction, steps and step_default.
+            rule_id, condition and action; an adjust rule also target_path, direction,
+            steps and step_default; retry_after also delay_s. A row without an action
+            is an adjust rule.
         cfg: the failed run's config snapshot.
         mode: failure_mode, for rules whose condition is 'mode:<value>'.
         current_value: the job type's reader, (target_path, cfg) -> value or None.
 
     Returns:
-        The chosen rule and the from/to values, or no_suggest_reason explaining why not.
+        Always `action`. For adjust: the rule and the from/to values. For retry and
+        retry_after: the rule, its max_retries and delay_s. For escalate:
+        no_suggest_reason, also when an adjust rule cannot move (ceiling, unmet
+        condition) or nothing is registered.
     """
-    if retryable is False:
-        return {"no_suggest_reason":
-                f"{error_code} cannot be fixed by configuration (retryable=false)"}
-    if not rules:
-        return {"no_suggest_reason": f"no remediation rule is registered for {error_code}"}
-
     for r in rules:
         if not condition_ok(r["condition"], cfg, mode, current_value):
             continue
+        action = r.get("action") or ADJUST
+        if action == ESCALATE:
+            return _escalate(f"{error_code} is not re-run: no setting or retry fixes it, "
+                             f"it needs a human (escalate)", r["rule_id"])
+        if retryable is False:
+            break
+        if action in AS_IS:
+            out = {"action": action, "rule_id": r["rule_id"],
+                   "max_retries": r.get("max_retries")}
+            if action == RETRY_AFTER:
+                out["delay_s"] = int(r["delay_s"])
+            return out
         steps = [str(s) for s in r["steps"]]
         cur_val = current_value(r["target_path"], cfg)
         cur_val = str(cur_val) if cur_val is not None else r["step_default"]
         if cur_val in steps:
             i = steps.index(cur_val)
             if i + 1 >= len(steps):
-                return {"no_suggest_reason":
-                        f"{r['target_path']} has reached its ceiling of {cur_val}"}
+                return _escalate(f"{r['target_path']} has reached its ceiling of {cur_val}",
+                                 r["rule_id"])
             nxt = steps[i + 1]
         else:
             nxt = _beyond(steps, cur_val, r["direction"])
             if nxt is None:
-                return {"no_suggest_reason":
-                        f"{r['target_path']} current value {cur_val} is outside the configured steps"}
+                return _escalate(f"{r['target_path']} current value {cur_val} is outside "
+                                 f"the configured steps", r["rule_id"])
             cur_val = cur_val or "unset"
-        return {"rule_id": r["rule_id"], "suggest_path": r["target_path"],
+        return {"action": ADJUST, "rule_id": r["rule_id"], "suggest_path": r["target_path"],
                 "suggest_from": cur_val, "suggest_to": nxt, "direction": r["direction"]}
+    if retryable is False:
+        return _escalate(f"{error_code} cannot be fixed by configuration or a re-run "
+                         f"(retryable=false)")
+    if not rules:
+        return _escalate(f"no remediation rule is registered for {error_code}")
     # Unmet conditions mean the job never declared that knob: its code needs the fix.
     need = ", ".join(r["condition"] for r in rules if r["condition"]) or "(none)"
-    return {"no_suggest_reason":
-            f"{error_code} rule conditions unmet (needs: {need})"}
+    return _escalate(f"{error_code} rule conditions unmet (needs: {need})")
 
 
 def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
@@ -128,7 +162,8 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
     with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute("SELECT retryable FROM error_types WHERE error_code = %s", (error_code,))
         row = cur.fetchone()
-        cur.execute("""SELECT rule_id, condition, target_path, direction, steps, step_default
+        cur.execute("""SELECT rule_id, condition, action, target_path, direction, steps,
+                              step_default, delay_s, max_retries
                        FROM remediation_rules WHERE error_code = %s ORDER BY priority""",
                     (error_code,))
         rules = [dict(r) for r in cur.fetchall()]
@@ -137,6 +172,6 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
 
 def suggest(conn, error_code: str, cfg: dict, mode: str | None,
             current_value: Callable) -> dict:
-    """Look the rules up in Postgres and choose a lever. See choose()."""
+    """Look the rules up in Postgres and choose what to do. See choose()."""
     retryable, rules = load(conn, error_code)
     return choose(error_code, retryable, rules, cfg, mode, current_value)
