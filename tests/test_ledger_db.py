@@ -516,7 +516,9 @@ def declare(conn, *jobs, safe="yes", outputs=None):
 
 
 def test_declared_outputs_and_rerun_safety(conn):
-    now = lambda: datetime.datetime.now(datetime.timezone.utc)
+    # The clock the declarations are stamped by. This machine's clock can be a few
+    # milliseconds ahead of the database's, which puts `before` after the change.
+    now = lambda: q(conn, "SELECT clock_timestamp()")[0][0]
     ids = ledger.ensure_run(conn, run_of("writer_a", "r1"))
     assert ledger.rerun_safety(conn, ids.job_id, now()) == {"declared": False,
                                                            "rerun_safe": "unknown"}
