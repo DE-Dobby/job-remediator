@@ -14,7 +14,9 @@ controller:
   replicas: 1
   resources:
     requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 512Mi}
+    # Each submission is a spark-submit JVM inside this container. At 512Mi three jobs
+    # submitted together got it OOMKilled in a loop and nothing was submitted.
+    limits: {memory: 1536Mi}
 
 webhook:
   enable: true
