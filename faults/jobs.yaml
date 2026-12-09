@@ -101,3 +101,34 @@ jobs:
       spark.driver.maxResultSize: "0"
     expect:
       state: FAILED
+
+  # Three writers of one Iceberg table (lake.repro.orders), run at the same time: the
+  # ones that lose a commit fail with CommitFailedException (commit_conflict). They
+  # differ only in WRITER. A writer run alone completes, so no state is expected here.
+  # Small on purpose: three drivers and three executors have to fit on the nodes together.
+  commit_conflict_a: &commit_conflict
+    main: iceberg_commit_conflict.py
+    executor:
+      instances: 1
+      memory: 640m
+    env:
+      WRITER: a
+      DURATION_S: "180"       # how long each writer keeps committing
+    conf: &iceberg_conf
+      # Iceberg JDBC catalog in the ops Postgres; files on MinIO through s3a (HadoopFileIO).
+      # The database user and password are set by the job from PG_USER / PG_PASSWORD.
+      spark.sql.catalog.lake: org.apache.iceberg.spark.SparkCatalog
+      spark.sql.catalog.lake.type: jdbc
+      spark.sql.catalog.lake.uri: jdbc:postgresql://postgres.storage.svc.cluster.local:5432/ops
+      spark.sql.catalog.lake.jdbc.schema-version: V1
+      spark.sql.catalog.lake.warehouse: s3a://landing/iceberg
+  commit_conflict_b:
+    <<: *commit_conflict
+    env:
+      WRITER: b
+      DURATION_S: "180"
+  commit_conflict_c:
+    <<: *commit_conflict
+    env:
+      WRITER: c
+      DURATION_S: "180"
