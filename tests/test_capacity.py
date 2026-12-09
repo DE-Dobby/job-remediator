@@ -37,17 +37,62 @@ def test_explicit_overhead_and_pyspark_memory_are_added(evidence):
     assert capacity.executor_total_mb(cfg, "executor.memoryOverhead", "1g") == 640 + 1024 + 256
 
 
-def test_blocked_when_the_total_exceeds_the_free_node_memory(evidence, monkeypatch):
+def test_blocked_when_the_total_exceeds_the_largest_nodes_capacity(evidence, monkeypatch):
     cfg = evidence("jdbc_single_partition")["config"]
-    monkeypatch.setattr(capacity, "node_free_mb", lambda: 1400)
+    monkeypatch.setattr(capacity, "node_capacity_mb", lambda: 1400)
     why = JOB_TYPE.blocked(cfg, "executor.memory", "1g")        # 1433MiB with the default overhead
-    assert why == ("executor.memory=1g exceeds the node's free memory (1400MiB): "
+    assert why == ("executor.memory=1g exceeds the largest node's capacity (1400MiB): "
                    "the pod would stay Pending forever")
     assert JOB_TYPE.blocked(cfg, "executor.memory", "640m") is None
 
 
 def test_unreadable_nodes_block_nothing(evidence, monkeypatch):
-    monkeypatch.setattr(capacity, "node_free_mb", lambda: 0)
+    monkeypatch.setattr(capacity, "node_capacity_mb", lambda: 0)
+    assert JOB_TYPE.blocked(evidence("skew_agg")["config"], "executor.memory", "64g") is None
+
+
+def _node(name, memory, taints=None):
+    return {"metadata": {"name": name}, "spec": {"taints": taints or []},
+            "status": {"allocatable": {"memory": memory}}}
+
+
+def _cluster(monkeypatch, nodes, pods=()):
+    """Answer the collector's kubectl calls from these nodes and running pods."""
+    asked = []
+
+    def kubectl_json(*args):
+        asked.append(args)
+        return {"items": list(nodes) if args[:2] == ("get", "nodes") else list(pods)}
+    monkeypatch.setattr(capacity.collector, "kubectl_json", kubectl_json)
+    monkeypatch.setattr(capacity.config, "NODE_HEADROOM_MB", 600)
+    return asked
+
+
+def test_capacity_is_the_largest_schedulable_nodes_allocatable_less_headroom(monkeypatch):
+    _cluster(monkeypatch, [
+        _node("server", "24Gi", [{"effect": "NoSchedule", "key": "control-plane"}]),
+        _node("agent-0", "3584Mi"), _node("agent-1", "2048Mi")])
+    assert capacity.node_capacity_mb() == 3584 - 600
+
+
+def test_pods_running_at_judgment_time_do_not_shrink_the_capacity(evidence, monkeypatch):
+    """Two jobs side by side: the other job's pods hold most of both nodes right now.
+    The adjustment still fits an empty node, so it is not stopped."""
+    busy = [{"spec": {"nodeName": n, "containers": [
+        {"resources": {"requests": {"memory": "2457Mi"}}}]}} for n in ("agent-0", "agent-1")]
+    asked = _cluster(monkeypatch, [_node("agent-0", "3584Mi"), _node("agent-1", "3584Mi")], busy)
+    cfg = evidence("udf_pyspark_memory")["config"]              # 640m + 640m + pyspark
+    assert JOB_TYPE.blocked(cfg, "conf.spark.executor.pyspark.memory", "512m") is None
+    assert all(a[:2] == ("get", "nodes") for a in asked)        # pods are not even read
+    # ... while a value no node could ever hold is still stopped.
+    assert JOB_TYPE.blocked(cfg, "conf.spark.executor.pyspark.memory", "2g") == (
+        "conf.spark.executor.pyspark.memory=2g exceeds the largest node's capacity "
+        "(2984MiB): the pod would stay Pending forever")
+
+
+def test_no_schedulable_node_blocks_nothing(evidence, monkeypatch):
+    _cluster(monkeypatch, [_node("server", "24Gi", [{"effect": "NoSchedule"}])])
+    assert capacity.node_capacity_mb() == 0
     assert JOB_TYPE.blocked(evidence("skew_agg")["config"], "executor.memory", "64g") is None
 
 

@@ -12,7 +12,7 @@ API access, and works just as well from outside the cluster.
 It is kept out of the cluster to save memory. Two agents of 3.5GiB is all there is, and
 what this project tries to show is recovery with less memory. Giving 1-2GiB to an
 orchestrator would take that away from the experiment. The limit is measured: an executor
-pod whose container total exceeds the node's free memory stays `Pending` forever.
+pod whose container total exceeds what a node can hold stays `Pending` forever.
 
 Moving it into the cluster later changes nothing in the DAG or task code - only the
 endpoints and `in_cluster`.
@@ -309,7 +309,7 @@ t3  arrow=64m   COMPLETED 24s                             -> verified; kept unti
 | `MAX_TRIES` attempts reached | `REMEDIATOR_MAX_TRIES`, default 3 |
 | `retryable=false` (`non_resource`, `unknown`) | configuration cannot fix it |
 | no suggestion | lever at its ceiling, rule conditions unmet |
-| node free memory exceeded | the pod would stay Pending forever |
+| largest node's capacity exceeded | the pod would stay Pending forever |
 | no progress | the same cause returns **the same suggestion** |
 
 The last one matters. "Stop when the cause repeats" cuts off a recovery that walks a lever

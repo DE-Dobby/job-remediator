@@ -1,7 +1,9 @@
 """Would the changed setting still fit on a node?
 
-An executor pod stays Pending forever if its memory request exceeds what the most
-spacious node has free, so that suggestion must stop the retries instead.
+An executor pod stays Pending forever if its memory request exceeds what the largest
+node can hold, so that suggestion must stop the retries instead. A value that only does
+not fit right now, because other pods hold the memory, is not stopped: it is scheduled
+when they finish.
 """
 from __future__ import annotations
 
@@ -32,32 +34,22 @@ def _k8s_mb(v: str | None) -> int:
         return 0
 
 
-def node_free_mb() -> int:
-    """Return the free memory in MiB of the most spacious schedulable node.
+def node_capacity_mb() -> int:
+    """Return the memory in MiB a pod could be given on the largest schedulable node.
 
-    allocatable alone is not enough: the requests of running pods have to be subtracted
-    to get the memory an executor could actually be given.
+    It is the node's allocatable memory less the headroom left to the system
+    (REMEDIATOR_NODE_HEADROOM_MB), i.e. what fits when nothing else runs there. What is
+    free at this moment is deliberately not read: pods of other jobs come and go, and a
+    value that does not fit now fits once they have finished. The check is only for a
+    value that can never fit.
+
+    Returns 0 if no node could be read.
     """
     nodes = collector.kubectl_json("get", "nodes").get("items", [])
-    free = {}
-    for n in nodes:
-        if any(t.get("effect") == "NoSchedule" for t in (n["spec"].get("taints") or [])):
-            continue
-        free[n["metadata"]["name"]] = _k8s_mb(n["status"]["allocatable"].get("memory"))
-
-    pods = collector.kubectl_json(
-        "get", "pods", "-A",
-        "--field-selector=status.phase!=Succeeded,status.phase!=Failed").get("items", [])
-    for p in pods:
-        node = p["spec"].get("nodeName")
-        if node not in free:
-            continue
-        for c in p["spec"].get("containers", []):
-            req = ((c.get("resources") or {}).get("requests") or {}).get("memory")
-            free[node] -= _k8s_mb(req)
-
-    best = max(free.values(), default=0)
-    return max(0, best - config.NODE_HEADROOM_MB)
+    sizes = [_k8s_mb(n["status"]["allocatable"].get("memory")) for n in nodes
+             if not any(t.get("effect") == "NoSchedule"
+                        for t in (n["spec"].get("taints") or []))]
+    return max(0, max(sizes, default=0) - config.NODE_HEADROOM_MB)
 
 
 def _spark_mib(v) -> int:
@@ -116,11 +108,11 @@ def executor_total_mb(cfg: dict, path: str, value: str) -> int:
 
 
 def exceeds_node(cfg: dict, path: str, value: str) -> int | None:
-    """Return the node's free MiB if applying this value would not fit, else None.
+    """Return the largest node's capacity in MiB if this value could never fit, else None.
 
-    A free value of 0 means the nodes could not be read; nothing is concluded from it.
+    A capacity of 0 means the nodes could not be read; nothing is concluded from it.
     """
-    free = node_free_mb()
-    if free and executor_total_mb(cfg, path, value) > free:
-        return free
+    capacity = node_capacity_mb()
+    if capacity and executor_total_mb(cfg, path, value) > capacity:
+        return capacity
     return None

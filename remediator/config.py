@@ -58,8 +58,8 @@ MAX_TRIES = int(get("REMEDIATOR_MAX_TRIES", "3"))
 # A re-run that changes nothing can only be justified a few times: after that the cause
 # is not transient. A rule's own max_retries overrides this.
 MAX_ASIS_RETRIES = int(get("REMEDIATOR_MAX_ASIS_RETRIES", "2"))
-# An executor pod stays Pending forever if the container total exceeds the node's free
-# memory. This much of allocatable is left to the system.
+# A pod stays Pending forever if its container total exceeds what the largest node can
+# hold. This much of that node's allocatable memory is left to the system.
 NODE_HEADROOM_MB = int(get("REMEDIATOR_NODE_HEADROOM_MB", "600"))
 # One scheduler deployment. Two deployments writing to one ledger must not share a name.
 SCHEDULER = get("REMEDIATOR_SCHEDULER", "airflow:local")

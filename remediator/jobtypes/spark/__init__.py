@@ -58,11 +58,11 @@ class SparkJobType:
         return classifier.current_value(path, cfg)
 
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
-        """Refuse a value whose executor would not fit on any node."""
-        free = capacity.exceeds_node(cfg, path, value)
-        if free:
-            return (f"{path}={value} exceeds the node's free memory "
-                    f"({free}MiB): the pod would stay Pending forever")
+        """Refuse a value whose executor could not fit on any node, even an empty one."""
+        capacity_mb = capacity.exceeds_node(cfg, path, value)
+        if capacity_mb:
+            return (f"{path}={value} exceeds the largest node's capacity "
+                    f"({capacity_mb}MiB): the pod would stay Pending forever")
         return None
 
     def usage(self, ev: dict) -> tuple[float | None, float | None]:
