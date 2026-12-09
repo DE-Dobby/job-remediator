@@ -70,15 +70,30 @@ def pod_signal(pod: dict) -> dict:
 
     exitCode is what separates 137 (kernel OOM kill) from 52 (JVM OutOfMemoryError).
     """
-    cs = (pod.get("status", {}).get("containerStatuses") or [{}])[0]
+    status = pod.get("status", {})
+    cs = (status.get("containerStatuses") or [{}])[0]
     term = cs.get("state", {}).get("terminated") or cs.get("lastState", {}).get("terminated") or {}
     labels = pod.get("metadata", {}).get("labels", {})
+    conds = {c.get("type"): c for c in (status.get("conditions") or [])}
+    sched = conds.get("PodScheduled") or {}
+    disrupted = conds.get("DisruptionTarget") or {}
     return {
         "pod_name": pod["metadata"]["name"],
         "executor_id": labels.get("spark-exec-id") or labels.get("spark-role", "driver"),
         "role": labels.get("spark-role", ""),
         "exit_code": term.get("exitCode"),
         "reason": term.get("reason"),
+        # A pod that never ran or was taken away has no exit code to read. These say
+        # why: Pending, the kubelet's own reason ('Evicted'), why the container waits
+        # ('ImagePullBackOff'), the scheduler's refusal, and who disrupted it.
+        "phase": status.get("phase"),
+        "pod_reason": status.get("reason"),
+        "pod_message": (status.get("message") or "")[:300] or None,
+        "waiting_reason": (cs.get("state", {}).get("waiting") or {}).get("reason"),
+        "unschedulable": ((sched.get("message") or "unschedulable")[:300]
+                          if sched.get("status") == "False"
+                          and sched.get("reason") == "Unschedulable" else None),
+        "disruption": disrupted.get("reason") if disrupted.get("status") == "True" else None,
     }
 
 
@@ -116,18 +131,27 @@ def python_exception(lines: list[str]) -> dict:
 
 
 def log_signals(driver_pod: str) -> dict:
-    """Extract the error content from a driver log.
+    """Read a driver pod's log and extract its error content. See parse_log()."""
+    return parse_log(kubectl("-n", NAMESPACE, "logs", driver_pod, f"--tail={LOG_TAIL}"))
+
+
+def parse_log(log: str) -> dict:
+    """Extract the error content from a driver log's text.
 
     JVM failures are matched with EXC_RE, Spark 4 query errors come from the JSON
     log's errorClass. Every flag in the result is derived from that content.
 
+    The flags here are the memory and shuffle signals. Failure types that are told
+    apart by exception name alone (patterns.py) are not flagged here: the classifier
+    reads them from `exceptions`, `error_classes` and `python_exc`, so a failure stored
+    before a pattern existed is still found when it is re-classified.
+
     Args:
-        driver_pod: name of the driver pod to read logs from.
+        log: the driver log.
 
     Returns:
         Exception list, error class and text, and the derived boolean signals.
     """
-    log = kubectl("-n", NAMESPACE, "logs", driver_pod, f"--tail={LOG_TAIL}")
     lines = log.splitlines()
 
     # 1) exception classes and messages
