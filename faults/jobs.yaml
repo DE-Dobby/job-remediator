@@ -105,12 +105,21 @@ jobs:
   # Three writers of one Iceberg table (lake.repro.orders), run at the same time: the
   # ones that lose a commit fail with CommitFailedException (commit_conflict). They
   # differ only in WRITER. A writer run alone completes, so no state is expected here.
-  # Small on purpose: three drivers and three executors have to fit on the nodes together.
+  # Small on purpose: three drivers and three executors have to share the two agents
+  # (about 2.5 and 3.3 GiB free). Measured for one writer over its three minutes: the
+  # driver container grows to about 1250Mi and the executor to about 850Mi, page cache
+  # included. With the default 1g driver (1433Mi as a Python application) two of the
+  # three executors stayed Pending and their writers only started once another had
+  # finished; a driver of 1024Mi or less was OOMKilled after about a minute of commits.
   commit_conflict_a: &commit_conflict
     main: iceberg_commit_conflict.py
+    driver:
+      memory: 512m
+      memoryOverhead: 768m
     executor:
       instances: 1
-      memory: 640m
+      memory: 512m
+      memoryOverhead: 256m
     env:
       WRITER: a
       DURATION_S: "180"       # how long each writer keeps committing
