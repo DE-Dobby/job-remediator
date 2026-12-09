@@ -70,6 +70,17 @@ jobs:
     expect:
       state: FAILED
 
+  # Many keys, far too few shuffle partitions: each reducing task holds 100 groups of
+  # about 6MB in a 640m heap. The lever is the partition count, not memory.
+  few_partitions:
+    main: few_partitions.py
+    executor:
+      memory: 640m
+    conf:
+      spark.sql.shuffle.partitions: "2"
+    expect:
+      state: FAILED
+
   ansi_error:
     main: ansi_error.py
     expect:
