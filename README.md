@@ -167,7 +167,20 @@ Six more `adjust` types (`serializer_buffer`, `broadcast_timeout`, `disk_space`,
 `s3_throttle`, `shuffle_fetch`, `executor_lost`) come from documented defaults and were
 not reproduced either. Whatever matches nothing is `unknown` → `escalate`.
 
-27 error types and 31 rules in total. Rules live in Postgres, not in code:
+Three more come from the task itself, not from Spark. They are read in an Airflow
+task log (see [Spark inside an Airflow task](#spark-inside-an-airflow-task)) and tested
+before every Spark branch:
+
+| Error type | Evidence | Action |
+|---|---|---|
+| `scheduler_api_unreachable` | the task runner's "Could not reach the Execution API server"; the task body never ran | `retry_after` 600s, once |
+| `ingest_protection` | `spark-submit` exited `rc=3`: the driver stopped itself for a running ingest | `retry_after` 900s |
+| `maintenance_guard` | the task's own guard refused (candidates found > its cap) while every `spark-submit` exited `rc=0` | `escalate` |
+
+`scheduler_api_unreachable` and `maintenance_guard` were read in production task logs;
+`ingest_protection` is known from one job's exit codes only and no log of it was seen.
+
+30 error types and 34 rules in total. Rules live in Postgres, not in code:
 
 ```sql
 UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
@@ -240,6 +253,48 @@ of these writers (about 200s); with the earlier immediate re-run both losers use
 their three attempts within a minute. The test fixture's log is from an earlier run of
 three writers with `spark-submit` in Docker.
 
+## Spark inside an Airflow task
+
+Not every Spark job is a SparkApplication. A task can run `spark-submit` itself, in
+client mode, against a standalone master: then there is no pod to look at, no History
+Server, and the only record of an attempt is its Airflow task log. The Spark job type
+reads its evidence from where `REMEDIATOR_SPARK_COLLECTOR` says:
+
+| Value | Evidence |
+|---|---|
+| `kubernetes` (default) | SparkApplication, pods, driver log, History Server |
+| `airflow_log` | the attempt's Airflow task log under `REMEDIATOR_AIRFLOW_LOG_DIR` (`dag_id=…/run_id=…/task_id=…/attempt=N.log`, JSON lines) |
+
+From a task log the collector takes the task's exception, the exit code of each
+`spark-submit` (a line `spark-submit <name>: rc=<n> <seconds>s`) and the driver output
+the task copied in (lines starting `spark| `), which goes through the same log parser
+as a driver pod's log. Pod signals, stage shapes, the SQL plan and the Spark
+configuration are not in a task log and stay empty, so the memory branches that weigh
+them cannot fire and no `adjust` rule has a current value to step from. Storage paths
+(`s3://…`), result rows (`rows=[…]`) and anything shaped like a credential are removed
+while collecting, before the evidence is stored. The log is read from a directory;
+reading it over Airflow's REST API is not built.
+
+### Recording only
+
+```sh
+REMEDIATOR_SPARK_COLLECTOR=airflow_log \
+  python -m remediator.cli observe --log-dir /path/to/airflow/logs --dag my_dag --scheduler airflow:prod-a
+```
+
+`observe` (alias `replay`) goes through every failed attempt in the log directory, in
+order within a run, and stores what the rules would have decided: the failure, its
+candidates and a decision with `mode = 'observe'`. Then it stops. Nothing is returned
+to a scheduler, no row is written to `job_overrides` even for an `adjust`, and no model
+is called. It prints one line per failed attempt and says when the scheduler ran a later
+attempt although the decision was to stop. Run again, it changes nothing. The outcome of
+such a decision stays `pending` and closes as `unobserved`: the scheduler's next attempt
+was its own, not this decision being executed.
+
+This is **not** the "shadow" in "Jev in shadow mode". There the rule's decision is
+returned to the scheduler and followed, and only the model's scores are kept aside.
+Here the rule's decision itself is only recorded.
+
 ## Tests
 
 ```sh
@@ -255,7 +310,10 @@ leaves.
 Fixtures: seven are cluster captures, one per reproduction job that is not a writer. Fourteen, for the
 types detected by name, are the collector's output over hand-written pod objects and
 driver-log text in the cited source's message format. One is the commit-conflict writer:
-its log is the real driver log of the Docker run, the rest of it is hand-built.
+its log is the real driver log of the Docker run, the rest of it is hand-built. Five
+Airflow task logs (`tests/fixtures/task_logs/`) are hand-written, with made-up tables
+and paths: two follow failures read in production logs, two are written from a job's
+exit codes, one is a task that did not fail.
 
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only
 when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
@@ -302,7 +360,12 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 
 ## Limitations
 
-- Only Spark on Kubernetes (spark-operator) and Airflow are supported.
+- Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full,
+  Spark run by `spark-submit` inside an Airflow task from its task log only, and for
+  that only by `observe` (the Airflow adapters submit SparkApplications).
+- The task-log collector knows one job's conventions: the `spark| ` prefix, the
+  `rc=<n>` line, exit code 3 and the Korean wording of its candidate-cap guard. Another
+  job's task log gives the task's exception and the driver's exceptions, nothing more.
 - Batch only. Rows carry `job_kind` (`batch` or `streaming`), but nothing handles
   streaming jobs yet.
 - A verified setting stays applied until someone folds it into the job and deletes the
@@ -395,7 +458,7 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 
 ```
 remediator/
-  core.py         RunIdentity, judge, overrides_for, record_attempt, stop conditions
+  core.py         RunIdentity, judge, overrides_for, record_attempt, observe, stop conditions
   rules.py        rule engine: adjust (one lever, one step), retry, retry_after, escalate
   candidates.py   the concrete actions a failure could be answered with
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds
@@ -404,9 +467,11 @@ remediator/
                   (the set itself is private: REMEDIATOR_JEV_EVAL)
   ledger.py       all SQL: identity, failures, decisions, outcomes, overrides, incidents
   config.py       settings from the environment
-  cli.py          collect / classify / reclassify / judge / declare-outputs / outcomes
-  jobtypes/       job-type boundary; spark/ = collector, classifier, patterns (failure
-                  signatures by name), signals (fixed vocabulary), capacity check
+  cli.py          collect / classify / reclassify / judge / declare-outputs / outcomes /
+                  observe (record only)
+  jobtypes/       job-type boundary; spark/ = collector (Kubernetes), airflow_log (task
+                  log), classifier, patterns (failure signatures by name), signals
+                  (fixed vocabulary), capacity check
   adapters/       scheduler adapters; airflow.py, airflow_spark.py
 config/         declared write targets of jobs
 docs/           ontology.md: the design; its first version is what is built
