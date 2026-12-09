@@ -1,0 +1,114 @@
+{
+  "app_name": "ansi-error-0a1b2c3d-t1-x7k2m9qp",
+  "job_name": "ansi_error",
+  "run_id": "ansi-error-0a1b2c3d-t1-x7k2m9qp",
+  "spark_app_id": "spark-3f9c1d2e4b5a4c6d8e7f0a1b2c3d4e5f",
+  "state": "FAILED",
+  "error_message": "driver container failed",
+  "failed_at": "2026-11-20T03:12:45Z",
+  "started_at": "2026-11-20T03:11:38Z",
+  "duration_s": 67.0,
+  "config": {
+    "app_type": "Python",
+    "driver_memory": "1g",
+    "driver_cores": 1,
+    "executor_memory": "1g",
+    "executor_cores": 1,
+    "executor_instances": 2,
+    "executor_overhead": null,
+    "conf": {
+      "spark.eventLog.enabled": "true",
+      "spark.eventLog.dir": "s3a://spark-events/",
+      "spark.executor.processTreeMetrics.enabled": "true",
+      "spark.kubernetes.executor.deleteOnTermination": "false",
+      "spark.sql.files.maxPartitionBytes": "16m"
+    },
+    "env": {
+      "AWS_REGION": "us-east-1"
+    }
+  },
+  "executors": [
+    {
+      "pod_name": "ansi-error-0a1b2c3d-t1-x7k2m9qp-exec-1",
+      "executor_id": "1",
+      "role": "executor",
+      "exit_code": 0,
+      "reason": "Completed",
+      "jvm_heap_peak": 120586240,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    },
+    {
+      "pod_name": "ansi-error-0a1b2c3d-t1-x7k2m9qp-exec-2",
+      "executor_id": "2",
+      "role": "executor",
+      "exit_code": 0,
+      "reason": "Completed",
+      "jvm_heap_peak": 118489088,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    }
+  ],
+  "driver": {
+    "pod_name": "ansi-error-0a1b2c3d-t1-x7k2m9qp-driver",
+    "executor_id": "driver",
+    "role": "driver",
+    "exit_code": 1,
+    "reason": "Error"
+  },
+  "oom_killed": [],
+  "jvm_oom_exit": [],
+  "log": {
+    "exceptions": [
+      {
+        "class": "org.apache.spark.SparkArithmeticException",
+        "message": "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead."
+      }
+    ],
+    "error_classes": [
+      "DIVIDE_BY_ZERO"
+    ],
+    "error_class": "DIVIDE_BY_ZERO",
+    "error_text": "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead.",
+    "python_exc": {},
+    "python_memory_error": false,
+    "jvm_oom": false,
+    "offheap_alloc": false,
+    "gc_overhead": false,
+    "broadcast_build": false,
+    "max_result_size": false,
+    "no_space": false,
+    "s3_pool": false,
+    "kryo_buffer": false,
+    "fetch_failed": false,
+    "heartbeat_timeout": false,
+    "broadcast_timeout": false,
+    "exit137": false,
+    "exit52": false,
+    "non_resource_class": "DIVIDE_BY_ZERO",
+    "non_resource_exception": "ArithmeticException",
+    "first_error": "org.apache.spark.SparkArithmeticException: [DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead.",
+    "excerpt": ""
+  },
+  "history": {
+    "failed_stages": [
+      {
+        "stage_id": 1,
+        "attempt_id": 0,
+        "num_tasks": 6,
+        "shuffle_read": 0,
+        "spill": 0,
+        "task_max_ms": 2100,
+        "task_median_ms": 1900,
+        "failure_reason": "org.apache.spark.SparkArithmeticException: [DIVIDE_BY_ZERO] Division by zero."
+      }
+    ],
+    "executor_peaks": [],
+    "sql_ops": [
+      "Scan parquet",
+      "Project",
+      "Execute InsertIntoHadoopFsRelationCommand"
+    ],
+    "sql_has_python": false
+  }
+}

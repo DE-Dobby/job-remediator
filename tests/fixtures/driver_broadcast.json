@@ -1,0 +1,104 @@
+{
+  "app_name": "driver-broadcast-0a1b2c3d-t1-x7k2m9qp",
+  "job_name": "driver_broadcast",
+  "run_id": "driver-broadcast-0a1b2c3d-t1-x7k2m9qp",
+  "spark_app_id": "spark-3f9c1d2e4b5a4c6d8e7f0a1b2c3d4e5f",
+  "state": "FAILED",
+  "error_message": "driver container failed",
+  "failed_at": "2026-11-20T03:12:45Z",
+  "started_at": "2026-11-20T03:11:38Z",
+  "duration_s": 67.0,
+  "config": {
+    "app_type": "Python",
+    "driver_memory": "1g",
+    "driver_cores": 1,
+    "executor_memory": "1g",
+    "executor_cores": 1,
+    "executor_instances": 2,
+    "executor_overhead": null,
+    "conf": {
+      "spark.eventLog.enabled": "true",
+      "spark.eventLog.dir": "s3a://spark-events/",
+      "spark.executor.processTreeMetrics.enabled": "true",
+      "spark.kubernetes.executor.deleteOnTermination": "false",
+      "spark.sql.files.maxPartitionBytes": "16m",
+      "spark.sql.autoBroadcastJoinThreshold": "-1",
+      "spark.driver.maxResultSize": "0"
+    },
+    "env": {
+      "AWS_REGION": "us-east-1"
+    }
+  },
+  "executors": [
+    {
+      "pod_name": "driver-broadcast-0a1b2c3d-t1-x7k2m9qp-exec-1",
+      "executor_id": "1",
+      "role": "executor",
+      "exit_code": 143,
+      "reason": "Error",
+      "jvm_heap_peak": 402653184,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    },
+    {
+      "pod_name": "driver-broadcast-0a1b2c3d-t1-x7k2m9qp-exec-2",
+      "executor_id": "2",
+      "role": "executor",
+      "exit_code": 143,
+      "reason": "Error",
+      "jvm_heap_peak": 398458880,
+      "jvm_rss_peak": null,
+      "python_rss_peak": null
+    }
+  ],
+  "driver": {
+    "pod_name": "driver-broadcast-0a1b2c3d-t1-x7k2m9qp-driver",
+    "executor_id": "driver",
+    "role": "driver",
+    "exit_code": 1,
+    "reason": "Error"
+  },
+  "oom_killed": [],
+  "jvm_oom_exit": [],
+  "log": {
+    "exceptions": [
+      {
+        "class": "org.apache.spark.sql.errors.SparkOutOfMemoryError",
+        "message": "Not enough memory to build and broadcast the table to all worker nodes. As a workaround, you can either disable broadcast by setting spark.sql.autoBroadcastJoinThreshold to -1 or increase the spark driver memory by setting spark.driver.memory to a higher value."
+      }
+    ],
+    "error_classes": [],
+    "error_class": "org.apache.spark.sql.errors.SparkOutOfMemoryError",
+    "error_text": "Not enough memory to build and broadcast the table to all worker nodes. As a workaround, you can either disable broadcast by setting spark.sql.autoBroadcastJoinThreshold to -1 or increase the spark driver memory by setting spark.driver.memory to a higher value.",
+    "python_exc": {},
+    "python_memory_error": false,
+    "jvm_oom": true,
+    "offheap_alloc": false,
+    "gc_overhead": false,
+    "broadcast_build": true,
+    "max_result_size": false,
+    "no_space": false,
+    "s3_pool": false,
+    "kryo_buffer": false,
+    "fetch_failed": false,
+    "heartbeat_timeout": false,
+    "broadcast_timeout": false,
+    "exit137": false,
+    "exit52": false,
+    "non_resource_class": null,
+    "non_resource_exception": null,
+    "first_error": "org.apache.spark.sql.errors.SparkOutOfMemoryError: Not enough memory to build and broadcast the table to all worker nodes. As a workaround, you can either disable broadcast by setting spark.sql.autoBroadcastJoinThreshold to -1 or increase the spark driver memory by setting spark.driver.memory to a higher value.",
+    "excerpt": ""
+  },
+  "history": {
+    "failed_stages": [],
+    "executor_peaks": [],
+    "sql_ops": [
+      "Scan parquet",
+      "BroadcastExchange",
+      "BroadcastHashJoin",
+      "Execute InsertIntoHadoopFsRelationCommand"
+    ],
+    "sql_has_python": false
+  }
+}

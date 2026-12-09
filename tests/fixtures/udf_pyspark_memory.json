@@ -1,0 +1,108 @@
+{
+  "app_name": "udf-pyspark-memory-0a1b2c3d-t1-x7k2m9qp",
+  "job_name": "udf_pyspark_memory",
+  "run_id": "udf-pyspark-memory-0a1b2c3d-t1-x7k2m9qp",
+  "spark_app_id": "spark-3f9c1d2e4b5a4c6d8e7f0a1b2c3d4e5f",
+  "state": "FAILED",
+  "error_message": "driver container failed",
+  "failed_at": "2026-11-20T03:12:45Z",
+  "started_at": "2026-11-20T03:11:38Z",
+  "duration_s": 67.0,
+  "config": {
+    "app_type": "Python",
+    "driver_memory": "1g",
+    "driver_cores": 1,
+    "executor_memory": "640m",
+    "executor_cores": 1,
+    "executor_instances": 1,
+    "executor_overhead": "640m",
+    "conf": {
+      "spark.eventLog.enabled": "true",
+      "spark.eventLog.dir": "s3a://spark-events/",
+      "spark.executor.processTreeMetrics.enabled": "true",
+      "spark.kubernetes.executor.deleteOnTermination": "false",
+      "spark.sql.files.maxPartitionBytes": "16m",
+      "spark.executor.pyspark.memory": "256m",
+      "spark.sql.execution.arrow.maxRecordsPerBatch": "200000",
+      "spark.sql.execution.arrow.maxBytesPerBatch": "64m"
+    },
+    "env": {
+      "AWS_REGION": "us-east-1"
+    }
+  },
+  "executors": [
+    {
+      "pod_name": "udf-pyspark-memory-0a1b2c3d-t1-x7k2m9qp-exec-1",
+      "executor_id": "1",
+      "role": "executor",
+      "exit_code": 0,
+      "reason": "Completed",
+      "jvm_heap_peak": 301989888,
+      "jvm_rss_peak": 742391808,
+      "python_rss_peak": 251658240
+    }
+  ],
+  "driver": {
+    "pod_name": "udf-pyspark-memory-0a1b2c3d-t1-x7k2m9qp-driver",
+    "executor_id": "driver",
+    "role": "driver",
+    "exit_code": 1,
+    "reason": "Error"
+  },
+  "oom_killed": [],
+  "jvm_oom_exit": [],
+  "log": {
+    "exceptions": [
+      {
+        "class": "org.apache.spark.api.python.PythonException",
+        "message": "Traceback (most recent call last):"
+      }
+    ],
+    "error_classes": [],
+    "error_class": "numpy.core._exceptions._ArrayMemoryError",
+    "error_text": "Unable to allocate 153. MiB for an array with shape (20000000,) and data type float64",
+    "python_exc": {
+      "class": "numpy.core._exceptions._ArrayMemoryError",
+      "message": "Unable to allocate 153. MiB for an array with shape (20000000,) and data type float64"
+    },
+    "python_memory_error": true,
+    "jvm_oom": false,
+    "offheap_alloc": false,
+    "gc_overhead": false,
+    "broadcast_build": false,
+    "max_result_size": false,
+    "no_space": false,
+    "s3_pool": false,
+    "kryo_buffer": false,
+    "fetch_failed": false,
+    "heartbeat_timeout": false,
+    "broadcast_timeout": false,
+    "exit137": false,
+    "exit52": false,
+    "non_resource_class": null,
+    "non_resource_exception": null,
+    "first_error": "org.apache.spark.api.python.PythonException: Traceback (most recent call last):",
+    "excerpt": ""
+  },
+  "history": {
+    "failed_stages": [
+      {
+        "stage_id": 1,
+        "attempt_id": 0,
+        "num_tasks": 8,
+        "shuffle_read": 0,
+        "spill": 0,
+        "task_max_ms": 9100,
+        "task_median_ms": 8700,
+        "failure_reason": "org.apache.spark.api.python.PythonException: Traceback (most recent call last):"
+      }
+    ],
+    "executor_peaks": [],
+    "sql_ops": [
+      "Scan parquet",
+      "MapInPandas",
+      "Execute InsertIntoHadoopFsRelationCommand"
+    ],
+    "sql_has_python": true
+  }
+}

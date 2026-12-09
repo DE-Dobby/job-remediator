@@ -1,0 +1,330 @@
+"""The core: stop conditions, and the judge / overrides / record flow.
+
+The flow tests replace the database with an in-memory ledger and the cluster with a
+job type that serves the JSON fixtures, so a whole run (fail, adjust, fail, adjust,
+succeed) is played without either.
+"""
+import dataclasses
+
+import pytest
+
+from remediator import core, jobtypes, rules
+from remediator.core import RunIdentity, stop_reason
+from remediator.jobtypes.spark import JOB_TYPE as SPARK
+
+HEAP = {"error_code": "heap", "failure_mode": "generic_heap"}
+SUG = {"suggest_path": "executor.memory", "suggest_from": "640m", "suggest_to": "1g"}
+never_blocked = lambda cfg, path, value: None
+
+
+# ---------------------------------------------------------------- stop_reason
+
+def test_retry_when_nothing_stops_it():
+    assert stop_reason(1, HEAP, SUG, {}, None, never_blocked) is None
+
+
+def test_stop_at_the_attempt_cap():
+    assert stop_reason(3, HEAP, SUG, {}, None, never_blocked) == "reached the maximum of 3 attempts"
+    assert stop_reason(2, HEAP, SUG, {}, None, never_blocked, max_tries=2) is not None
+    assert stop_reason(3, HEAP, SUG, {}, None, never_blocked, max_tries=5) is None
+
+
+def test_stop_without_a_suggestion_gives_its_reason():
+    sug = {"no_suggest_reason": "executor.memory has reached its ceiling of 1536m"}
+    assert stop_reason(1, HEAP, sug, {}, None, never_blocked) == sug["no_suggest_reason"]
+
+
+def test_stop_when_the_job_type_says_the_value_cannot_run():
+    seen = []
+
+    def blocked(cfg, path, value):
+        seen.append((path, value))
+        return "does not fit"
+    assert stop_reason(1, HEAP, SUG, {"conf": {}}, None, blocked) == "does not fit"
+    assert seen == [("executor.memory", "1g")]
+
+
+def test_capacity_is_not_checked_when_there_is_nothing_to_apply():
+    def blocked(cfg, path, value):
+        raise AssertionError("must not be called")
+    stop_reason(3, HEAP, SUG, {}, None, blocked)
+    stop_reason(1, HEAP, {"no_suggest_reason": "x"}, {}, None, blocked)
+
+
+def test_stop_when_the_same_suggestion_comes_back():
+    prev = {"error_code": "heap", "suggest_path": "executor.memory", "suggest_to": "1g"}
+    assert "no progress" in stop_reason(2, HEAP, SUG, {}, prev, never_blocked)
+
+
+def test_same_cause_with_a_further_step_is_progress():
+    prev = {"error_code": "heap", "suggest_path": "executor.memory", "suggest_to": "640m"}
+    assert stop_reason(2, HEAP, SUG, {}, prev, never_blocked) is None
+    other = {"error_code": "driver", "suggest_path": "executor.memory", "suggest_to": "1g"}
+    assert stop_reason(2, HEAP, SUG, {}, other, never_blocked) is None
+
+
+# ---------------------------------------------------------------- identity
+
+def test_spark_unit_name_is_stable_and_per_attempt():
+    run = RunIdentity("udf_oom_killed", "manual__2026-11-20T00:00:00+00:00", 2)
+    assert SPARK.unit_name(run) == "udf-oom-killed-2ff67aee-t2"
+    assert SPARK.unit_name(dataclasses.replace(run, attempt=3)).endswith("-t3")
+    assert SPARK.unit_name(dataclasses.replace(run, run_key="other")) != SPARK.unit_name(run)
+
+
+def test_unknown_job_type():
+    with pytest.raises(KeyError, match="unknown job type 'flink'"):
+        jobtypes.get("flink")
+
+
+# ---------------------------------------------------------------- the flow
+
+class FakeLedger:
+    """An in-memory stand-in for ledger.py with the same override semantics."""
+
+    def __init__(self):
+        self.failures, self.overrides, self.runs, self.clock = [], [], {}, 0
+
+    def connect(self):
+        return self
+
+    def close(self):
+        pass
+
+    def store_failure(self, conn, ev, cls, sug, run=None, details=None, job_type="spark"):
+        if self.is_stored(conn, ev["app_name"]):
+            return None
+        self.failures.append({"app_name": ev["app_name"], "run": run, **cls, **sug})
+        return len(self.failures)
+
+    def is_stored(self, conn, app_name):
+        return any(f["app_name"] == app_name for f in self.failures)
+
+    def previous_attempt(self, conn, run):
+        for f in reversed(self.failures):
+            r = f["run"]
+            if r and (r.job, r.run_key, r.attempt) == (run.job, run.run_key, run.attempt - 1):
+                return {"error_code": f["error_code"], "suggest_path": f.get("suggest_path"),
+                        "suggest_to": f.get("suggest_to")}
+        return None
+
+    def read_overrides(self, conn, job, run_key):
+        best = {}
+        for o in self.overrides:
+            if o["job"] != job or not (o["run_key"] == run_key or o["succeeded_at"]):
+                continue
+            rank = (o["run_key"] == run_key, o["succeeded_at"] or 0)
+            if o["target_path"] not in best or rank > best[o["target_path"]][0]:
+                best[o["target_path"]] = (rank, o)
+        return [o for _, o in best.values()]
+
+    def write_override(self, conn, job, run_key, path, value, failure_id):
+        self.overrides = [o for o in self.overrides
+                          if (o["job"], o["run_key"], o["target_path"]) != (job, run_key, path)]
+        self.overrides.append({"job": job, "run_key": run_key, "target_path": path,
+                               "value": value, "from_failure_id": failure_id,
+                               "succeeded_at": None})
+
+    def mark_overrides_succeeded(self, conn, job, run_key):
+        self.clock += 1
+        hit = [o for o in self.overrides
+               if o["job"] == job and o["run_key"] == run_key and not o["succeeded_at"]]
+        for o in hit:
+            o["succeeded_at"] = self.clock
+        return len(hit)
+
+    def start_run(self, conn, run, run_id, applied, parent_failure_id):
+        self.runs.setdefault(run_id, {}).update(
+            run=run, applied=applied, parent=parent_failure_id, state="SUBMITTED")
+
+    def record_run(self, conn, run, run_id, state, duration_s, core_hours):
+        self.runs.setdefault(run_id, {"run": run, "applied": None, "parent": None}).update(
+            state=state, core_hours=core_hours)
+
+
+class FixtureJobType:
+    """Spark's classification and levers, with evidence served from the fixtures.
+
+    script: attempt number -> fixture name for a failed attempt, or None for success.
+    Each attempt's evidence gets the settings it was submitted with merged in, the way
+    a real resubmission would show them in the next CR.
+    """
+
+    name = "spark"
+    classify = staticmethod(SPARK.classify)
+    current_value = staticmethod(SPARK.current_value)
+    usage = staticmethod(SPARK.usage)
+
+    def __init__(self, evidence, script, blocked=None):
+        self.evidence, self.script, self.submitted = evidence, script, {}
+        self._blocked = blocked
+
+    def unit_name(self, run):
+        return f"{run.job}-{run.run_key}-t{run.attempt}"
+
+    def submit(self, run, settings):
+        self.submitted[self.unit_name(run)] = dict(settings)
+
+    def find(self, run):
+        name = self.unit_name(run)
+        return name if name in self.submitted else None
+
+    def collect(self, app_name):
+        attempt = int(app_name.rsplit("-t", 1)[1])
+        fixture = self.script[attempt]
+        ev = self.evidence(fixture or "ansi_error")
+        ev.update(app_name=app_name, run_id=app_name, state="FAILED" if fixture else "COMPLETED")
+        cfg = ev["config"]
+        for path, value in self.submitted[app_name].items():
+            kind, _, key = path.partition(".")
+            if kind in ("conf", "env"):
+                cfg[kind][key] = value
+            else:
+                cfg[f"{kind}_{'overhead' if key == 'memoryOverhead' else key}"] = value
+        return ev
+
+    def blocked(self, cfg, path, value):
+        return self._blocked(path, value) if self._blocked else None
+
+    def store_details(self, cur, failure_id, ev):
+        pass
+
+
+@pytest.fixture
+def world(monkeypatch, evidence, ruleset):
+    """Wire core to a FakeLedger and a FixtureJobType; return a function that plays a run."""
+    fake = FakeLedger()
+    monkeypatch.setattr(core, "ledger", fake)
+    monkeypatch.setattr(rules, "load", lambda conn, code: ruleset(code))
+    state = {"ledger": fake}
+
+    def play(job, run_key, script, blocked=None):
+        """Run attempts as a scheduler adapter would until success or a stop.
+
+        Returns:
+            (job type, list of settings each attempt was submitted with, last Decision
+            or None if the run succeeded).
+        """
+        jt = FixtureJobType(evidence, script, blocked)
+        monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+        submitted, decision = [], None
+        for attempt in sorted(script):
+            run = RunIdentity(job, run_key, attempt, scheduler="test")
+            settings = core.overrides_for(run, log=lambda m: None)
+            jt.submit(run, settings)
+            submitted.append(settings)
+            ok = script[attempt] is None
+            core.record_attempt(run, settings, ok, log=lambda m: None)
+            if ok:
+                return jt, submitted, None
+            decision = core.judge(run, log=lambda m: None)
+            if not decision.retry:
+                break
+        return jt, submitted, decision
+    state["play"] = play
+    return state
+
+
+ARROW = "conf.spark.sql.execution.arrow.maxBytesPerBatch"
+
+
+def test_same_lever_moves_one_step_per_attempt(world):
+    """udf_oom_killed as in infra/airflow/README.md: 1g -> 256m -> 64m, then success."""
+    _, submitted, decision = world["play"](
+        "udf_oom_killed", "r1", {1: "udf_oom_killed", 2: "udf_oom_killed", 3: None})
+    assert submitted == [{}, {ARROW: "256m"}, {ARROW: "64m"}]
+    assert decision is None
+
+
+def test_decision_carries_the_one_changed_setting(world):
+    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
+    assert d == core.Decision(True, "retrying with the adjustment", "heap", 1,
+                              {"executor.memory": "1g"})
+
+
+def test_a_second_lever_keeps_the_first(world):
+    """Two different causes in one run: both settings reach the third attempt."""
+    _, submitted, _ = world["play"](
+        "job", "r1", {1: "skew_agg", 2: "jdbc_single_partition", 3: None})
+    assert submitted[1] == {"executor.memory": "1g"}
+    assert submitted[2] == {"executor.memory": "1g", "env.JDBC_NUM_PARTITIONS": "4"}
+
+
+def test_non_retryable_failure_stops_at_once_and_writes_nothing(world):
+    _, submitted, d = world["play"]("ansi_error", "r1", {1: "ansi_error", 2: None})
+    assert (d.retry, d.error_code, d.applied) == (False, "non_resource", None)
+    assert "retryable=false" in d.reason
+    assert submitted == [{}] and world["ledger"].overrides == []
+
+
+def test_stops_at_the_attempt_cap(world):
+    _, submitted, d = world["play"](
+        "skew_agg", "r1", {1: "skew_agg", 2: "skew_agg", 3: "skew_agg", 4: None})
+    assert len(submitted) == 3
+    assert (d.retry, d.reason) == (False, "reached the maximum of 3 attempts")
+
+
+def test_blocked_value_stops_and_is_not_written(world):
+    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None},
+                            blocked=lambda path, value: f"{path}={value} does not fit")
+    assert (d.retry, d.reason) == (False, "executor.memory=1g does not fit")
+    assert world["ledger"].overrides == []
+
+
+def test_override_of_a_run_that_stopped_is_not_applied_to_the_next_run(world):
+    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: "skew_agg", 3: "skew_agg"})
+    assert world["ledger"].overrides, "the stopped run did write overrides"
+    _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: None})
+    assert submitted == [{}]
+
+
+def test_override_of_a_run_that_succeeded_is_applied_to_the_next_run(world):
+    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: None})
+    assert submitted == [{"executor.memory": "1g"}]
+
+
+def test_next_run_steps_on_from_the_verified_value(world):
+    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: "skew_agg", 2: None})
+    assert submitted == [{"executor.memory": "1g"}, {"executor.memory": "1280m"}]
+    _, submitted, _ = world["play"]("skew_agg", "wednesday", {1: None})
+    assert submitted == [{"executor.memory": "1280m"}]
+
+
+def test_overrides_are_kept_per_job(world):
+    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    _, submitted, _ = world["play"]("another_job", "monday", {1: None})
+    assert submitted == [{}]
+
+
+def test_runs_record_what_they_ran_with_and_the_failure_they_respond_to(world):
+    jt, _, _ = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
+    runs = world["ledger"].runs
+    first, second = runs["skew_agg-r1-t1"], runs["skew_agg-r1-t2"]
+    assert (first["state"], first["applied"], first["parent"]) == ("FAILED", None, None)
+    assert (second["state"], second["applied"], second["parent"]) == (
+        "COMPLETED", {"executor.memory": "1g"}, 1)
+    assert second["run"].scheduler == "test" and second["core_hours"] is not None
+
+
+def test_no_job_found_stops(world, monkeypatch, evidence):
+    jt = FixtureJobType(evidence, {})
+    monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+    d = core.judge(RunIdentity("ghost", "r1", 1))
+    assert (d.retry, d.reason) == (False, "no spark job found for ghost-r1-t1")
+
+
+def test_an_unjudged_earlier_attempt_is_picked_up(world, monkeypatch, evidence):
+    """Attempt 1's worker died before judging; attempt 2 stores its failure first."""
+    jt = FixtureJobType(evidence, {1: "skew_agg", 2: None})
+    monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+    jt.submit(RunIdentity("skew_agg", "r1", 1), {})
+    lines = []
+    core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
+    stored = world["ledger"].failures
+    assert [(f["app_name"], f["error_code"], f["run"].attempt) for f in stored] == [
+        ("skew_agg-r1-t1", "heap", 1)]
+    assert any("safety net" in line for line in lines)
+    core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
+    assert len(world["ledger"].failures) == 1

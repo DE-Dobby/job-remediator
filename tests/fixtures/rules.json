@@ -1,0 +1,221 @@
+{
+  "retryable": {
+    "heap": true,
+    "jvm_overhead": true,
+    "python_mem": true,
+    "skew_partition": true,
+    "jdbc_partition": true,
+    "driver": true,
+    "non_resource": false,
+    "unknown": false,
+    "serializer_buffer": true,
+    "broadcast_timeout": true,
+    "disk_space": true,
+    "s3_throttle": true,
+    "shuffle_fetch": true,
+    "executor_lost": true
+  },
+  "rules": [
+    {
+      "rule_id": 1,
+      "error_code": "heap",
+      "condition": null,
+      "target_path": "executor.memory",
+      "direction": "up",
+      "steps": [
+        "512m",
+        "640m",
+        "1g",
+        "1280m",
+        "1536m"
+      ],
+      "step_default": null
+    },
+    {
+      "rule_id": 2,
+      "error_code": "driver",
+      "condition": null,
+      "target_path": "driver.memory",
+      "direction": "up",
+      "steps": [
+        "1g",
+        "1536m",
+        "2g"
+      ],
+      "step_default": null
+    },
+    {
+      "rule_id": 3,
+      "error_code": "python_mem",
+      "condition": "mode:arrow_alloc",
+      "target_path": "conf.spark.sql.execution.arrow.maxBytesPerBatch",
+      "direction": "down",
+      "steps": [
+        "1g",
+        "256m",
+        "64m",
+        "16m"
+      ],
+      "step_default": "64m"
+    },
+    {
+      "rule_id": 4,
+      "error_code": "python_mem",
+      "condition": "conf_set:spark.executor.pyspark.memory",
+      "target_path": "conf.spark.executor.pyspark.memory",
+      "direction": "up",
+      "steps": [
+        "256m",
+        "512m",
+        "1g"
+      ],
+      "step_default": null
+    },
+    {
+      "rule_id": 5,
+      "error_code": "python_mem",
+      "condition": null,
+      "target_path": "conf.spark.sql.execution.arrow.maxBytesPerBatch",
+      "direction": "down",
+      "steps": [
+        "1g",
+        "256m",
+        "64m",
+        "16m"
+      ],
+      "step_default": "64m"
+    },
+    {
+      "rule_id": 6,
+      "error_code": "jdbc_partition",
+      "condition": "env_set:JDBC_NUM_PARTITIONS",
+      "target_path": "env.JDBC_NUM_PARTITIONS",
+      "direction": "up",
+      "steps": [
+        "1",
+        "4",
+        "8",
+        "16"
+      ],
+      "step_default": "1"
+    },
+    {
+      "rule_id": 7,
+      "error_code": "jvm_overhead",
+      "condition": null,
+      "target_path": "executor.memoryOverhead",
+      "direction": "up",
+      "steps": [
+        "384m",
+        "1g",
+        "2g"
+      ],
+      "step_default": null
+    },
+    {
+      "rule_id": 8,
+      "error_code": "skew_partition",
+      "condition": null,
+      "target_path": "conf.spark.sql.shuffle.partitions",
+      "direction": "up",
+      "steps": [
+        "200",
+        "400",
+        "800"
+      ],
+      "step_default": "200"
+    },
+    {
+      "rule_id": 9,
+      "error_code": "serializer_buffer",
+      "condition": null,
+      "target_path": "conf.spark.kryoserializer.buffer.max",
+      "direction": "up",
+      "steps": [
+        "64m",
+        "128m",
+        "256m",
+        "512m"
+      ],
+      "step_default": "64m"
+    },
+    {
+      "rule_id": 10,
+      "error_code": "broadcast_timeout",
+      "condition": null,
+      "target_path": "conf.spark.sql.autoBroadcastJoinThreshold",
+      "direction": "down",
+      "steps": [
+        "10485760",
+        "2097152",
+        "-1"
+      ],
+      "step_default": "10485760"
+    },
+    {
+      "rule_id": 11,
+      "error_code": "broadcast_timeout",
+      "condition": null,
+      "target_path": "conf.spark.sql.broadcastTimeout",
+      "direction": "up",
+      "steps": [
+        "300",
+        "600",
+        "1200"
+      ],
+      "step_default": "300"
+    },
+    {
+      "rule_id": 12,
+      "error_code": "disk_space",
+      "condition": null,
+      "target_path": "conf.spark.sql.shuffle.partitions",
+      "direction": "up",
+      "steps": [
+        "200",
+        "400",
+        "800"
+      ],
+      "step_default": "200"
+    },
+    {
+      "rule_id": 13,
+      "error_code": "s3_throttle",
+      "condition": null,
+      "target_path": "conf.spark.hadoop.fs.s3a.connection.maximum",
+      "direction": "up",
+      "steps": [
+        "500",
+        "1000",
+        "2000"
+      ],
+      "step_default": "500"
+    },
+    {
+      "rule_id": 14,
+      "error_code": "shuffle_fetch",
+      "condition": null,
+      "target_path": "conf.spark.shuffle.io.maxRetries",
+      "direction": "up",
+      "steps": [
+        "3",
+        "6",
+        "10"
+      ],
+      "step_default": "3"
+    },
+    {
+      "rule_id": 15,
+      "error_code": "executor_lost",
+      "condition": null,
+      "target_path": "conf.spark.network.timeout",
+      "direction": "up",
+      "steps": [
+        "120s",
+        "300s",
+        "600s"
+      ],
+      "step_default": "120s"
+    }
+  ]
+}

@@ -8,7 +8,7 @@ KUBECTL := kubectl --context $(CTX)
 HADOOP_AWS_URL := https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.4.2/hadoop-aws-3.4.2.jar
 AWS_BUNDLE_URL := https://repo1.maven.org/maven2/software/amazon/awssdk/bundle/2.29.52/bundle-2.29.52.jar
 
-.PHONY: help up down cluster jars secrets infra ops-db operator image data job classify reclassify failures status \
+.PHONY: help up down cluster jars secrets infra ops-db operator image data job classify reclassify failures status test \
         airflow-up airflow-down airflow-status
 
 help:
@@ -95,6 +95,9 @@ classify: ## collect, classify and store failures: make classify [APP=<app-name>
 
 reclassify: ## re-classify stored raw and print differences (regression check). APPLY=1 writes them back
 	.venv/bin/python -m remediator.cli reclassify $(if $(APPLY),--apply,)
+
+test: ## run the unit tests (no cluster or database needed)
+	.venv/bin/python -m pytest
 
 failures: ## list stored failures and their suggestions
 	@set -a; source .env; set +a; \
