@@ -88,8 +88,12 @@
       }
     ],
     "error_classes": [],
-    "error_class": "java.lang.NoSuchMethodException",
-    "error_text": "Cannot find method: register",
+    "error_class": "org.apache.iceberg.exceptions.CommitFailedException",
+    "error_text": "Cannot commit repro.orders: metadata location file:/wh/iceberg/repro/orders/metadata/00000-04c306b8-970c-4844-bc7c-0a89f818bc7e.metadata.json has changed from file:/wh/iceberg/repro/orders/metadata/00001-0d84d20f-c355-46a8-8de9-49491f742547.metadata.json",
+    "failing_exception": {
+      "class": "org.apache.iceberg.exceptions.CommitFailedException",
+      "message": "Cannot commit repro.orders: metadata location file:/wh/iceberg/repro/orders/metadata/00000-04c306b8-970c-4844-bc7c-0a89f818bc7e.metadata.json has changed from file:/wh/iceberg/repro/orders/metadata/00001-0d84d20f-c355-46a8-8de9-49491f742547.metadata.json"
+    },
     "python_exc": {
       "class": "py4j.protocol.Py4JJavaError",
       "message": "An error occurred while calling o68.overwritePartitions."
@@ -110,7 +114,7 @@
     "exit52": false,
     "non_resource_class": null,
     "non_resource_exception": null,
-    "first_error": "java.lang.NoSuchMethodException: Cannot find method: register",
+    "first_error": "org.apache.iceberg.exceptions.CommitFailedException: Cannot commit repro.orders: metadata location file:/wh/iceberg/repro/orders/metadata/00000-04c306b8-970c-4844-bc7c-0a89f818bc7e.metadata.json has changed from file:/wh/iceberg/repro/orders/metadata/00001-0d84d20f-c355-46a8-8de9-49491f742547.metadata.json",
     "excerpt": "WARNING: Using incubator modules: jdk.incubator.vector\n26/12/09 05:34:00 WARN NativeCodeLoader: Unable to load native-hadoop library for your platform... using builtin-java classes where applicable\n26/12/09 05:34:02 WARN CreateTableExec: Table repro.orders was created concurrently. Ignoring.\n26/12/09 05:34:04 INFO FormatModelRegistry: Unable to call register for (org.apache.iceberg.flink.data.FlinkFormatModels). Check for missing jars on the classpath: java.lang.NoSuchMethodException: Cannot find method: register\npy4j.protocol.Py4JJavaError: An error occurred while calling o68.overwritePartitions.\n: org.apache.iceberg.exceptions.CommitFailedException: Cannot commit repro.orders: metadata location file:/wh/iceberg/repro/orders/metadata/00000-04c306b8-970c-4844-bc7c-0a89f818bc7e.metadata.json has changed from file:/wh/iceberg/repro/orders/metadata/00001-0d84d20f-c355-46a8-8de9-49491f742547.metadata.json\n\tat org.apache.spark.sql.execution.QueryExecution$.withInternalError(QueryExecution.scala:717)\n\tSuppressed: org.apache.spark.util.Utils$OriginalTryStackTraceException: Full stacktrace of original doTryWithCallerStacktrace caller\n\t\tat org.apache.spark.sql.execution.QueryExecution$.withInternalError(QueryExecution.scala:717)"
   },
   "history": {

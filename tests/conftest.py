@@ -11,7 +11,8 @@ tests/fixtures/<type>.json  the same shape for the failure types detected by nam
 tests/fixtures/iceberg_commit_conflict.json
                             one writer of faults/jobs/iceberg_commit_conflict.py that lost
                             its commit. The `log` part is collector.parse_log() over a
-                            real driver log: three writers were run at once with
+                            real driver log (iceberg_commit_conflict.driver.log, kept
+                            next to it): three writers were run at once with
                             spark-submit (Spark 4.1.4, Iceberg 1.12.0, JDBC catalog on a
                             Postgres) in Docker, not on the cluster, so the paths in the
                             message are file: paths. The CR, pod and config parts are

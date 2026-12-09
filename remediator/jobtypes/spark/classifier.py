@@ -76,6 +76,24 @@ def _skewed_stage(stages: list[dict]) -> dict | None:
     return None
 
 
+def _error_content(log: dict) -> tuple[str | None, str | None]:
+    """Return the error class and text to record for a failure.
+
+    They are the collector's, except for a log parsed before the collector looked for
+    the exception the driver died with: there py4j's wrapper ("An error occurred while
+    calling o71.append.") may have been taken as the error. It carries no content; the
+    Java exception it wraps is the next one in the log.
+    """
+    cls, text = log.get("error_class"), log.get("error_text")
+    if cls and cls.endswith("Py4JJavaError") and "failing_exception" not in log:
+        excs = log.get("exceptions") or []
+        at = next((i for i in range(len(excs) - 1, -1, -1)
+                   if excs[i]["class"].endswith("Py4JJavaError")), None)
+        if at is not None and at + 1 < len(excs):
+            return excs[at + 1]["class"], excs[at + 1]["message"]
+    return cls, text
+
+
 def classify(ev: dict) -> dict:
     """Classify collected signals. The first matching branch wins.
 
@@ -95,12 +113,13 @@ def classify(ev: dict) -> dict:
     jvm_oom = exec_jvm_oom or log["jvm_oom"]
     # The error content is the first evidence line, so it survives a wrong branch.
     why: list[str] = []
-    if log.get("error_class"):
-        why.append(f"{log['error_class']}: {(log.get('error_text') or '')[:200]}")
+    error_class, error_text = _error_content(log)
+    if error_class:
+        why.append(f"{error_class}: {(error_text or '')[:200]}")
 
     def out(code: str, mode: str | None) -> dict:
         return {"error_code": code, "failure_mode": mode, "evidence": why,
-                "error_class": log.get("error_class"), "error_text": log.get("error_text")}
+                "error_class": error_class, "error_text": error_text}
 
     # 1) RLIMIT_AS hit first. The process survives and only raises.
     if log["python_memory_error"]:

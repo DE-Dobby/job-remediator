@@ -30,6 +30,8 @@ JSON_CLASS_RE = re.compile(r'"errorClass":\s*"([^"]+)"')
 EXC_RE = re.compile(r"((?:[a-z][\w]*\.)+[A-Z]\w*(?:Exception|Error|Throwable)): ([^\n\\\"]{1,400})")
 # A PythonException message stops at 'Traceback ...'. The real exception is the last
 # traceback line, `<module.path.>Name: message` (e.g. numpy ..._ArrayMemoryError).
+# py4j's wrapper around the Java exception a PySpark call died with
+PY4J_RE = re.compile(r"^\s{0,4}(?:[\w.]+\.)?Py4JJavaError: ")
 PY_EXC_RE = re.compile(r"^\s{0,4}((?:[\w.]+\.)?_?\w*(?:Error|Exception))(?::\s*(.*))?$")
 # Logged as consequences, not causes
 ERROR_CLASS_IGNORE = ("INTERNAL_ERROR",)
@@ -130,6 +132,36 @@ def python_exception(lines: list[str]) -> dict:
     return out
 
 
+def failing_exception(lines: list[str]) -> dict:
+    """Return the exception that ended the driver, or {} if the log does not show one.
+
+    A log holds many exceptions that failed nothing: a library probing for an optional
+    class at INFO, a task retried, a commit retried. The one that ended the job is the
+    one the driver process died with:
+
+        PySpark   the last `...Py4JJavaError: An error occurred while calling ...`; the
+                  wrapper says nothing, the Java exception is on the next line (`: cls: msg`)
+        JVM       the last `Exception in thread "main" cls: msg`
+
+    Args:
+        lines: driver log lines.
+
+    Returns:
+        {"class": ..., "message": ...}, or {}.
+    """
+    out: dict = {}
+    for i, line in enumerate(lines):
+        if PY4J_RE.match(line) and i + 1 < len(lines) and lines[i + 1].startswith(": "):
+            m = EXC_RE.search(lines[i + 1])
+        elif line.startswith('Exception in thread "main" '):
+            m = EXC_RE.search(line)
+        else:
+            continue
+        if m:
+            out = {"class": m.group(1), "message": m.group(2).strip()[:300]}
+    return out
+
+
 def log_signals(driver_pod: str) -> dict:
     """Read a driver pod's log and extract its error content. See parse_log()."""
     return parse_log(kubectl("-n", NAMESPACE, "logs", driver_pod, f"--tail={LOG_TAIL}"))
@@ -176,11 +208,16 @@ def parse_log(log: str) -> dict:
     def in_class(*needles: str) -> bool:
         return any(n in e["class"] for n in needles for e in exceptions)
 
-    # The first exception may be a consequence ('SparkContext was shut down' is
+    def generic(e: dict) -> bool:
+        return any(g in e["message"] for g in GENERIC_MSGS)
+
+    # The exception the driver died with, when the log shows it and it says something.
+    # Otherwise the first one that is not a consequence ('SparkContext was shut down' is
     # logged before the executor OOM that caused it).
-    primary = next((e for e in exceptions
-                    if not any(g in e["message"] for g in GENERIC_MSGS)),
-                   exceptions[0] if exceptions else {})
+    failing = failing_exception(lines)
+    primary = (failing if failing and not generic(failing)
+               else next((e for e in exceptions if not generic(e)),
+                         exceptions[0] if exceptions else {}))
     py_exc = python_exception(lines)
     return {
         "exceptions": exceptions,
@@ -193,6 +230,8 @@ def parse_log(log: str) -> dict:
         "error_text": (py_exc.get("message") if py_exc and primary.get("class", "")
                        .endswith("PythonException")
                        else primary.get("message")),
+        # What the driver process died with ({} if the log does not show it)
+        "failing_exception": failing,
         # --- derived from the content above ---
         "python_exc": py_exc,
         # An exception name ending in MemoryError means Python ran out of memory
