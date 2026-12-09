@@ -61,8 +61,8 @@ the failures waiting for a human are one query: `WHERE decision = 'escalate'`
 
 ### What is recorded around a decision
 
-The first version of [docs/ontology.md](docs/ontology.md) (its section 8) is built. The
-rules still decide exactly as above; this adds what a later judge needs:
+The first version of [docs/ontology.md](docs/ontology.md) (section 8) is built. The rules
+still decide exactly as above; this records what a later judge needs:
 
 - **Identity.** A job is (scheduler deployment, DAG, task), not its name; a run adds the
   DAG run id and map index; a failure is keyed by the SparkApplication's uid. An attempt
@@ -79,16 +79,16 @@ rules still decide exactly as above; this adds what a later judge needs:
   that is not listed is `unknown`).
 - **`commit_conflict` grouping.** If other jobs that write the same declared target
   failed with a commit conflict in the 10 minutes before, the failures are put in one
-  *suspected* incident with a confidence, and only the first one logs an alert
+  *suspected* incident with a confidence, and only one alert is logged for the group
   (`Decision.incident_id`, `Decision.alert`). The group never changes a decision.
-- **Jev in shadow mode.** For each failure the candidates are the rule's answer and, for
-  an as-is re-run, one delay the rule allows (`remediation_rules.allowed_delays`). Jev
-  scores each eligible one ("will the next attempt complete?"); the score is stored with
-  the model, prompt and policy version and is read by nothing. It is on only when
-  `JEV_API_KEY` is set in the worker's environment (never read from `.env`). What is
-  sent is built from an allow-list: error type, signal keys from a fixed vocabulary,
-  counts and the candidate's own knob. No log text, no configuration value, no job,
-  table, pod or host name. A slow, failing or malformed answer is stored as such.
+- **Jev in shadow mode.** The candidates are the rule's answer and, for an as-is re-run,
+  one delay the rule allows (`remediation_rules.allowed_delays`). Jev scores each
+  eligible one ("will the next attempt complete?"); the score is stored with the model,
+  prompt and policy version and nothing reads it. It is on only when `JEV_API_KEY` is
+  set in the worker's environment (never read from `.env`). What is sent comes from an
+  allow-list: error type, signal keys from a fixed vocabulary, counts and the
+  candidate's own knob; no log text, configuration value or name of a job, table, pod
+  or host. A slow, failing or malformed answer is stored as such.
 
 ### Three parts
 
@@ -120,10 +120,11 @@ in `error_types` and `remediation_rules`.
 ## What it handles
 
 Memory and shuffle-shape failures, told apart by weighing exit codes, the failed stage's
-shape and the SQL plan. Six reproduction jobs in [`faults/`](faults/) cover
+shape and the SQL plan. Six of the nine reproduction jobs in [`faults/`](faults/) cover
 `python_mem` (two modes), `driver`, `jdbc_partition`, `skew_partition` and
 `non_resource`; `heap` and `jvm_overhead` are the other outcomes of the same two
-branches (exit 52, exit 137) and have no job of their own.
+branches (exit 52, exit 137) and have no job of their own. The other three jobs are the
+writers that [reproduce a commit conflict](#reproducing-a-commit-conflict).
 
 | Error type | Evidence | Action |
 |---|---|---|
@@ -135,10 +136,11 @@ branches (exit 52, exit 137) and have no job of their own.
 | `heap` | executor exit 52, OutOfMemoryError | `adjust` `executor.memory` ↑ |
 | `non_resource` | ANSI error class, `AnalysisException`, … | `escalate` |
 
-Detected by name only, **not reproduced on a cluster**. The evidence is an exception
-class, a Spark error condition or a Kubernetes pod status field; each name's source is
-cited next to the type in [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql). They
-are tested after every memory branch, in this order:
+Detected by name only, **not reproduced on a cluster** (`commit_conflict` was reproduced
+outside it, see below). The evidence is an exception class, a Spark error condition or a
+Kubernetes pod status field; each name's source is cited next to the type in
+[`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql). They are tested after every
+memory branch, in this order:
 
 | Error type | Evidence | Action |
 |---|---|---|
@@ -193,21 +195,22 @@ Trigger one of the failure-reproduction DAGs:
 ```
 
 Full Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). `make help` lists
-every target.
+every target. The cluster context, History Server URL and ops database address default
+to the local stack; to point elsewhere, set the `REMEDIATOR_*` variables listed in
+[`.env.example`](.env.example).
 
 ### Reproducing a commit conflict
 
 `commit_conflict_a`, `_b` and `_c` are one job
 ([`faults/jobs/iceberg_commit_conflict.py`](faults/jobs/iceberg_commit_conflict.py)) run as
 three writers of one Iceberg table, `lake.repro.orders`. Each replaces the same partition
-again and again for three minutes; the table has `commit.retry.num-retries=0`, so a writer
-whose commit lost to another fails with `CommitFailedException`. The catalog is Iceberg's
-JDBC catalog in the `ops` Postgres database, the files are on MinIO
-(`s3a://landing/iceberg`). The three share a declared write target
-(`config/job_outputs.yaml`), which is what groups their failures into one incident.
+repeatedly for three minutes. The table has `commit.retry.num-retries=0`, so a writer
+whose commit lost fails with `CommitFailedException`. The catalog is Iceberg's JDBC
+catalog in the `ops` Postgres database; the files are on MinIO. The three declare the
+same write target (`config/job_outputs.yaml`), which is what groups their failures.
 
 ```sh
-make image              # once: the image now carries the Iceberg runtime
+make image              # once: the image carries the Iceberg runtime
 make ops-db             # once: migration 05
 make outputs            # load the declared write targets
 . infra/airflow/env.sh
@@ -216,19 +219,15 @@ make failures           # commit_conflict rows, decision retry
 ```
 
 Trigger the three together: a writer that runs alone never conflicts and completes. Two
-are expected to fail and be re-run, the third to complete. The incident is in the
-`incident` and `incident_member` tables, and the second failure's task log has the one
-`ALERT incident ...` line.
+are expected to fail and be re-run, the third to complete. The group is in the
+`incident` and `incident_member` tables, and one task log has the `ALERT incident ...`
+line.
 
-**Not run on the cluster.** The job was run outside it, three writers at once with
-`spark-submit` in Docker (Spark 4.1.4, Iceberg 1.12.0, JDBC catalog on a Postgres, files
-on local disk): two failed with `CommitFailedException` on their first commit, one
-completed. The test fixture's log is from that run. The image build, the s3a warehouse,
-the DAGs and the grouping against the live ledger have not been run.
-
-The cluster context, History Server URL and ops database address default to the local
-stack. To point elsewhere, set the `REMEDIATOR_*` variables listed in
-[`.env.example`](.env.example).
+**Not run on the cluster.** Three writers were run at once with `spark-submit` in Docker
+(Spark 4.1.4, Iceberg 1.12.0, JDBC catalog on a Postgres, files on local disk): two
+failed with `CommitFailedException` on their first commit, one completed. The test
+fixture's log is from that run. The image build, the s3a warehouse, the DAGs and the
+grouping against the live ledger have not been run.
 
 ## Tests
 
@@ -239,12 +238,17 @@ make test
 The tests need no cluster, no database and no network. They classify stored evidence
 (JSON fixtures in the collector's output shape), check the rule and stop logic, and play
 whole runs through the core on an in-memory ledger: identity, repeated judgments,
-outcomes, grouping and shadow scoring with a fake Jev, including that no raw text leaves. Six fixtures are from the failure-reproduction jobs. The fourteen for the
-types detected by name are not cluster captures: they are the collector's output over
-hand-written pod objects and driver-log text that follows the cited source's message
-format. The SQL itself (migrations, the decision transaction, the grouping query) is
-tested only when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py`
-and `tests/test_flow_db.py`).
+outcomes, grouping, and shadow scoring with a fake Jev, including that no raw text
+leaves.
+
+Fixtures: six are cluster captures, one per original reproduction job. Fourteen, for the
+types detected by name, are the collector's output over hand-written pod objects and
+driver-log text in the cited source's message format. One is the commit-conflict writer:
+its log is the real driver log of the Docker run, the rest of it is hand-built.
+
+The SQL itself (migrations, the decision transaction, the grouping query) is tested only
+when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
+`tests/test_flow_db.py`).
 
 ## Roadmap
 
@@ -270,9 +274,15 @@ and `tests/test_flow_db.py`).
         completed task) into types such as `hang_no_executors` or `hang_stuck_stage`
       - rules then decide as for any other type; the adapter must delete the still-running
         job before a re-run, which it does not do today
-- [ ] Hand failures no rule matches to an AI agent, suggest-only at first
-- [ ] Build a knowledge graph of failures, causes, fixes and outcomes
-      (design draft: [`docs/ontology.md`](docs/ontology.md))
+- [x] First version of the knowledge graph ([`docs/ontology.md`](docs/ontology.md),
+      section 8), as tables in the ledger: job, run and attempt identity, one immutable
+      decision per failure with its outcome, declared write targets, `commit_conflict`
+      grouping into incidents, and Jev scoring candidates in shadow mode
+- [ ] Next for the graph: run it on the cluster and against the live Jev API, collect
+      outcomes and human labels, then set thresholds from them and open `suggest` mode
+      for one error type. Later: lineage read from the jobs instead of declared by hand,
+      upstream and infrastructure incidents, `auto` mode
+- [ ] Hand failures no rule matches (`unknown`) to a model, suggest-only at first
 
 ## Limitations
 
@@ -284,34 +294,37 @@ and `tests/test_flow_db.py`).
 - The node-capacity check covers executor memory only, not the driver.
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
-- Tested end to end only against the six failure-reproduction jobs in [`faults/`](faults/).
-  The types detected by name (see [What it handles](#what-it-handles)) were never
-  produced on a cluster: the names are from source and documentation, the fixtures are
-  hand-written, and the delays and retry caps are starting values, not measured ones.
-- Detection by name looks at the whole driver log, not at what ended the job. An
-  exception that Spark or Iceberg logged and then recovered from (a commit retried
-  internally, a class probed and not found) can label a failure that had another cause.
-  Memory signals and deterministic causes are tested first to limit this.
+- Tested end to end on the cluster only with the six original reproduction jobs in
+  [`faults/`](faults/). The three commit-conflict writers ran only outside it. The types
+  detected by name (see [What it handles](#what-it-handles)) were never produced on a
+  cluster: the names are from source and documentation, the fixtures are hand-written,
+  and the delays and retry caps are starting values, not measured ones.
+- The error type of a failure detected by name is still chosen from every exception in
+  the driver log, not only the one that ended the job. An exception that was logged and
+  then recovered from (a commit retried internally, a class probed and not found) can
+  label a failure that had another cause; memory signals and deterministic causes are
+  tested first to limit this. The recorded `error_class` and `error_text` are the
+  exception the driver died with, where the log shows one (the Java exception under
+  py4j's wrapper, or `Exception in thread "main"`); otherwise the first exception that
+  is not a known consequence.
 - `retry` and `retry_after` re-run the whole job. Whether that is safe after a partial
-  write is the job's own idempotency. It can now be declared per job
-  (`config/job_outputs.yaml`), but the rules do not check it: it only gates the
-  alternative candidates a model is asked about.
+  write can be declared per job (`config/job_outputs.yaml`), but the rules do not check
+  it: it only gates the alternative candidate a model is asked about.
 - Jev only scores, in shadow mode. No threshold is set, nothing it says is acted on, and
   its scores have not been compared with outcomes: that it can judge failures at all is
-  untested. Shadow scoring was exercised with a fake client only, never against the
-  live API. Each failure waits for up to two Jev calls (`REMEDIATOR_JEV_TIMEOUT_S`,
-  default 3s each) before the retry decision is returned.
-- Grouping is for `commit_conflict` only and only between jobs whose write targets were
-  declared by hand; nothing reads lineage. The 10-minute window, the confidence
-  (1 − 1/members) and the 120s alternative delay are placeholders. The "alert" is a log
-  line; where it should go is not decided.
+  untested. It was exercised with a fake client only, never against the live API. A
+  failure waits for up to two Jev calls (`REMEDIATOR_JEV_TIMEOUT_S`, default 3s each)
+  before the retry decision is returned.
+- Grouping is for `commit_conflict` only, between jobs whose write targets were declared
+  by hand; nothing reads lineage. The 10-minute window, the confidence (1 − 1/members)
+  and the 120s alternative delay are placeholders. The "alert" is a log line; where it
+  should go is not decided.
 - Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
-  output check, and the observation window (6h) is a placeholder. Airflow try numbers
-  are assumed to keep counting after a clear (`generation` stays 0).
+  output check, and the 6h observation window is a placeholder. Airflow try numbers are
+  assumed to keep counting after a clear (`generation` stays 0).
 - Migration 05 stops writing `runs` (`attempt` replaces it) and no longer applies
   overrides stored before it: they are keyed by job name, which does not say which job.
-- The Jev context, the candidates and the structured signals have no retention job yet;
-  raw evidence is kept as before.
+- Nothing expires the stored Jev contexts, candidates, signals or raw evidence.
 - Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,
   which is also the Airflow task's `retries + 1`). A `retry_after` delay postpones an
   attempt; it does not add one.
@@ -338,9 +351,9 @@ remediator/
                   signatures by name), signals (fixed vocabulary), capacity check
   adapters/       scheduler adapters; airflow.py, airflow_spark.py
 config/         declared write targets of jobs
-docs/           ontology.md: the design this is the first version of
+docs/           ontology.md: the design; its first version is what is built
 dags/           Airflow DAGs — one per job
-tests/          unit tests and JSON fixtures
+tests/          unit tests and fixtures
 infra/          cluster, manifests, SQL schema, migrations and seed, Airflow setup
 images/spark/   Spark image
 faults/         failure-reproduction jobs and their settings
