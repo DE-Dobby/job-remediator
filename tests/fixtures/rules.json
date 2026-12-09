@@ -26,7 +26,10 @@
     "image_pull": false,
     "pod_unschedulable": false,
     "quota_exceeded": true,
-    "pod_evicted": true
+    "pod_evicted": true,
+    "maintenance_guard": false,
+    "ingest_protection": true,
+    "scheduler_api_unreachable": true
   },
   "rules": [
     {
@@ -535,6 +538,48 @@
       "max_retries": null,
       "allowed_delays": null,
       "jitter_s": null
+    },
+    {
+      "rule_id": 32,
+      "error_code": "maintenance_guard",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null
+    },
+    {
+      "rule_id": 33,
+      "error_code": "ingest_protection",
+      "condition": null,
+      "action": "retry_after",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": 900,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null
+    },
+    {
+      "rule_id": 34,
+      "error_code": "scheduler_api_unreachable",
+      "condition": null,
+      "action": "retry_after",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": 600,
+      "max_retries": 1,
+      "allowed_delays": null,
+      "jitter_s": null
     }
   ],
   "provenance": {
@@ -564,6 +609,9 @@
     "image_pull": "by_name",
     "pod_unschedulable": "by_name",
     "quota_exceeded": "by_name",
-    "pod_evicted": "by_name"
+    "pod_evicted": "by_name",
+    "maintenance_guard": "by_name",
+    "ingest_protection": "by_name",
+    "scheduler_api_unreachable": "by_name"
   }
 }

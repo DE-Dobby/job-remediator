@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS signals (
   key        text   NOT NULL,            -- e.g. exit_code=137, exception=CommitFailedException
   kind       text   NOT NULL,
   value      text,
-  source     text   NOT NULL,            -- cr | pod | log | history
+  source     text   NOT NULL,            -- cr | pod | log | history | task_log
   PRIMARY KEY (failure_id, key)
 );
 CREATE INDEX IF NOT EXISTS signals_key_idx ON signals (key);

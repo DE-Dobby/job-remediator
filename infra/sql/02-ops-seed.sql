@@ -269,6 +269,39 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('pod_evicted',          1, 'retry',       NULL, NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;
 
+-- Failures an Airflow task log shows about the task itself (the airflow_log collector).
+-- The first and the last were read in production task logs; ingest_protection is known
+-- from the job's exit code contract only, no log of it has been seen.
+INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
+  -- A table maintenance task (orphan file removal): the dry run found more candidates
+  -- than the task's cap and the task raised its own error asking for a manual check. Both
+  -- attempts of the run found the same number: the files do not go away by waiting.
+  ('maintenance_guard',         'the job''s own safety guard refused to go on',
+   'the task failed with its guard''s message (candidates found > cap) while every spark-submit exited rc=0',
+   false),
+  -- The same job's driver: exit code 3 when it stops because the ingest
+  -- it must not disturb is not idle. Nothing was changed; the ingest becomes idle again.
+  ('ingest_protection',         'stopped to protect a running ingest',
+   'spark-submit exited rc=3',
+   true),
+  -- Airflow task SDK: "Could not reach the Execution API server" (connection refused)
+  -- before the task body ran. Nothing was submitted, so a re-run repeats nothing.
+  ('scheduler_api_unreachable', 'the task runner could not reach the scheduler',
+   'the task log ends with the task runner''s "Could not reach the Execution API server" and the task body never ran',
+   true)
+ON CONFLICT (error_code) DO NOTHING;
+
+-- delay_s values are starting values, not measured ones.
+INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
+  -- A re-run runs the same dry run (about five minutes of Spark) to refuse again.
+  ('maintenance_guard',         1, 'escalate',    NULL, NULL),
+  -- The task already waited for the ingest before it gave up; wait longer than that.
+  ('ingest_protection',         1, 'retry_after', 900,  NULL),
+  -- Once: the one case on record was still down an hour later, so a second wait is
+  -- not likely to help either.
+  ('scheduler_api_unreachable', 1, 'retry_after', 600,  1)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
 -- The types whose rule was checked on a reproduction job (faults/jobs). Every other
 -- type is known by name only, from the cited source.
 UPDATE error_types SET provenance = 'reproduced'

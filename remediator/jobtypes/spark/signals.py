@@ -34,6 +34,9 @@ PLAN_OPS = ("Exchange", "HashAggregate", "SortAggregate", "ObjectHashAggregate",
             "SortMergeJoin", "BroadcastHashJoin", "ShuffledHashJoin", "BroadcastExchange",
             "BroadcastNestedLoopJoin", "Window", "MapInPandas", "ArrowEvalPython",
             "BatchEvalPython", "FlatMapGroupsInPandas", "PythonUDTF")
+# What a task log says about the task itself (airflow_log.task_signals).
+TASK_EXIT_CODES = (0, 1, 2, 3, 4)
+
 # Exception names from the signature table: a needle that is a class name, not a phrase.
 _CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 EXCEPTIONS = tuple(dict.fromkeys(
@@ -91,6 +94,15 @@ def extract(ev: dict) -> list[tuple[str, str, str | None, str]]:
     for cond in log.get("error_classes") or []:
         if isinstance(cond, str) and _CONDITION.match(cond):
             add(f"error_condition={cond}", "error_condition", cond, "log")
+
+    task = ev.get("task") or {}
+    if task.get("not_started"):
+        add("task.not_started", "task_state", source="task_log")
+    for sub in task.get("submits") or []:
+        if sub.get("rc") in TASK_EXIT_CODES:
+            add(f"submit.exit_code={sub['rc']}", "exit_code", sub["rc"], "task_log")
+    if classifier.CANDIDATE_CAP_RE.search(task.get("message") or ""):
+        add("task.guard=candidate_cap", "task_state", "candidate_cap", "task_log")
 
     hist = ev.get("history") or {}
     for op in hist.get("sql_ops") or []:

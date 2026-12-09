@@ -424,6 +424,23 @@ def history_signals(app_id: str) -> dict:
             "sql_has_python": any(any(p in op for p in PYTHON_OPS) for op in sql_ops)}
 
 
+def find(prefix: str) -> str | None:
+    """Return the most recent SparkApplication whose name starts with the attempt's prefix."""
+    data = kubectl_json("-n", NAMESPACE, "get", "sparkapplications")
+    cands = [i for i in data.get("items", []) if i["metadata"]["name"].startswith(prefix)]
+    if not cands:
+        return None
+    cands.sort(key=lambda i: i["metadata"].get("creationTimestamp", ""))
+    return cands[-1]["metadata"]["name"]
+
+
+def failed_units() -> list[str]:
+    """Return the names of every SparkApplication currently in state FAILED."""
+    data = kubectl_json("-n", NAMESPACE, "get", "sparkapplications")
+    return [i["metadata"]["name"] for i in data.get("items", [])
+            if (i.get("status", {}).get("applicationState", {}) or {}).get("state") == "FAILED"]
+
+
 def _elapsed(start: str | None, end: str | None) -> float | None:
     """Return elapsed seconds between two CR timestamps, or None if either is missing."""
     if not start or not end:

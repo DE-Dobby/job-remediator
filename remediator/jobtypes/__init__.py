@@ -5,7 +5,8 @@ know what a SparkApplication, an executor or a History Server is. A job type sup
 that: where the failed job's record is, how to read its evidence, how to classify it,
 and how to read a setting out of its configuration.
 
-Spark on Kubernetes is the only job type today. To add one (a plain Kubernetes pod, a
+Spark is the only job type today; it reads its evidence from Kubernetes or from an
+Airflow task log (jobtypes/spark). To add one (a plain Kubernetes pod, a
 SQL engine), implement JobType and register it; its error codes and levers go into
 error_types and remediation_rules like Spark's.
 """

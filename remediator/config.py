@@ -1,6 +1,10 @@
 """Settings. Each one is read from the environment, then from .env, then falls back to
 the value the local k3d stack uses.
 
+    REMEDIATOR_SPARK_COLLECTOR   where a Spark failure's evidence is read: 'kubernetes'
+                              (SparkApplication, pods, History Server) or 'airflow_log'
+                              (the Airflow task log of a spark-submit run in a task)
+    REMEDIATOR_AIRFLOW_LOG_DIR   Airflow's task log directory, for the airflow_log collector
     REMEDIATOR_KUBE_CONTEXT   kubectl context; empty means kubectl's own default
     REMEDIATOR_NAMESPACE      namespace the jobs run in
     REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
@@ -49,6 +53,8 @@ def get(name: str, default: str | None = None) -> str | None:
     return _dotenv().get(name, default)
 
 
+SPARK_COLLECTOR = get("REMEDIATOR_SPARK_COLLECTOR", "kubernetes")
+AIRFLOW_LOG_DIR = get("REMEDIATOR_AIRFLOW_LOG_DIR", "")
 KUBE_CONTEXT = get("REMEDIATOR_KUBE_CONTEXT", "k3d-spark-ar")
 NAMESPACE = get("REMEDIATOR_NAMESPACE", "spark")
 HISTORY_URL = get("REMEDIATOR_HISTORY_URL", "http://localhost:18080/api/v1").rstrip("/")

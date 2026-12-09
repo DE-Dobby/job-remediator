@@ -11,6 +11,8 @@ error condition listed in patterns.py. Those were not reproduced on a cluster.
 """
 from __future__ import annotations
 
+import re
+
 from remediator.jobtypes.spark import patterns
 
 SKEW_RATIO = 5          # heaviest partition / median of the others, at or above: skew
@@ -24,6 +26,41 @@ IMAGE_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrIma
 # DisruptionTarget condition reasons (Kubernetes "Pod disruption conditions")
 DISRUPTIONS = ("PreemptionByScheduler", "TerminationByKubelet", "EvictionByEvictionAPI",
                "DeletionByTaintManager")
+
+
+# A maintenance task's own guard: more candidates to delete than its cap allows, so it
+# refuses and asks for a human. The phrase is the one the production maintenance job
+# raises ("고아 후보 <found>개 > <cap> -> 수동 확인 필요"); the numbers are (found, cap).
+CANDIDATE_CAP_RE = re.compile(r"후보 (\d+)개 > (\d+)")
+# spark-submit exit code of a driver that stopped itself to protect a running ingest
+# (that job's driver: 0 ok, 2 a statement failed, 3 stopped for the ingest, 4 bad plan)
+RC_INGEST_PROTECTION = 3
+
+
+def _task_failure(task: dict, why: list[str]) -> tuple[str, str] | None:
+    """Return (error_code, failure_mode) when the scheduler task itself says why it
+    ended, or None. Only evidence from a task log has a `task` (airflow_log.py).
+
+    These come before every Spark branch: in each of them Spark either did not run or
+    was not what failed, so nothing in the driver output can outweigh them.
+    """
+    if task.get("not_started"):
+        why.append("the task runner could not reach the scheduler's API: the task body "
+                   "never ran, nothing was submitted")
+        return "scheduler_api_unreachable", "execution_api"
+    rc = task.get("rc")
+    if rc == RC_INGEST_PROTECTION:
+        why.append("spark-submit exited rc=3: the driver stopped itself to protect the "
+                   "running ingest")
+        return "ingest_protection", "submit_rc3"
+    cap = CANDIDATE_CAP_RE.search(task.get("message") or "")
+    if cap and rc is None:
+        why.append(f"the task's own guard refused: {cap.group(1)} candidates, cap "
+                   f"{cap.group(2)}; every spark-submit exited rc=0")
+        return "maintenance_guard", "candidate_cap"
+    if rc is not None:
+        why.append(f"spark-submit exited rc={rc}")
+    return None
 
 
 def _evicted(pod: dict) -> bool:
@@ -174,12 +211,23 @@ def classify(ev: dict) -> dict:
     # The error content is the first evidence line, so it survives a wrong branch.
     why: list[str] = []
     error_class, error_text = _error_content(log)
-    if error_class:
-        why.append(f"{error_class}: {(error_text or '')[:200]}")
+    task = ev.get("task") or {}
+    if not error_class and task.get("message"):
+        # The driver output shows no exception: the task's own is the error content.
+        # A task runner's error has a message and no class.
+        error_class, error_text = task.get("exception"), task["message"]
+    if error_class or error_text:
+        why.append(f"{error_class or 'error'}: {(error_text or '')[:200]}")
 
     def out(code: str, mode: str | None) -> dict:
         return {"error_code": code, "failure_mode": mode, "evidence": why,
                 "error_class": error_class, "error_text": error_text}
+
+    # 0) The scheduler task says why it ended (evidence from a task log only).
+    if task:
+        hit = _task_failure(task, why)
+        if hit:
+            return out(*hit)
 
     # 1) RLIMIT_AS hit first. The process survives and only raises.
     if log["python_memory_error"]:

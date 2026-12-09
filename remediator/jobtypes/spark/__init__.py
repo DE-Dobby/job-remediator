@@ -1,6 +1,10 @@
-"""The Spark job type: SparkApplications run by the kubeflow spark-operator.
+"""The Spark job type. Where a failed job's evidence is read is chosen by
+REMEDIATOR_SPARK_COLLECTOR; what is done with it is the same either way.
 
-    collector.py    signals from the CR, pods, driver log and History Server
+    collector.py    'kubernetes': signals from the SparkApplication CR, pods, driver
+                    log and History Server (spark-operator)
+    airflow_log.py  'airflow_log': signals from the Airflow task log of a spark-submit
+                    run inside a task (no Kubernetes, no History Server)
     classifier.py   signals -> error_code / failure_mode
     patterns.py     failure signatures told apart by exception or error-condition name
     capacity.py     would the changed setting still fit on a node
@@ -10,11 +14,28 @@ from __future__ import annotations
 
 import hashlib
 
-from remediator.jobtypes.spark import collector, classifier, capacity, signals  # noqa: I001
+from remediator import config
+from remediator.jobtypes.spark import (airflow_log, capacity, classifier,  # noqa: I001
+                                       collector, signals)
+
+COLLECTORS = {"kubernetes": collector, "airflow_log": airflow_log}
+
+
+def source():
+    """Return the collector module REMEDIATOR_SPARK_COLLECTOR names.
+
+    Raises:
+        ValueError: if it names none.
+    """
+    try:
+        return COLLECTORS[config.SPARK_COLLECTOR]
+    except KeyError:
+        raise ValueError(f"REMEDIATOR_SPARK_COLLECTOR='{config.SPARK_COLLECTOR}': "
+                         f"must be one of {', '.join(COLLECTORS)}") from None
 
 
 class SparkJobType:
-    """JobType implementation for Spark on Kubernetes. See jobtypes.JobType."""
+    """JobType implementation for Spark. See jobtypes.JobType."""
 
     name = "spark"
     # Stored with every classification. Bump it when a classifier branch changes what
@@ -35,18 +56,14 @@ class SparkJobType:
         return f"{run.job.replace('_', '-')}-{token}-t{run.attempt}"
 
     def find(self, run) -> str | None:
-        """Return the most recent SparkApplication submitted for this attempt."""
-        prefix = self.unit_name(run)
-        data = collector.kubectl_json("-n", collector.NAMESPACE, "get", "sparkapplications")
-        cands = [i for i in data.get("items", [])
-                 if i["metadata"]["name"].startswith(prefix)]
-        if not cands:
-            return None
-        cands.sort(key=lambda i: i["metadata"].get("creationTimestamp", ""))
-        return cands[-1]["metadata"]["name"]
+        """Return the unit this attempt left behind: the most recent SparkApplication
+        submitted for it, or its task log."""
+        if source() is airflow_log:
+            return airflow_log.find(run)
+        return collector.find(self.unit_name(run))
 
     def collect(self, app_name: str) -> dict:
-        return collector.collect(app_name)
+        return source().collect(app_name)
 
     def classify(self, ev: dict) -> dict:
         return classifier.classify(ev)
@@ -64,7 +81,10 @@ class SparkJobType:
         return classifier.default_value(path, cfg)
 
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
-        """Refuse a value whose executor could not fit on any node, even an empty one."""
+        """Refuse a value whose executor could not fit on any node, even an empty one.
+        Only the Kubernetes collector knows the nodes."""
+        if source() is not collector:
+            return None
         capacity_mb = capacity.exceeds_node(cfg, path, value)
         if capacity_mb:
             return (f"{path}={value} exceeds the largest node's capacity "
@@ -97,10 +117,8 @@ class SparkJobType:
              for s in ev["history"]["failed_stages"]])
 
     def failed_units(self) -> list[str]:
-        """Return the names of every SparkApplication currently in state FAILED."""
-        data = collector.kubectl_json("-n", collector.NAMESPACE, "get", "sparkapplications")
-        return [i["metadata"]["name"] for i in data.get("items", [])
-                if (i.get("status", {}).get("applicationState", {}) or {}).get("state") == "FAILED"]
+        """Return the name of every unit the collector sees in a failed state."""
+        return source().failed_units()
 
 
 JOB_TYPE = SparkJobType()
