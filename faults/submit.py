@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -22,15 +23,16 @@ import time
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CONTEXT = "k3d-spark-ar"
-NAMESPACE = "spark"
+# Same variables as remediator/config.py; the defaults are the local k3d stack's.
+CONTEXT = os.environ.get("REMEDIATOR_KUBE_CONTEXT", "k3d-spark-ar")
+NAMESPACE = os.environ.get("REMEDIATOR_NAMESPACE", "spark")
 JARS_HOSTPATH = "/var/lib/rancher/k3s/storage/jars"
 SPARK_VERSION = "4.1.4"
 
 
 def kubectl(*args: str, check: bool = True, stdin: str | None = None) -> str:
-    """Run kubectl against this project's context and return stdout."""
-    r = subprocess.run(["kubectl", "--context", CONTEXT, *args],
+    """Run kubectl against the configured context and return stdout."""
+    r = subprocess.run(["kubectl", *(["--context", CONTEXT] if CONTEXT else []), *args],
                        input=stdin, capture_output=True, text=True)
     if check and r.returncode != 0:
         raise SystemExit(f"kubectl {' '.join(args)} failed:\n{r.stderr.strip()}")

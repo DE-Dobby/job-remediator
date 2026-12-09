@@ -5,38 +5,29 @@ error_code is the lever unit, failure_mode is for aggregation.
 Classification lives in code; remediation rules live in Postgres.
 
 Usage:
-    classifier.py <app-name> [--no-store]
-    classifier.py --all                    # every FAILED application
-    classifier.py --reclassify [--apply]   # re-classify stored raw, print differences
+    python -m remediator.classifier <app-name> [--no-store]
+    python -m remediator.classifier --all                    # every FAILED application
+    python -m remediator.classifier --reclassify [--apply]   # re-classify stored raw
 """
 from __future__ import annotations
 
 import argparse
 import json
-import pathlib
 import sys
 
 import psycopg2
 import psycopg2.extras
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import collector  # noqa: E402
+from remediator import collector, config
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-DSN_HOST, DSN_PORT, DSN_DB = "localhost", 15432, "ops"
 SKEW_RATIO = 5          # task max / median at or above this counts as skew
 
 
 def connect():
-    """Open a connection to the ops database using credentials from .env."""
-    env = {}
-    for line in (ROOT / ".env").read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip()
-    return psycopg2.connect(host=DSN_HOST, port=DSN_PORT, dbname=DSN_DB,
-                            user=env["POSTGRES_USER"], password=env["POSTGRES_PASSWORD"])
+    """Open a connection to the ops database (see config for the settings)."""
+    user, password = config.db_credentials()
+    return psycopg2.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
+                            user=user, password=password)
 
 
 _UNIT = {"k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40, "s": 1, "ms": 0.001}

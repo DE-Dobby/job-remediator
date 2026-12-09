@@ -10,17 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import classifier  # noqa: E402
-import collector  # noqa: E402
+from remediator import classifier, collector, config
 
-MAX_TRIES = 3
-# An executor pod stays Pending forever if the container total exceeds the node's free
-# memory. This much of allocatable is left to the system.
-NODE_HEADROOM_MB = 600
+MAX_TRIES = config.MAX_TRIES
+NODE_HEADROOM_MB = config.NODE_HEADROOM_MB
 
 
 def app_prefix(job: str, dag_run_id: str, try_number: int) -> str:

@@ -6,7 +6,7 @@ Four sources:
     driver log            exceptions and their messages
     History Server REST   failed stage shape, executor peaks, failed SQL plan
 
-Usage: collector.py <app-name>
+Usage: python -m remediator.collector <app-name>
 """
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ import sys
 import urllib.error
 import urllib.request
 
-CONTEXT = "k3d-spark-ar"
-NAMESPACE = "spark"
-HISTORY = "http://localhost:18080/api/v1"
+from remediator import config
+
+NAMESPACE = config.NAMESPACE
 LOG_TAIL = 4000          # max driver log lines to read
 EXCERPT_MAX = 40000      # max stored log excerpt length
 
@@ -44,8 +44,9 @@ PYTHON_OPS = ("MapInPandas", "ArrowEvalPython", "BatchEvalPython", "FlatMapGroup
 
 
 def kubectl(*args: str) -> str:
-    """Run kubectl against this project's context and return stdout."""
-    r = subprocess.run(["kubectl", "--context", CONTEXT, *args], capture_output=True, text=True)
+    """Run kubectl against the configured context and return stdout."""
+    ctx = ["--context", config.KUBE_CONTEXT] if config.KUBE_CONTEXT else []
+    r = subprocess.run(["kubectl", *ctx, *args], capture_output=True, text=True)
     return r.stdout
 
 
@@ -58,7 +59,7 @@ def kubectl_json(*args: str) -> dict:
 def history(path: str):
     """GET a Spark History Server REST path, or None if it is unreachable."""
     try:
-        with urllib.request.urlopen(f"{HISTORY}/{path}", timeout=10) as r:
+        with urllib.request.urlopen(f"{config.HISTORY_URL}/{path}", timeout=10) as r:
             return json.load(r)
     except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
         return None

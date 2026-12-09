@@ -19,14 +19,13 @@ from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKu
 from airflow.sdk import DAG, RetryDecision, RetryPolicy
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "remediator"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "faults"))
 
-import classifier  # noqa: E402
-import remediate  # noqa: E402
 import submit  # noqa: E402
+from remediator import classifier, config, remediate  # noqa: E402
 
-NAMESPACE = "spark"
+NAMESPACE = config.NAMESPACE
 
 
 class RemediatedSparkJob(SparkKubernetesOperator):
@@ -94,7 +93,7 @@ class RemediatedSparkJob(SparkKubernetesOperator):
         try:
             remediate.start_run(conn, app, self.job, applied)
             if state:
-                import collector
+                from remediator import collector
                 remediate.record_run(conn, app, self.job, app, None, applied,
                                      state, collector.collect(app))
         finally:

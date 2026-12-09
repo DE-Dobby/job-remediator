@@ -1,0 +1,64 @@
+"""Settings. Each one is read from the environment, then from .env, then falls back to
+the value the local k3d stack uses.
+
+    REMEDIATOR_KUBE_CONTEXT   kubectl context; empty means kubectl's own default
+    REMEDIATOR_NAMESPACE      namespace the jobs run in
+    REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
+    REMEDIATOR_DB_HOST / _PORT / _NAME / _USER / _PASSWORD   the ops database
+    REMEDIATOR_MAX_TRIES      attempts per run, the first one included
+    REMEDIATOR_NODE_HEADROOM_MB   node memory left to the system
+    REMEDIATOR_ENV_FILE       path of the .env file (default: <repo>/.env)
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _dotenv() -> dict[str, str]:
+    """Read the .env file into a dict; empty if there is none."""
+    path = pathlib.Path(os.environ.get("REMEDIATOR_ENV_FILE") or ROOT / ".env")
+    if not path.is_file():
+        return {}
+    env = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+    return env
+
+
+def get(name: str, default: str | None = None) -> str | None:
+    """Return a setting: environment first, then .env, then the default."""
+    if name in os.environ:
+        return os.environ[name]
+    return _dotenv().get(name, default)
+
+
+KUBE_CONTEXT = get("REMEDIATOR_KUBE_CONTEXT", "k3d-spark-ar")
+NAMESPACE = get("REMEDIATOR_NAMESPACE", "spark")
+HISTORY_URL = get("REMEDIATOR_HISTORY_URL", "http://localhost:18080/api/v1").rstrip("/")
+DB_HOST = get("REMEDIATOR_DB_HOST", "localhost")
+DB_PORT = int(get("REMEDIATOR_DB_PORT", "15432"))
+DB_NAME = get("REMEDIATOR_DB_NAME", "ops")
+MAX_TRIES = int(get("REMEDIATOR_MAX_TRIES", "3"))
+# An executor pod stays Pending forever if the container total exceeds the node's free
+# memory. This much of allocatable is left to the system.
+NODE_HEADROOM_MB = int(get("REMEDIATOR_NODE_HEADROOM_MB", "600"))
+
+
+def db_credentials() -> tuple[str, str]:
+    """Return the ops database user and password.
+
+    REMEDIATOR_DB_USER / _PASSWORD win; POSTGRES_USER / _PASSWORD are the local stack's.
+    """
+    user = get("REMEDIATOR_DB_USER") or get("POSTGRES_USER")
+    password = get("REMEDIATOR_DB_PASSWORD") or get("POSTGRES_PASSWORD")
+    if not user or password is None:
+        raise RuntimeError("ops database credentials are not set: export REMEDIATOR_DB_USER "
+                           "and REMEDIATOR_DB_PASSWORD, or put POSTGRES_USER and "
+                           "POSTGRES_PASSWORD in .env")
+    return user, password
