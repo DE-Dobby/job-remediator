@@ -1,5 +1,5 @@
 """The airflow_log collector: Spark run by spark-submit inside an Airflow task, read
-from the task log alone.
+from the task log alone, and core.observe(), which records a decision and applies none.
 
 tests/fixtures/task_logs/*.log are hand-written task logs in Airflow 3's JSON-lines
 form. Every table, bucket and path in them is made up. guard_candidate_cap and
@@ -12,7 +12,7 @@ import shutil
 
 import pytest
 
-from remediator import config, core, rules
+from remediator import cli, config, core, jobtypes, rules
 from remediator.errors import JobNotFound
 from remediator.jobtypes import spark
 from remediator.jobtypes.spark import airflow_log, classifier, signals
@@ -152,3 +152,50 @@ def test_task_signals_come_from_a_fixed_vocabulary(logdir):
     assert keys("api_unreachable") == ["task.not_started"]
     assert keys("submit_rc3") == ["submit.exit_code=3"]
     assert keys("submit_rc2_commit") == ["exception=CommitFailedException", "submit.exit_code=2"]
+
+
+# ---------------------------------------------------------------- recording only
+
+@pytest.fixture
+def recorded(world, monkeypatch, logdir):
+    """core on the in-memory ledger with the real Spark job type reading task logs."""
+    monkeypatch.setattr(jobtypes, "get", lambda name: spark.JOB_TYPE)
+    return world["ledger"]
+
+
+def test_observe_stores_the_decision_and_returns_nothing(recorded, logdir):
+    logdir("guard_candidate_cap", attempt=1)
+    logdir("guard_candidate_cap", attempt=2)
+    assert core.observe(_run(attempt=1), log=lambda m: None) is None
+    assert core.observe(_run(attempt=2), log=lambda m: None) is None
+    assert [(d["action"], d["mode"], d["error_code"]) for d in recorded.decisions] == [
+        ("escalate", "observe", "maintenance_guard")] * 2
+    assert recorded.overrides == []
+
+
+def test_observe_writes_no_override_for_an_adjust(recorded, monkeypatch, evidence):
+    """What judge() would apply, observe() only records."""
+    ev = evidence("skew_agg")
+    ev.update(app_name="u-1", run_id="u-1", state="FAILED")
+    monkeypatch.setattr(spark.JOB_TYPE, "find", lambda run: "u-1", raising=False)
+    monkeypatch.setattr(spark.JOB_TYPE, "collect", lambda name: ev, raising=False)
+    monkeypatch.setattr(spark.JOB_TYPE, "store_details", lambda *a: None, raising=False)
+    core.observe(core.RunIdentity("skew_agg", "r1", 1, scheduler="test"), log=lambda m: None)
+    [d] = recorded.decisions
+    assert (d["action"], d["mode"]) == ("adjust", "observe") and recorded.overrides == []
+    assert core.overrides_for(core.RunIdentity("skew_agg", "r1", 2, scheduler="test"),
+                              log=lambda m: None) == {}
+
+
+def test_a_second_unreachable_attempt_is_not_waited_for_again(recorded, logdir):
+    logdir("api_unreachable", task="preflight", attempt=1)
+    logdir("api_unreachable", task="preflight", attempt=2)
+    for n in (1, 2):
+        core.observe(_run("preflight", n), log=lambda m: None)
+    assert [d["action"] for d in recorded.decisions] == ["retry_after", "escalate"]
+
+
+def test_observe_needs_the_task_log_collector(monkeypatch):
+    monkeypatch.setattr(config, "SPARK_COLLECTOR", "kubernetes")
+    with pytest.raises(SystemExit, match="airflow_log"):
+        cli.observe(None, "airflow:test")

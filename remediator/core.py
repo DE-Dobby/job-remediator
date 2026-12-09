@@ -10,6 +10,10 @@ A scheduler adapter needs three calls, all keyed by a RunIdentity:
     record_attempt(run, settings, ok)     after the attempt ended
     judge(run) -> Decision                after a failure: what to do next, and why
 
+A fourth call is for watching a scheduler without steering it:
+
+    observe(run)                          judge and store, return nothing, change nothing
+
 The rules decide. A model (Jev) only scores the candidates in shadow mode: its answers
 are stored and the decision does not read them (docs/ontology.md).
 
@@ -348,7 +352,7 @@ def _group(conn, failure_id: int, cls: dict, as_of, log) -> dict | None:
     return g
 
 
-def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
+def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
     The rule's action is followed unless a stop condition turns it into 'escalate'.
@@ -365,6 +369,8 @@ def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
         log: where to write progress lines.
         jev_client: the Jev client for shadow scoring; 'env' builds one from JEV_API_KEY
             (none if it is not set), None turns scoring off.
+        record_only: store the decision with mode 'observe' and write no override, even
+            for 'adjust'. See observe().
 
     Raises:
         NoRunIdentity: if the scheduler gave no run id. The attempt is not judged; a
@@ -444,10 +450,11 @@ def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
             reason = stop
             log(f"escalate: {stop}")
         elif action == rules.ADJUST:
-            override = (sug["suggest_path"], sug["suggest_to"])
+            if not record_only:
+                override = (sug["suggest_path"], sug["suggest_to"])
             applied = {sug["suggest_path"]: sug["suggest_to"]}
             reason = "retrying with the adjustment"
-            log(f"override {sug['suggest_path']} "
+            log(f"{'would override' if record_only else 'override'} {sug['suggest_path']} "
                 f"{sug['suggest_from']} → {sug['suggest_to']}")
         elif action == rules.RETRY_AFTER:
             delay_s = sug["delay_s"]
@@ -459,7 +466,7 @@ def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
 
         row, made = ledger.decide(conn, fid, {
             "action": action, "reason": reason, "decided_by": "rule",
-            "mode": policy["mode"] if policy else "shadow",
+            "mode": "observe" if record_only else policy["mode"] if policy else "shadow",
             "policy_id": policy["policy_id"] if policy else None,
             "candidate_id": None if stop else chosen, "suggestion_id": suggestion,
             "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
@@ -473,3 +480,21 @@ def judge(run: RunIdentity, log=print, jev_client="env") -> Decision:
                         alert=not (group and group["incident_id"] and not group["alert"]))
     finally:
         conn.close()
+
+
+def observe(run: RunIdentity, log=print) -> None:
+    """Judge one failed attempt for the record only.
+
+    The failure, its candidates and the decision the rules would have made are stored
+    (decision.mode 'observe'). Nothing comes back to the caller, no override is
+    written, and no model is called: there is no path from here to what the scheduler
+    does next. The scheduler's own next attempt is not this decision being executed, so
+    the decision's outcome is never filled in from it; it closes as 'unobserved'.
+
+    This is not Jev's "shadow". In shadow mode the rule's decision is returned and
+    followed, and only the model's scores are kept aside.
+
+    Raises:
+        NoRunIdentity: if the scheduler gave no run id.
+    """
+    judge(run, log, jev_client=None, record_only=True)

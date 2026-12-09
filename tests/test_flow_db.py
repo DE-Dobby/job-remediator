@@ -4,6 +4,7 @@ test_core.py and test_shadow.py play the same flows on an in-memory ledger; this
 checks that the SQL behind it agrees. Skipped unless REMEDIATOR_TEST_DSN is set (see
 test_ledger_db.py).
 """
+import dataclasses
 import os
 import pathlib
 import uuid
@@ -88,6 +89,23 @@ def test_adjust_then_success(db):
     assert db["q"]("SELECT decision, attempt_id IS NOT NULL FROM failures") == [("adjust", True)]
     submitted, _ = db["play"]("skew_agg", "tuesday", {1: None})
     assert submitted == [{PARTITIONS: "200"}]                    # verified by monday's run
+
+
+def test_observe_records_the_decision_and_writes_no_override(db, monkeypatch, evidence):
+    """Record only: the same failure judge() answers with an override leaves none."""
+    jt = FixtureJobType(evidence, {1: "skew_agg"})
+    monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+    run = RunIdentity("skew_agg", "watched", 1, scheduler="test")
+    jt.submit(run, {})
+    assert core.observe(run, log=db["log"].append) is None
+    assert core.observe(run, log=db["log"].append) is None          # again: nothing new
+    assert db["q"]("""SELECT d.action, d.mode, c.to_value, o.status
+                      FROM decision d JOIN outcome o USING (decision_id)
+                      JOIN candidate c ON c.candidate_id = d.candidate_id""") == [
+        ("adjust", "observe", "200", "pending")]
+    assert db["q"]("SELECT count(*) FROM job_overrides") == [(0,)]
+    assert db["q"]("SELECT count(*) FROM judgment") == [(0,)]
+    assert core.overrides_for(dataclasses.replace(run, attempt=2), log=db["log"].append) == {}
 
 
 def test_judging_twice_changes_nothing(db):

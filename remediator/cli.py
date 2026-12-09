@@ -8,9 +8,13 @@ adapter calling core.
     python -m remediator.cli judge <job> <run_key> <attempt> [--scheduler S --workflow W --task T]
     python -m remediator.cli declare-outputs [file]        # load declared write targets
     python -m remediator.cli outcomes                      # close outcomes past their window
+    python -m remediator.cli observe [--log-dir DIR] [--dag DAG]   # record only; alias: replay
 
 Only `judge` decides. `classify` and `reclassify` collect and classify: they create no
-candidates, call no model and make no decision.
+candidates, call no model and make no decision. `observe` stores the decision the rules
+would have made for every failed attempt in an Airflow task log directory and hands it
+to nobody: no override is written and nothing is returned to a scheduler. Run over old
+logs it is a replay.
 """
 from __future__ import annotations
 
@@ -143,6 +147,64 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
     return jobs
 
 
+def observe(dag: str | None, scheduler: str, log=print) -> list[dict]:
+    """Record a decision for every failed attempt the airflow_log collector finds.
+
+    Attempts are taken in order within a run, so each is judged knowing the ones before
+    it. An attempt already recorded keeps its first decision.
+
+    Args:
+        dag: only this dag_id, or None for all.
+        scheduler: name of the Airflow deployment the logs come from.
+
+    Returns:
+        One row per failed attempt: unit, dag, run, task, attempt, error_code,
+        failure_mode, action, reason, duration_s, and what the scheduler did next:
+        `next` is 'none' (no later attempt on record), 'failed' or 'not_failed', and
+        `wasted_s` is the duration of a later attempt the scheduler ran although the
+        decision here was to stop.
+    """
+    from remediator.jobtypes.spark import airflow_log, source
+    if source() is not airflow_log:
+        raise SystemExit("observe reads Airflow task logs: set REMEDIATOR_SPARK_COLLECTOR="
+                         "airflow_log and REMEDIATOR_AIRFLOW_LOG_DIR (or --log-dir)")
+    units = [(airflow_log.parse_path(u), u) for u in airflow_log.failed_units()]
+    units = [(i, u) for i, u in units
+             if i["attempt"] and i["run_id"] and (dag is None or i["dag_id"] == dag)]
+    units.sort(key=lambda x: (x[0]["dag_id"], x[0]["run_id"], x[0]["task_id"],
+                              x[0]["map_index"], x[0]["attempt"]))
+    rows = []
+    for ident, unit in units:
+        run = core.RunIdentity(ident["task_id"], ident["run_id"], ident["attempt"],
+                               scheduler=scheduler, workflow_id=ident["dag_id"],
+                               task_id=ident["task_id"], map_index=ident["map_index"])
+        core.observe(run, log=lambda _m: None)
+        later = dataclasses.replace(run, attempt=run.attempt + 1)
+        nxt = airflow_log.collect(airflow_log.unit_name(later)) if airflow_log.find(later) else None
+        conn = ledger.connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT f.error_code, f.failure_mode, d.action, d.reason,
+                                      (f.raw->>'duration_s')::float
+                               FROM failures f JOIN decision d USING (failure_id)
+                               WHERE f.app_name = %s""", (unit,))
+                code, mode, action, reason, duration = cur.fetchone()
+        finally:
+            conn.close()
+        rows.append({
+            "unit": unit, **ident, "error_code": code, "failure_mode": mode, "action": action,
+            "reason": reason, "duration_s": duration,
+            "next": "none" if nxt is None else "failed" if nxt["state"] == "FAILED" else "not_failed",
+            "wasted_s": nxt["duration_s"] if nxt and action == rules.ESCALATE else None})
+        r = rows[-1]
+        log(f"{r['dag_id']} {r['run_id']} {r['task_id']} try {r['attempt']}: "
+            f"{code}{'/' + mode if mode else ''} -> {action}"
+            + (f"; the scheduler ran try {r['attempt'] + 1} anyway ({r['wasted_s']:.0f}s, "
+               f"{r['next']})" if r["wasted_s"] is not None else
+               f"; try {r['attempt'] + 1} {r['next']}" if nxt else ""))
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. See the module docstring for the usage forms."""
     ap = argparse.ArgumentParser(prog="python -m remediator.cli")
@@ -168,6 +230,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("declare-outputs", help="load the declared write targets of jobs")
     p.add_argument("file", nargs="?", type=pathlib.Path, default=config.OUTPUTS_FILE)
     sub.add_parser("outcomes", help="close pending outcomes whose observation window passed")
+    p = sub.add_parser("observe", aliases=["replay"],
+                       help="record what the rules would decide for failed Airflow task "
+                            "attempts; nothing is returned or applied")
+    p.add_argument("--log-dir", help="Airflow task log directory "
+                                     "(default: REMEDIATOR_AIRFLOW_LOG_DIR)")
+    p.add_argument("--dag", help="only this dag_id")
+    p.add_argument("--scheduler", default=config.SCHEDULER,
+                   help="name of the Airflow deployment the logs come from")
+    p.add_argument("--json", action="store_true", help="print the rows as JSON")
     args = ap.parse_args(argv)
     jt = jobtypes.get(args.job_type)
 
@@ -200,6 +271,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.file}: {ledger.sync_outputs(conn, jobs)}")
         finally:
             conn.close()
+    elif args.cmd in ("observe", "replay"):
+        if args.log_dir:
+            config.AIRFLOW_LOG_DIR = args.log_dir
+        rows = observe(args.dag, args.scheduler, log=(lambda _m: None) if args.json else print)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            wasted = [r for r in rows if r["wasted_s"] is not None]
+            print(f"{len(rows)} failed attempt(s) recorded; {len(wasted)} later attempt(s) "
+                  f"ran after a decision to stop ({sum(r['wasted_s'] for r in wasted):.0f}s)")
     elif args.cmd == "judge":
         run = core.RunIdentity(args.job, args.run_key, args.attempt, job_type=args.job_type,
                                scheduler=args.scheduler, workflow_id=args.workflow,
