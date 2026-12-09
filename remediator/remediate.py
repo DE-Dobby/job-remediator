@@ -1,8 +1,8 @@
-"""Judge a failed attempt and leave one value for the next one.
+"""Judge a failed attempt and leave one changed setting for the next one.
 
 Collection and classification are reused from collector and classifier. This module
 adds three things:
-    job_overrides   the one value the next attempt reads
+    job_overrides   the settings the next attempt reads; they accumulate per job
     runs            per-attempt outcome, linking suggestion to applied value to result
     stop conditions a lever at its ceiling, no progress, or config cannot help
 """
@@ -48,72 +48,101 @@ def find_app(prefix: str) -> str | None:
 
 # ---------------------------------------------------------------- overrides
 
-def read_override(conn, job: str) -> dict | None:
-    """Return the job's pending override, or None if it has none."""
-    with conn.cursor() as cur:
-        cur.execute("""SELECT target_path, value, from_failure_id, succeeded_at
-                       FROM job_overrides WHERE job_name = %s""", (job,))
-        row = cur.fetchone()
-    if not row:
-        return None
-    return {"target_path": row[0], "value": row[1],
-            "from_failure_id": row[2], "succeeded_at": row[3]}
+def read_overrides(conn, job: str, run_key: str) -> list[dict]:
+    """Return the settings an attempt of this run should apply, one per target_path.
 
+    Two kinds of row apply: verified ones (an earlier run of the job succeeded with
+    them) and the ones this run's own judgments wrote. For one target_path this run's
+    row wins, then the most recently verified.
 
-def write_override(conn, job: str, path: str, value: str, failure_id: int | None) -> None:
-    """Record the one value the job's next attempt should use.
-
-    Replaces any previous override for that job and clears its succeeded_at.
+    A pending row from another run is never applied: that run stopped or failed, so
+    its value was not shown to work.
     """
     with conn.cursor() as cur:
         cur.execute("""
-            INSERT INTO job_overrides (job_name, target_path, value, from_failure_id)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (job_name) DO UPDATE
-              SET target_path = EXCLUDED.target_path, value = EXCLUDED.value,
-                  from_failure_id = EXCLUDED.from_failure_id,
+            SELECT DISTINCT ON (target_path)
+                   target_path, value, from_failure_id, run_key, succeeded_at
+            FROM job_overrides
+            WHERE job_name = %s AND (run_key = %s OR succeeded_at IS NOT NULL)
+            ORDER BY target_path, (run_key = %s) DESC, succeeded_at DESC NULLS LAST""",
+                    (job, run_key, run_key))
+        rows = cur.fetchall()
+    return [{"target_path": r[0], "value": r[1], "from_failure_id": r[2],
+             "run_key": r[3], "succeeded_at": r[4]} for r in rows]
+
+
+def write_override(conn, job: str, run_key: str, path: str, value: str,
+                   failure_id: int | None) -> None:
+    """Record one changed setting for the later attempts of this run.
+
+    Settings accumulate: a second lever adds a row and the first one stays. Moving the
+    same lever another step updates this run's row for it.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO job_overrides (job_name, target_path, run_key, value, from_failure_id)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (job_name, target_path, run_key) DO UPDATE
+              SET value = EXCLUDED.value, from_failure_id = EXCLUDED.from_failure_id,
                   created_at = now(), succeeded_at = NULL""",
-                    (job, path, value, failure_id))
+                    (job, path, run_key, value, failure_id))
     conn.commit()
 
 
-def mark_override_succeeded(conn, job: str) -> None:
-    """Mark the job's override as the one that succeeded.
+def mark_overrides_succeeded(conn, job: str, run_key: str) -> int:
+    """Mark this run's overrides as verified: the run succeeded with them.
 
-    The row is kept, not deleted: removing it would make the next scheduled run fail
-    the same way. It stays visible until a human folds the value into the DAG.
+    Verified rows are kept, not deleted: removing them would make the next scheduled
+    run fail the same way. They stay until a human folds the values into the job.
+
+    Returns:
+        How many overrides were verified.
     """
     with conn.cursor() as cur:
         cur.execute("UPDATE job_overrides SET succeeded_at = now() "
-                    "WHERE job_name = %s AND succeeded_at IS NULL", (job,))
+                    "WHERE job_name = %s AND run_key = %s AND succeeded_at IS NULL",
+                    (job, run_key))
+        n = cur.rowcount
     conn.commit()
+    return n
 
 
 # ---------------------------------------------------------------- runs
 
-def start_run(conn, run_id: str, job: str, applied: dict | None) -> None:
+def start_run(conn, run_id: str, job: str, applied: dict | None, run_key: str | None = None,
+              attempt: int | None = None, parent_failure_id: int | None = None) -> None:
     """Record at submit time what this run ran with.
 
     The outcome is filled in later by record_run. The value decided by a judgment
     belongs to the *next* run, so writing it here would be wrong.
+
+    Args:
+        parent_failure_id: the failure this attempt responds to, i.e. the one whose
+            judgment produced the newest setting it applies.
     """
     with conn.cursor() as cur:
         cur.execute("""
-            INSERT INTO runs (run_id, job_name, app_name, applied_overrides,
-                              state, submitted_by)
-            VALUES (%s,%s,%s,%s,'SUBMITTED','airflow')
+            INSERT INTO runs (run_id, job_name, app_name, applied_overrides, run_key,
+                              attempt, parent_failure_id, state, submitted_by)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'SUBMITTED','airflow')
             ON CONFLICT (run_id) DO UPDATE
-              SET applied_overrides = EXCLUDED.applied_overrides""",
+              SET applied_overrides = EXCLUDED.applied_overrides,
+                  run_key = EXCLUDED.run_key, attempt = EXCLUDED.attempt,
+                  parent_failure_id = EXCLUDED.parent_failure_id""",
                     (run_id, job, run_id,
-                     json.dumps(applied, ensure_ascii=False) if applied else None))
+                     json.dumps(applied, ensure_ascii=False) if applied else None,
+                     run_key, attempt, parent_failure_id))
     conn.commit()
 
 
-def record_run(conn, run_id: str, job: str, app: str | None, parent_failure_id: int | None,
-               applied: dict | None, state: str, ev: dict | None) -> None:
+def record_run(conn, run_id: str, job: str, app: str | None, state: str,
+               ev: dict | None, run_key: str | None = None,
+               attempt: int | None = None) -> None:
     """Fill in a run's outcome: state, duration and core-hours.
 
-    core_hours is executor cores times instances times the run's duration.
+    core_hours is executor cores times instances times the run's duration. What the
+    run was submitted with (applied_overrides, parent_failure_id) is start_run's to
+    write and is left alone here.
     """
     duration = core_hours = None
     if ev:
@@ -124,16 +153,13 @@ def record_run(conn, run_id: str, job: str, app: str | None, parent_failure_id: 
             core_hours = round(cores * duration / 3600, 6)
     with conn.cursor() as cur:
         cur.execute("""
-            INSERT INTO runs (run_id, job_name, app_name, parent_failure_id,
-                              applied_overrides, state, duration_s, core_hours, submitted_by)
+            INSERT INTO runs (run_id, job_name, app_name, run_key, attempt,
+                              state, duration_s, core_hours, submitted_by)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'airflow')
             ON CONFLICT (run_id) DO UPDATE
               SET state = EXCLUDED.state, app_name = EXCLUDED.app_name,
-                  parent_failure_id = EXCLUDED.parent_failure_id,
                   duration_s = EXCLUDED.duration_s, core_hours = EXCLUDED.core_hours""",
-                    (run_id, job, app, parent_failure_id,
-                     json.dumps(applied, ensure_ascii=False) if applied else None,
-                     state, duration, core_hours))
+                    (run_id, job, app, run_key, attempt, state, duration, core_hours))
     conn.commit()
 
 
@@ -246,11 +272,11 @@ def previous_attempt(conn, job: str, dag_run_id: str, try_number: int) -> dict |
     """
     if try_number <= 1:
         return None
-    prev = app_prefix(job, dag_run_id, try_number - 1)
     with conn.cursor() as cur:
         cur.execute("""SELECT error_code, suggest_path, suggest_to FROM failures
-                       WHERE app_name LIKE %s ORDER BY collected_at DESC LIMIT 1""",
-                    (prev + "%",))
+                       WHERE job_name = %s AND run_key = %s AND attempt = %s
+                       ORDER BY collected_at DESC LIMIT 1""",
+                    (job, dag_run_id, try_number - 1))
         row = cur.fetchone()
     if not row:
         return None
@@ -284,7 +310,7 @@ def reconcile(conn, job: str, dag_run_id: str, try_number: int, log=print) -> in
             cls = classifier.classify(ev)
             sug = classifier.suggest(conn, cls["error_code"], ev["config"],
                                      cls["failure_mode"])
-            classifier.store(conn, ev, cls, sug)
+            classifier.store(conn, ev, cls, sug, job, dag_run_id, t)
             log(f"safety net: picked up attempt {t}'s unjudged failure - {app} -> {cls['error_code']}")
             picked += 1
         except JobNotFound as exc:
@@ -304,7 +330,8 @@ def judge(job: str, dag_run_id: str, try_number: int, log=print) -> dict:
         log: where to write progress lines.
 
     Returns:
-        retry (bool), reason, and the error_code, failure_id and applied override.
+        retry (bool), reason, and the error_code, failure_id and the setting this
+        judgment changed (applied).
     """
     prefix = app_prefix(job, dag_run_id, try_number)
     app = find_app(prefix)
@@ -316,7 +343,7 @@ def judge(job: str, dag_run_id: str, try_number: int, log=print) -> dict:
     conn = classifier.connect()
     try:
         sug = classifier.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"])
-        fid = classifier.store(conn, ev, cls, sug)
+        fid = classifier.store(conn, ev, cls, sug, job, dag_run_id, try_number)
         log(f"judged {app} -> {cls['error_code']}"
             f"{'/' + cls['failure_mode'] if cls.get('failure_mode') else ''}"
             f" (failure_id={fid})")
@@ -325,14 +352,14 @@ def judge(job: str, dag_run_id: str, try_number: int, log=print) -> dict:
         stop = stop_reason(conn, job, try_number, cls, sug, ev["config"], prev)
         applied = None
         if not stop:
-            write_override(conn, job, sug["suggest_path"], sug["suggest_to"], fid)
+            write_override(conn, job, dag_run_id, sug["suggest_path"], sug["suggest_to"], fid)
             applied = {sug["suggest_path"]: sug["suggest_to"]}
             log(f"override {sug['suggest_path']} "
                 f"{sug['suggest_from']} → {sug['suggest_to']}")
         else:
             log(f"stop: {stop}")
 
-        record_run(conn, app, job, app, fid, None, ev["state"], ev)
+        record_run(conn, app, job, app, ev["state"], ev, dag_run_id, try_number)
         return {"retry": not stop, "reason": stop or "retrying with the adjustment",
                 "error_code": cls["error_code"], "failure_id": fid, "applied": applied}
     finally:

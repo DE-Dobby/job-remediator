@@ -51,7 +51,7 @@ infra: ## deploy MinIO, Postgres, buckets, RBAC and the History Server
 	$(KUBECTL) -n storage wait --for=condition=complete job/minio-buckets --timeout=180s
 	$(KUBECTL) -n spark rollout status deploy/spark-history-server --timeout=180s
 
-ops-db: ## create the ops database and load the schema and seed data (idempotent)
+ops-db: ## create the ops database and load the schema, migration and seed data (idempotent)
 	@set -a; source .env; set +a; \
 	pod=$$($(KUBECTL) -n storage get pod -l app=postgres -o jsonpath='{.items[0].metadata.name}'); \
 	psql="$(KUBECTL) -n storage exec -i $$pod -- psql -U $$POSTGRES_USER"; \
@@ -59,6 +59,7 @@ ops-db: ## create the ops database and load the schema and seed data (idempotent
 	  || $$psql -d postgres -c "CREATE DATABASE ops"; \
 	$$psql -d ops -tAc "SELECT to_regclass('public.error_types') IS NOT NULL" | grep -q t \
 	  || $$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/01-ops-schema.sql; \
+	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/03-ops-migrate-seams.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/02-ops-seed.sql > /dev/null; \
 	$$psql -d ops -c "SELECT (SELECT count(*) FROM error_types) AS error_types, \
 	  (SELECT count(*) FROM remediation_rules) AS rules, \

@@ -307,7 +307,8 @@ def suggest(conn, error_code: str, cfg: dict, mode: str | None = None) -> dict:
             f"{error_code} rule conditions unmet (needs: {need})"}
 
 
-def store(conn, ev: dict, cls: dict, sug: dict) -> int | None:
+def store(conn, ev: dict, cls: dict, sug: dict, job: str | None = None,
+          run_key: str | None = None, attempt: int | None = None) -> int | None:
     """Store a failure and its child rows.
 
     Args:
@@ -315,6 +316,9 @@ def store(conn, ev: dict, cls: dict, sug: dict) -> int | None:
         ev: collector output.
         cls: classify() output.
         sug: suggest() output.
+        job: job name from the scheduler; defaults to the one the collector found.
+        run_key: the scheduled run this attempt belongs to, if a scheduler ran it.
+        attempt: attempt number within that run, starting at 1.
 
     Returns:
         The new failure_id, or None if this app_name was already stored.
@@ -324,16 +328,16 @@ def store(conn, ev: dict, cls: dict, sug: dict) -> int | None:
             INSERT INTO failures (app_name, run_id, job_name, failed_at, state, error_code,
                                   failure_mode, error_class, error_text, evidence, config,
                                   rule_id, suggest_path, suggest_from, suggest_to,
-                                  no_suggest_reason, raw)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  no_suggest_reason, raw, run_key, attempt)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (app_name) DO NOTHING RETURNING failure_id""",
-            (ev["app_name"], ev["run_id"], ev["job_name"], ev["failed_at"], ev["state"],
+            (ev["app_name"], ev["run_id"], job or ev["job_name"], ev["failed_at"], ev["state"],
              cls["error_code"], cls["failure_mode"], cls.get("error_class"),
              cls.get("error_text"), cls["evidence"],
              json.dumps(ev["config"], ensure_ascii=False),
              sug.get("rule_id"), sug.get("suggest_path"), sug.get("suggest_from"),
              sug.get("suggest_to"), sug.get("no_suggest_reason"),
-             json.dumps(ev, ensure_ascii=False)))
+             json.dumps(ev, ensure_ascii=False), run_key, attempt))
         row = cur.fetchone()
         if row is None:
             conn.rollback()
