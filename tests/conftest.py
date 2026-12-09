@@ -380,6 +380,7 @@ class FixtureJobType:
     classifier_version = "test"
     classify = staticmethod(SPARK.classify)
     current_value = staticmethod(SPARK.current_value)
+    default_value = staticmethod(SPARK.default_value)
     usage = staticmethod(SPARK.usage)
     signals = staticmethod(SPARK.signals)
 

@@ -127,7 +127,7 @@ def test_migrations_keep_old_rows_and_can_run_twice(base):
     _run(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
     assert q(base, "SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') "
                    "FROM error_types") == [(27 + 1, 27 + 1)]
-    assert q(base, "SELECT count(*) FROM remediation_rules") == [(30 + 1,)]
+    assert q(base, "SELECT count(*) FROM remediation_rules") == [(31 + 1,)]
     assert q(base, "SELECT action FROM remediation_rules WHERE error_code = 'old'") == [("adjust",)]
     # Old rows are still there. The failure's name stands in for the uid it never had.
     assert q(base, "SELECT unit_uid, attempt_id, decision FROM failures") == [

@@ -114,7 +114,7 @@ def _suggest(conn, jt, cls: dict, cfg: dict) -> tuple[dict, dict | None, bool | 
     """
     retryable, rows = rules.load(conn, cls["error_code"])
     sug = rules.choose(cls["error_code"], retryable, rows, cfg, cls["failure_mode"],
-                       jt.current_value)
+                       jt.current_value, getattr(jt, "default_value", None))
     rule = next((r for r in rows if r.get("rule_id") == sug.get("rule_id")), None) \
         if sug.get("rule_id") is not None else None
     return sug, rule, retryable

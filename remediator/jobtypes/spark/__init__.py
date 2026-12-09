@@ -19,7 +19,7 @@ class SparkJobType:
     name = "spark"
     # Stored with every classification. Bump it when a classifier branch changes what
     # an existing failure would be labelled.
-    classifier_version = "1"
+    classifier_version = "2"
 
     def unit_name(self, run) -> str:
         """Build the SparkApplication name prefix for one attempt.
@@ -56,6 +56,9 @@ class SparkJobType:
 
     def current_value(self, path: str, cfg: dict):
         return classifier.current_value(path, cfg)
+
+    def default_value(self, path: str, cfg: dict):
+        return classifier.default_value(path, cfg)
 
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
         """Refuse a value whose executor could not fit on any node, even an empty one."""

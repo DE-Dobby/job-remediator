@@ -156,7 +156,22 @@ def classify(ev: dict) -> dict:
             why.append(f"pyspark.memory={cfg['conf']['spark.executor.pyspark.memory']}")
         return out("python_mem", "rlimit_memoryerror")
 
-    # 2) The kernel killed the container (137), so the memory was outside the JVM heap.
+    # 2) The kernel killed the driver's container (137). That ends the job whatever the
+    #    executors were doing, and it leaves no exception in the log. The memory was
+    #    outside the driver's heap (a heap that is too small throws OutOfMemoryError
+    #    instead), so the lever is driver.memoryOverhead. A driver evicted under node
+    #    pressure also exits 137; that is the node's doing and is left to pod_evicted.
+    driver = ev.get("driver") or {}
+    if (driver.get("reason") == "OOMKilled"
+            or (driver.get("exit_code") == 137 and not _evicted(driver))):
+        why.append(f"driver pod {driver.get('pod_name')} OOMKilled (exit 137)")
+        why.append(f"driver memory={cfg.get('driver_memory')} · memoryOverhead="
+                   + (cfg.get("driver_overhead")
+                      or f"{default_driver_overhead(cfg)} (Spark's default)"))
+        return out("driver", "container_sigkill")
+
+    # 3) The kernel killed an executor's container (137), so the memory was outside the
+    #    JVM heap.
     #    An OOMKilled executor reports no peaks, so the plan decides Python or not.
     if oom_killed:
         why.append(f"{len(killed)} executor pods OOMKilled (exit 137)")
@@ -168,7 +183,7 @@ def classify(ev: dict) -> dict:
             why.append(f"memoryOverhead={cfg['executor_overhead']}")
         return out("jvm_overhead", "container_sigkill")
 
-    # 3) Driver-side failure: the lever is driver.memory, not executor.memory.
+    # 4) Driver-side failure: the lever is driver.memory, not executor.memory.
     if log["broadcast_build"]:
         why.append("driver log: broadcast build failed")
         why.append(f"driver memory={cfg.get('driver_memory')}")
@@ -177,13 +192,13 @@ def classify(ev: dict) -> dict:
         why.append("driver log: spark.driver.maxResultSize exceeded")
         return out("driver", "max_result_size")
 
-    # 4) An OOM with no executor exit 52 means the driver's heap.
+    # 5) An OOM with no executor exit 52 means the driver's heap.
     if jvm_oom and not exec_jvm_oom:
         why.append("OutOfMemoryError with no executor exit 52: the driver heap")
         why.append(f"driver memory={cfg.get('driver_memory')}")
         return out("driver", "driver_heap")
 
-    # 5) Executor JVM OOM (52). Exit 52 covers every OutOfMemoryError
+    # 6) Executor JVM OOM (52). Exit 52 covers every OutOfMemoryError
     #   , so heap and off-heap are told apart by content.
     if exec_jvm_oom:
         why.append("executor exit 52 (JVM OutOfMemoryError)")
@@ -233,7 +248,7 @@ def classify(ev: dict) -> dict:
     # the memory branches: a dying executor also leaves connection resets, lost files
     # and fetch failures in the log.
 
-    # 6) The job never started: nothing ran, so there is no other signal to weigh.
+    # 7) The job never started: nothing ran, so there is no other signal to weigh.
     hit = _never_started(ev, lambda p: p.get("waiting_reason") in IMAGE_REASONS)
     if hit:
         why.append(f"{hit[0]} pod {hit[1]['pod_name']} is waiting: {hit[1]['waiting_reason']}")
@@ -261,7 +276,7 @@ def classify(ev: dict) -> dict:
                 return out(code, mode)
         return None
 
-    # 7) Deterministic causes first: if the build or the data is wrong, a transient
+    # 8) Deterministic causes first: if the build or the data is wrong, a transient
     #    error seen in the same log does not make a re-run worth it.
     #    commit_state_unknown is here for a different reason: the commit may have
     #    happened, so a re-run could write the data twice.
@@ -269,7 +284,7 @@ def classify(ev: dict) -> dict:
     if res:
         return res
 
-    # 8) A pod was evicted or preempted. After the deterministic causes (an evicted
+    # 9) A pod was evicted or preempted. After the deterministic causes (an evicted
     #    executor is replaced; it rarely is why the job failed) and before the log
     #    patterns it causes itself (fetch failures, heartbeat timeouts, resets).
     gone = [p for p in [ev.get("driver") or {}, *ev["executors"]] if _evicted(p)]
@@ -281,12 +296,12 @@ def classify(ev: dict) -> dict:
         return out("pod_evicted", "driver_evicted" if p.get("role") == "driver"
                    else "executor_evicted")
 
-    # 9) Transient causes named by an exception.
+    # 10) Transient causes named by an exception.
     res = named("commit_conflict", "s3_slowdown", "auth_expired", "catalog_unavailable")
     if res:
         return res
 
-    # 10) Non-memory failures with a setting to move. FetchFailed and heartbeat timeouts
+    # 11) Non-memory failures with a setting to move. FetchFailed and heartbeat timeouts
     #     are also logged as consequences of an OOM (see above).
     for flag, code, mode in (
         ("kryo_buffer", "serializer_buffer", "kryo_buffer_overflow"),
@@ -300,20 +315,20 @@ def classify(ev: dict) -> dict:
             why.append(f"driver log signal: {flag}")
             return out(code, mode)
 
-    # 11) A bare network error. Last of the retry kinds: when a fetch failure or a
+    # 12) A bare network error. Last of the retry kinds: when a fetch failure or a
     #     heartbeat timeout is also there, the reset is their echo.
     res = named("network_transient")
     if res:
         return res
 
-    # 12) No resource signal but an error class or known exception: config cannot fix it.
+    # 13) No resource signal but an error class or known exception: config cannot fix it.
     #     Every exception is extracted, so this must stay last or it catches broadcast OOM.
     if log.get("non_resource_class") or log.get("non_resource_exception"):
         mode = log.get("non_resource_class") or log.get("non_resource_exception")
         why.append("no resource signal: not OOMKilled, exit 52, MemoryError, disk or broadcast")
         return out("non_resource", mode)
 
-    # 13) The driver failed with no executors at all.
+    # 14) The driver failed with no executors at all.
     if (ev.get("driver") or {}).get("exit_code") not in (0, None) and not ev["executors"]:
         why.append("the driver failed with no executors")
         return out("driver", "driver_only")
@@ -323,6 +338,42 @@ def classify(ev: dict) -> dict:
     for e in (log.get("exceptions") or [])[:5]:
         why.append(f"exception {e['class']}: {e['message'][:160]}")
     return out("unknown", None)
+
+
+def _mib(v) -> int:
+    """Spark memory setting ('640m', '1g', '512') -> MiB; a bare number is MiB. 0 if unreadable."""
+    t = str(v or "").strip().lower()
+    mult = {"k": 1 / 1024, "m": 1, "g": 1024, "t": 1024 * 1024}
+    try:
+        return int(float(t[:-1]) * mult[t[-1]]) if t[-1:] in mult else int(float(t))
+    except ValueError:
+        return 0
+
+
+def default_driver_overhead(cfg: dict) -> str:
+    """Return the memoryOverhead Spark gives a driver that sets none, as '<n>m'.
+
+    max(minMemoryOverhead, factor x driver memory): the floor is 384MiB; the factor is
+    0.1, or 0.4 on Kubernetes for a non-JVM (Python, R) application, unless the job sets
+    one. Without it a rule would take "unset" for "below every step" and could suggest
+    less than the driver already had.
+    """
+    conf = cfg.get("conf") or {}
+    factor = (conf.get("spark.driver.memoryOverheadFactor")
+              or conf.get("spark.kubernetes.memoryOverheadFactor"))
+    try:
+        factor = float(factor)
+    except (TypeError, ValueError):
+        factor = 0.4 if cfg.get("app_type") in ("Python", "R") else 0.1
+    floor = _mib(conf.get("spark.driver.minMemoryOverhead")) or 384
+    memory = _mib(cfg.get("driver_memory")) or 1024            # Spark's default is 1g
+    return f"{max(floor, int(memory * factor))}m"
+
+
+def default_value(path: str, cfg: dict) -> str | None:
+    """Return the value Spark applies to a rule's target_path the job did not set, if
+    this job type knows it. Only driver.memoryOverhead today."""
+    return default_driver_overhead(cfg) if path == "driver.memoryOverhead" else None
 
 
 def current_value(path: str, cfg: dict):

@@ -20,7 +20,7 @@ INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
    'failed stage has one task and no shuffle read: the source was read without splitting',
    true),
   ('driver',         'driver memory exhausted',
-   'driver log shows a failed broadcast hash relation build, or spark.driver.maxResultSize exceeded',
+   'driver log shows a failed broadcast hash relation build, or spark.driver.maxResultSize exceeded; or the driver container was OOMKilled (exit 137)',
    true),
   ('non_resource',   'failure unrelated to resources',
    'an ANSI error class (DIVIDE_BY_ZERO, CAST_INVALID_INPUT, ...) with no memory signal',
@@ -42,6 +42,14 @@ INSERT INTO remediation_rules
   -- driver container totals: 1433 / 2150 / 2867MiB. 3584Mi exceeds the node and stays Pending.
   ('driver', 1, NULL,
    'driver.memory', 'up', '["1g","1536m","2g"]', NULL),
+
+  -- mode container_sigkill: the kernel killed the driver's container, so the memory
+  -- was outside its heap and more heap would not help. An unset memoryOverhead is taken
+  -- as Spark's default (max(384m, factor x driver memory)), so the step is a real raise.
+  -- Seen on the commit-conflict writers: a 512m driver with 256m or 512m of overhead
+  -- was killed, 768m held.
+  ('driver', 0, 'mode:container_sigkill',
+   'driver.memoryOverhead', 'up', '["512m","768m","1g","1536m"]', NULL),
 
   -- mode arrow_alloc is the JVM off-heap running out, so raising pyspark.memory (a
   -- limit on the Python process) does nothing. The batch has to shrink.

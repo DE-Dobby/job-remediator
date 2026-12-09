@@ -107,12 +107,30 @@ def executor_total_mb(cfg: dict, path: str, value: str) -> int:
     return memory + overhead_mb + _spark_mib(parts["conf.spark.executor.pyspark.memory"])
 
 
+def driver_total_mb(cfg: dict, path: str, value: str) -> int:
+    """Return the driver container's memory request in MiB once the value is applied:
+    driver memory + memoryOverhead (Spark's default when the job sets none)."""
+    from remediator.jobtypes.spark import classifier
+    cfg = dict(cfg)
+    if path == "driver.memory":
+        cfg["driver_memory"] = value
+    elif path == "driver.memoryOverhead":
+        cfg["driver_overhead"] = value
+    memory = _spark_mib(cfg.get("driver_memory")) or 1024      # Spark's default is 1g
+    overhead = cfg.get("driver_overhead") or classifier.default_driver_overhead(cfg)
+    return memory + _spark_mib(overhead)
+
+
 def exceeds_node(cfg: dict, path: str, value: str) -> int | None:
     """Return the largest node's capacity in MiB if this value could never fit, else None.
 
-    A capacity of 0 means the nodes could not be read; nothing is concluded from it.
+    A driver.* setting is checked against the driver's container, anything else against
+    the executor's. A capacity of 0 means the nodes could not be read; nothing is
+    concluded from it.
     """
     capacity = node_capacity_mb()
-    if capacity and executor_total_mb(cfg, path, value) > capacity:
+    total = (driver_total_mb if path.startswith("driver.") else executor_total_mb)(
+        cfg, path, value)
+    if capacity and total > capacity:
         return capacity
     return None

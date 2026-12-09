@@ -54,6 +54,10 @@ class JobType(Protocol):
     def current_value(self, path: str, cfg: dict):
         """Return the value a rule's target_path has in a config snapshot, or None."""
 
+    def default_value(self, path: str, cfg: dict):
+        """Optional. Return the value in effect for a target_path the job did not set
+        (the platform's default), or None if unknown. A job type may leave it out."""
+
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
         """Return why this value must not be applied (it cannot run), or None."""
 

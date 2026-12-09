@@ -94,7 +94,8 @@ def _escalate(reason: str, rule_id: int | None = None) -> dict:
 
 
 def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict,
-           mode: str | None, current_value: Callable) -> dict:
+           mode: str | None, current_value: Callable,
+           default_value: Callable | None = None) -> dict:
     """Pick the first rule whose condition holds and say what it asks for. No database
     access.
 
@@ -109,6 +110,9 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
         cfg: the failed run's config snapshot.
         mode: failure_mode, for rules whose condition is 'mode:<value>'.
         current_value: the job type's reader, (target_path, cfg) -> value or None.
+        default_value: the job type's (target_path, cfg) -> the value in effect when the
+            job set none, or None if it does not know. Asked before the rule's
+            step_default, so a step is taken from what the job really ran with.
 
     Returns:
         Always `action`. For adjust: the rule and the from/to values. For retry and
@@ -133,6 +137,8 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
             return out
         steps = [str(s) for s in r["steps"]]
         cur_val = current_value(r["target_path"], cfg)
+        if cur_val is None and default_value is not None:
+            cur_val = default_value(r["target_path"], cfg)
         cur_val = str(cur_val) if cur_val is not None else r["step_default"]
         if cur_val in steps:
             i = steps.index(cur_val)
@@ -172,7 +178,8 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
 
 
 def suggest(conn, error_code: str, cfg: dict, mode: str | None,
-            current_value: Callable) -> dict:
+            current_value: Callable, default_value: Callable | None = None) -> dict:
     """Look the rules up in Postgres and choose what to do. See choose()."""
     retryable, rules = load(conn, error_code)
-    return choose(error_code, retryable, rules, cfg, mode, current_value)
+    return choose(error_code, retryable, rules, cfg, mode, current_value, default_value)
+

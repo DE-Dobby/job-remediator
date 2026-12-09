@@ -58,7 +58,7 @@ def handle(jt, app_name: str, store_row: bool = True) -> dict:
     conn = ledger.connect()
     try:
         sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
-                            jt.current_value)
+                            jt.current_value, getattr(jt, "default_value", None))
         _print_result(f"[{app_name}] {ev['state']}", cls, sug)
         if store_row:
             fid = ledger.store_failure(conn, ev, cls, sug, None, None, jt.store_details, jt.name,
@@ -88,7 +88,7 @@ def reclassify(apply: bool) -> int:
             ev = r["raw"]
             cls = jt.classify(ev)
             sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
-                                jt.current_value)
+                                jt.current_value, getattr(jt, "default_value", None))
             # Evidence and the no-suggestion reason are compared too: they are what a
             # human reads, so a change in their wording has to reach the stored rows.
             same = (cls["error_code"] == r["error_code"]

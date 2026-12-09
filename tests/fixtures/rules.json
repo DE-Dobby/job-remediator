@@ -49,6 +49,24 @@
       "allowed_delays": null
     },
     {
+      "rule_id": 31,
+      "error_code": "driver",
+      "condition": "mode:container_sigkill",
+      "target_path": "driver.memoryOverhead",
+      "direction": "up",
+      "steps": [
+        "512m",
+        "768m",
+        "1g",
+        "1536m"
+      ],
+      "step_default": null,
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null
+    },
+    {
       "rule_id": 2,
       "error_code": "driver",
       "condition": null,
