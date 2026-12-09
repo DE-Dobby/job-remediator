@@ -52,6 +52,7 @@ def _run(task="orphans", attempt=1):
 def test_the_unit_is_the_attempts_log_path(logdir):
     name = logdir("guard_candidate_cap")
     assert airflow_log.unit_name(_run()) == name == spark.JOB_TYPE.find(_run())
+    assert spark.JOB_TYPE.unit_name(_run()) == name
     assert spark.JOB_TYPE.find(_run(attempt=2)) is None
     assert airflow_log.parse_path(name) == {
         "dag_id": "demo_maintain", "run_id": RUN, "task_id": "orphans", "map_index": -1,
@@ -68,7 +69,8 @@ def test_collect_reads_the_task_and_leaves_the_rest_empty(logdir):
     assert ev["task"] == {
         "failed": True, "exception": "MaintenanceError",
         "message": "cat.demo_db.state: 고아 후보 1203개 > 1000 -> 수동 확인 필요",
-        "not_started": False, "submits": [{"name": "orphan-dry", "rc": 0, "seconds": 121}],
+        "not_started": False, "server": None,
+        "submits": [{"name": "orphan-dry", "rc": 0, "seconds": 121}],
         "rc": None, "spark_lines": 6, "cut_lines": 0}
     assert (ev["executors"], ev["driver"], ev["oom_killed"], ev["jvm_oom_exit"]) == ([], None, [], [])
     assert ev["history"]["failed_stages"] == [] and ev["config"]["conf"] == {}
@@ -198,4 +200,4 @@ def test_a_second_unreachable_attempt_is_not_waited_for_again(recorded, logdir):
 def test_observe_needs_the_task_log_collector(monkeypatch):
     monkeypatch.setattr(config, "SPARK_COLLECTOR", "kubernetes")
     with pytest.raises(SystemExit, match="airflow_log"):
-        cli.observe(None, "airflow:test")
+        cli.observe(spark.JOB_TYPE, None, "airflow:test")

@@ -49,7 +49,12 @@ class SparkJobType:
         not reach the driver pod, so attempts are told apart by this prefix instead. The
         token covers the whole identity of the run, so the same job name in two DAGs,
         two map indexes or two deployments never share a prefix.
+
+        Under the airflow_log collector nothing is submitted by this name: it is the
+        path of the attempt's task log.
         """
+        if source() is airflow_log:
+            return airflow_log.unit_name(run)
         ident = "\x1f".join((run.scheduler, run.workflow_id, run.task_id or run.job,
                              run.run_key or "", str(run.map_index), str(run.generation)))
         token = hashlib.sha1(ident.encode()).hexdigest()[:8]
