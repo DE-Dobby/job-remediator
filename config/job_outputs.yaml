@@ -29,8 +29,8 @@
 #         write_mode: merge
 #         rerun_safe: "yes"
 
-# The six failure-reproduction jobs (faults/jobs.yaml) are deliberately not listed: none
-# of them writes a table or a path. Each one ends in faults/jobs/_common.run(), whose
+# Six of the failure-reproduction jobs (faults/jobs.yaml) are deliberately not listed:
+# they write no table and no path. Each one ends in faults/jobs/_common.run(), whose
 # sink is Spark's "noop" format (the plan runs, nothing is stored):
 #
 #   udf_oom_killed, udf_pyspark_memory, jdbc_single_partition, skew_agg, ansi_error,
@@ -38,7 +38,30 @@
 #
 # The Spark event log every job writes (spark.eventLog.dir) is the platform's, not a
 # job output. Not being listed means re-run safety "unknown" in the ledger, although a
-# re-run of these jobs repeats nothing. tests/test_outputs.py fails if one of them
-# starts writing somewhere, so that this note is then replaced by a declaration.
+# re-run of these jobs repeats nothing.
+#
+# The three commit_conflict writers (faults/jobs/iceberg_commit_conflict.py) all replace
+# the same partition of one Iceberg table. Sharing this target is what groups their
+# commit conflicts into one incident. A re-run is safe: the partition is replaced as a
+# whole by rows that depend only on the writer, so running a writer twice leaves the
+# same rows. Whether a failed attempt committed needs no check for the same reason.
+#
+# tests/test_outputs.py checks this file against the jobs' code.
 
-jobs: []
+jobs:
+  - &writer
+    scheduler: airflow:local
+    workflow_id: spark_commit_conflict_a
+    task_id: run
+    job: commit_conflict_a
+    outputs: &orders
+      - kind: iceberg_table
+        identifier: lake.repro.orders
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - <<: *writer
+    workflow_id: spark_commit_conflict_b
+    job: commit_conflict_b
+  - <<: *writer
+    workflow_id: spark_commit_conflict_c
+    job: commit_conflict_c

@@ -21,22 +21,61 @@ def test_the_shipped_file_loads():
     assert len({(j["scheduler"], j.get("workflow_id"), j["task_id"]) for j in declared}) == len(declared)
 
 
-def test_the_reproduction_jobs_write_nothing_so_none_is_declared():
-    """Every reproduction job ends in the noop sink. If one starts writing a table or a
+WRITER = "iceberg_commit_conflict.py"
+
+
+def reproduction_jobs():
+    """Return (jobs that end in the noop sink, the commit-conflict writers)."""
+    jobs = yaml.safe_load((ROOT / "faults" / "jobs.yaml").read_text())["jobs"]
+    writers = {n for n, j in jobs.items() if j["main"] == WRITER}
+    return set(jobs) - writers, writers
+
+
+def declared_jobs():
+    return {j["job"]: j for j in cli.load_outputs(FILE)}
+
+
+def test_jobs_that_write_nothing_are_not_declared():
+    """Six reproduction jobs end in the noop sink. If one starts writing a table or a
     path, it has to be declared (and this test updated) rather than stay unlisted."""
-    names = set(yaml.safe_load((ROOT / "faults" / "jobs.yaml").read_text())["jobs"])
-    assert len(names) == 6
+    silent, _ = reproduction_jobs()
+    assert len(silent) == 6
     common = (JOBS / "_common.py").read_text()
     assert re.findall(r"\.write\b.*", common) == ['.write.format("noop").mode("overwrite").save()']
     writes = re.compile(r"\.write\b|\.save\(|saveAsTable|insertInto|writeTo|writeStream|"
                         r"INSERT |MERGE |CREATE TABLE", re.IGNORECASE)
-    for name in sorted(names):
+    for name in sorted(silent):
         code = (JOBS / f"{name}.py").read_text()
         assert "_common.run(" in code, name
         assert not writes.search(code), f"{name} writes something: declare it"
-    declared = {j.get("job") or j["task_id"] for j in cli.load_outputs(FILE)}
-    declared |= {(j.get("workflow_id") or "").removeprefix("spark_") for j in cli.load_outputs(FILE)}
-    assert not names & declared
+    assert not silent & set(declared_jobs())
+
+
+def test_the_commit_conflict_writers_declare_the_table_their_code_writes():
+    """The declaration has to name the job as the Airflow adapter will (deployment,
+    dag_id, task_id) and the table as the code does, or nothing is grouped."""
+    _, writers = reproduction_jobs()
+    assert writers == {"commit_conflict_a", "commit_conflict_b", "commit_conflict_c"}
+    declared = declared_jobs()
+    assert set(declared) == writers
+    code = (JOBS / WRITER).read_text()
+    catalog = re.search(r'^CATALOG = "(\w+)"', code, re.M).group(1)
+    namespace = re.search(r'^NAMESPACE = f"\{CATALOG\}\.(\w+)"', code, re.M).group(1)
+    table = re.search(r'^TABLE = f"\{NAMESPACE\}\.(\w+)"', code, re.M).group(1)
+    for name in writers:
+        d = declared[name]
+        # dags/spark_jobs.py: dag_id=f"spark_{job}", task_id="run"; the deployment name
+        # is REMEDIATOR_SCHEDULER's default.
+        assert (d["scheduler"], d["workflow_id"], d["task_id"]) == (
+            "airflow:local", f"spark_{name}", "run")
+        assert d["outputs"] == [{"kind": "iceberg_table",
+                                 "identifier": f"{catalog}.{namespace}.{table}",
+                                 "write_mode": "overwrite_partition", "rerun_safe": "yes"}]
+    # What the declaration says about the write is what the code does: one whole
+    # partition replaced, by rows that depend only on the writer.
+    assert code.count(".writeTo(TABLE).overwritePartitions()") == 1
+    assert not re.search(r"\.append\(\)|INSERT INTO|MERGE INTO|rand\(|uuid|current_timestamp", code)
+    assert "PARTITIONED BY (day)" in code and "'commit.retry.num-retries' = '0'" in code
 
 
 def test_a_declaration_is_read_and_checked(tmp_path):
