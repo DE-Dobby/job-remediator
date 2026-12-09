@@ -59,6 +59,37 @@ change to the classifier can be replayed against past failures (`make reclassify
 the failures waiting for a human are one query: `WHERE decision = 'escalate'`
 (`make failures` lists them with the reason).
 
+### What is recorded around a decision
+
+The first version of [docs/ontology.md](docs/ontology.md) (its section 8) is built. The
+rules still decide exactly as above; this adds what a later judge needs:
+
+- **Identity.** A job is (scheduler deployment, DAG, task), not its name; a run adds the
+  DAG run id and map index; a failure is keyed by the SparkApplication's uid. An attempt
+  Airflow gives no run id for is not judged and gets no overrides.
+- **One decision per failure.** A decision has an id, is written once, and judging the
+  same failure again returns it. The decision, its outcome row and its override are one
+  transaction. The next attempt stores the id of the decision it executes and every
+  setting it was submitted with.
+- **Outcomes** are states: `pending`, then `succeeded`, `failed_same` or `failed_other`;
+  `unobserved` when nothing came inside the window (`make outcomes` closes those);
+  `not_run` for an escalation. Only the three results are ever counted.
+- **Declared write targets** (`config/job_outputs.yaml`, loaded with `make outputs`):
+  which tables a job writes and whether a re-run is safe (`yes`, `no`, `unknown`; a job
+  that is not listed is `unknown`).
+- **`commit_conflict` grouping.** If other jobs that write the same declared target
+  failed with a commit conflict in the 10 minutes before, the failures are put in one
+  *suspected* incident with a confidence, and only the first one logs an alert
+  (`Decision.incident_id`, `Decision.alert`). The group never changes a decision.
+- **Jev in shadow mode.** For each failure the candidates are the rule's answer and, for
+  an as-is re-run, one delay the rule allows (`remediation_rules.allowed_delays`). Jev
+  scores each eligible one ("will the next attempt complete?"); the score is stored with
+  the model, prompt and policy version and is read by nothing. It is on only when
+  `JEV_API_KEY` is set in the worker's environment (never read from `.env`). What is
+  sent is built from an allow-list: error type, signal keys from a fixed vocabulary,
+  counts and the candidate's own knob. No log text, no configuration value, no job,
+  table, pod or host name. A slow, failing or malformed answer is stored as such.
+
 ### Three parts
 
 | Part | Knows about | Code |
@@ -67,18 +98,20 @@ the failures waiting for a human are one query: `WHERE decision = 'escalate'`
 | **Job type** | where a failed job's evidence is and how to classify it | `jobtypes/spark/` |
 | **Scheduler adapter** | how the scheduler names a run and asks "retry?" | `adapters/airflow*.py` |
 
-The core identifies an attempt by `RunIdentity(job, run_key, attempt)` and offers three
-calls. An adapter only translates:
+The core identifies an attempt by a `RunIdentity` (scheduler, workflow, task, run id, map
+index, attempt; `job` is a label) and offers three calls. An adapter only translates:
 
 ```python
-settings = core.overrides_for(run)            # before submitting: {target_path: value}
+settings = core.overrides_for(run)            # before submitting: {target_path: value};
+                                              # also records the attempt as submitted
 core.record_attempt(run, settings, succeeded) # after the attempt ended
 decision = core.judge(run)                    # after a failure: what to do next, and why
 ```
 
 `decision.action` is one of the four actions above; `decision.retry` is false exactly for
 `escalate`, `decision.applied` holds the one changed setting of an `adjust`, and
-`decision.delay_s` the wait of a `retry_after`.
+`decision.delay_s` the wait of a `retry_after`. `decision.decision_id` is the stored
+decision.
 
 Spark and Airflow are the only job type and adapter today. Another scheduler needs a new
 adapter; another kind of job needs a new job type (`jobtypes.JobType`) plus its own rows
@@ -172,13 +205,15 @@ stack. To point elsewhere, set the `REMEDIATOR_*` variables listed in
 make test
 ```
 
-The tests need no cluster and no database. They classify stored evidence (JSON fixtures in
-the collector's output shape), check the rule and stop logic, and play whole runs through
-the core. Six fixtures are from the failure-reproduction jobs. The fourteen for the
+The tests need no cluster, no database and no network. They classify stored evidence
+(JSON fixtures in the collector's output shape), check the rule and stop logic, and play
+whole runs through the core on an in-memory ledger: identity, repeated judgments,
+outcomes, grouping and shadow scoring with a fake Jev, including that no raw text leaves. Six fixtures are from the failure-reproduction jobs. The fourteen for the
 types detected by name are not cluster captures: they are the collector's output over
 hand-written pod objects and driver-log text that follows the cited source's message
-format. The SQL itself is tested only when
-`REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py`).
+format. The SQL itself (migrations, the decision transaction, the grouping query) is
+tested only when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py`
+and `tests/test_flow_db.py`).
 
 ## Roadmap
 
@@ -227,7 +262,25 @@ format. The SQL itself is tested only when
   internally, a class probed and not found) can label a failure that had another cause.
   Memory signals and deterministic causes are tested first to limit this.
 - `retry` and `retry_after` re-run the whole job. Whether that is safe after a partial
-  write is the job's own idempotency; the remediator does not check it.
+  write is the job's own idempotency. It can now be declared per job
+  (`config/job_outputs.yaml`), but the rules do not check it: it only gates the
+  alternative candidates a model is asked about.
+- Jev only scores, in shadow mode. No threshold is set, nothing it says is acted on, and
+  its scores have not been compared with outcomes: that it can judge failures at all is
+  untested. Shadow scoring was exercised with a fake client only, never against the
+  live API. Each failure waits for up to two Jev calls (`REMEDIATOR_JEV_TIMEOUT_S`,
+  default 3s each) before the retry decision is returned.
+- Grouping is for `commit_conflict` only and only between jobs whose write targets were
+  declared by hand; nothing reads lineage. The 10-minute window, the confidence
+  (1 − 1/members) and the 120s alternative delay are placeholders. The "alert" is a log
+  line; where it should go is not decided.
+- Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
+  output check, and the observation window (6h) is a placeholder. Airflow try numbers
+  are assumed to keep counting after a clear (`generation` stays 0).
+- Migration 05 stops writing `runs` (`attempt` replaces it) and no longer applies
+  overrides stored before it: they are keyed by job name, which does not say which job.
+- The Jev context, the candidates and the structured signals have no retention job yet;
+  raw evidence is kept as before.
 - Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,
   which is also the Airflow task's `retries + 1`). A `retry_after` delay postpones an
   attempt; it does not add one.
@@ -244,12 +297,17 @@ format. The SQL itself is tested only when
 remediator/
   core.py         RunIdentity, judge, overrides_for, record_attempt, stop conditions
   rules.py        rule engine: adjust (one lever, one step), retry, retry_after, escalate
-  ledger.py       all SQL: failures, runs, job_overrides
+  candidates.py   the concrete actions a failure could be answered with
+  shadow.py       what is sent to Jev (allow-list), scoring, thresholds
+  jev.py          Jev client (typesafe.ai)
+  ledger.py       all SQL: identity, failures, decisions, outcomes, overrides, incidents
   config.py       settings from the environment
-  cli.py          collect / classify / reclassify / judge
+  cli.py          collect / classify / reclassify / judge / declare-outputs / outcomes
   jobtypes/       job-type boundary; spark/ = collector, classifier, patterns (failure
-                  signatures by name), capacity check
+                  signatures by name), signals (fixed vocabulary), capacity check
   adapters/       scheduler adapters; airflow.py, airflow_spark.py
+config/         declared write targets of jobs
+docs/           ontology.md: the design this is the first version of
 dags/           Airflow DAGs — one per job
 tests/          unit tests and JSON fixtures
 infra/          cluster, manifests, SQL schema, migrations and seed, Airflow setup

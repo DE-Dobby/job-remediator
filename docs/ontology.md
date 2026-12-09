@@ -1,8 +1,9 @@
 # Ontology and knowledge graph for failure judgment
 
-Status: design draft, second revision. Nothing here is implemented. Statements about a
-production setup are marked **(assumption)**; the only setup this repo knows is the local
-k3d stack. Section 8 says which part is built first; everything else is the target shape.
+Status: design draft, second revision. The first version (section 8) is implemented;
+the README says what it does and where it stops. Everything else is the target shape.
+Statements about a production setup are marked **(assumption)**; the only setup this repo
+knows is the local k3d stack.
 
 ## 1. Purpose and scope
 
