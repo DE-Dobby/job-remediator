@@ -309,6 +309,51 @@ def stable_job_name(candidate: str | None, app_name: str) -> str | None:
     return candidate
 
 
+def _median(values: list) -> float:
+    """Return the median of a non-empty list (the mean of the middle two if even)."""
+    v = sorted(values)
+    mid = len(v) // 2
+    return v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2
+
+
+def task_read_spread(tasks: list[dict]) -> dict:
+    """Measure how unevenly a stage's partitions read their shuffle input, in bytes.
+
+    Wall time is no measure of it: a task attempt that was never started (rejected by an
+    executor that was shutting down, lost with its executor) lasts a few milliseconds,
+    and one that died of an OOM lasts as long as the heap did, so max/median of the
+    durations moves from run to run on the same input. Bytes and records read do not.
+
+    One number per partition (task index): the attempt that read the most. Attempts that
+    read nothing are left out. The heaviest partition is compared with the median of the
+    *other* partitions, so the measure also works when there are only two or three
+    (adaptive execution coalesces small partitions).
+
+    Args:
+        tasks: the task objects of a stage's `?details=true` answer.
+
+    Returns:
+        read_tasks: partitions that read shuffle input; read_max_bytes and
+        read_max_records: the heaviest partition; read_rest_bytes and read_rest_records:
+        the median of the others (None when there is no other).
+    """
+    best: dict = {}
+    for t in tasks:
+        m = ((t.get("taskMetrics") or {}).get("shuffleReadMetrics")) or {}
+        size = (m.get("remoteBytesRead") or 0) + (m.get("localBytesRead") or 0)
+        if size > 0 and size > best.get(t.get("index"), (0, 0))[0]:
+            best[t.get("index")] = (size, m.get("recordsRead") or 0)
+    parts = sorted(best.values(), reverse=True)
+    rest = parts[1:]
+    return {
+        "read_tasks": len(parts),
+        "read_max_bytes": parts[0][0] if parts else None,
+        "read_max_records": parts[0][1] if parts else None,
+        "read_rest_bytes": _median([p[0] for p in rest]) if rest else None,
+        "read_rest_records": _median([p[1] for p in rest]) if rest else None,
+    }
+
+
 def history_signals(app_id: str) -> dict:
     """Read failed stage shapes, executor peaks and the failed SQL plan.
 
@@ -320,12 +365,13 @@ def history_signals(app_id: str) -> dict:
     """
     stages, peaks, sql_ops = [], [], []
     for s in (history(f"applications/{app_id}/stages?status=FAILED") or []):
-        # Task times are absent from the stage list, so each stage needs a detail
+        # Per-task numbers are absent from the stage list, so each stage needs a detail
         # call. They are what the skew check reads.
         detail = history(f"applications/{app_id}/stages/{s.get('stageId')}/"
                          f"{s.get('attemptId')}?details=true") or {}
         raw = detail.get("tasks") or {}
-        tasks = sorted((t.get("duration") or 0) for t in raw.values()) if isinstance(raw, dict) else []
+        raw = list(raw.values()) if isinstance(raw, dict) else []
+        tasks = sorted((t.get("duration") or 0) for t in raw)
         stages.append({
             "stage_id": s.get("stageId"),
             "attempt_id": s.get("attemptId"),
@@ -334,6 +380,7 @@ def history_signals(app_id: str) -> dict:
             "spill": (s.get("memoryBytesSpilled") or 0) + (s.get("diskBytesSpilled") or 0),
             "task_max_ms": tasks[-1] if tasks else None,
             "task_median_ms": tasks[len(tasks) // 2] if tasks else None,
+            **task_read_spread(raw),
             "failure_reason": (s.get("failureReason") or "")[:500] or None,
         })
     for e in (history(f"applications/{app_id}/executors") or []):
@@ -430,6 +477,7 @@ def collect(app_name: str) -> dict:
             "app_type": spec.get("type"),
             "driver_memory": (spec.get("driver") or {}).get("memory"),
             "driver_cores": (spec.get("driver") or {}).get("cores"),
+            "driver_overhead": (spec.get("driver") or {}).get("memoryOverhead"),
             "executor_memory": (spec.get("executor") or {}).get("memory"),
             "executor_cores": (spec.get("executor") or {}).get("cores"),
             "executor_instances": (spec.get("executor") or {}).get("instances"),

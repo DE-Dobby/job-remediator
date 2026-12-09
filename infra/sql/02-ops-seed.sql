@@ -14,7 +14,7 @@ INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
    'PythonException ... MemoryError in the driver log, or OOMKilled with MapInPandas / ArrowEvalPython in the plan',
    true),
   ('skew_partition', 'skewed partition',
-   'large task max/median spread with heavy stage spill',
+   'executor exit 52 in a stage whose heaviest partition read 5x the shuffle bytes of the median other one, with spill, and not because its rows are wider',
    true),
   ('jdbc_partition', 'unpartitioned JDBC read',
    'failed stage has one task and no shuffle read: the source was read without splitting',

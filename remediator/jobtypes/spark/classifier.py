@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from remediator.jobtypes.spark import patterns
 
-SKEW_RATIO = 5          # task max / median at or above this counts as skew
+SKEW_RATIO = 5          # heaviest partition / median of the others, at or above: skew
 # Container waiting reasons that mean the image cannot be had (Kubernetes "Images" doc)
 IMAGE_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrImageNeverPull")
 # DisruptionTarget condition reasons (Kubernetes "Pod disruption conditions")
@@ -62,17 +62,45 @@ def _heap_mode(stages: list[dict], ops: list[str], log: dict) -> str:
     return "generic_heap"
 
 
-def _skewed_stage(stages: list[dict]) -> dict | None:
-    """Return the first failed stage that spilled and whose slowest task took at least
-    SKEW_RATIO times the median, or None.
+def _skewed_stage(stages: list[dict]) -> tuple[dict, str] | None:
+    """Return (stage, why) for the first failed stage that spilled and whose shuffle
+    input sits in one partition, or None.
 
-    Both are needed: a long task alone may be a slow source, and spill alone is an
-    evenly large shuffle.
+    Skew is uneven *partitions*, so it is read where partitions exist: in a stage that
+    reads a shuffle. The heaviest partition must have read at least SKEW_RATIO times the
+    bytes of the median other partition. Bytes, not time: see collector.task_read_spread.
+
+    Two shapes are not skew, because more partitions would not move them:
+
+      - a stage that reads no shuffle (the scan side of an aggregate) has no partitions
+        to split;
+      - a partition that is heavy because its rows are wide, not many (a collect_list of
+        a hot key arrives as one row): however the keys are spread, that row stays whole.
+        Told by bytes per record SKEW_RATIO times the other partitions'.
+
+    Both are left to the heap branch. Spill is required as before: uneven partitions
+    that fit in memory fail for another reason.
+
+    Evidence stored before the byte spread was collected has only task times; for it the
+    old test stands (slowest task at least SKEW_RATIO times the median).
     """
     for s in stages:
+        if (s.get("spill") or 0) <= 0:
+            continue
+        if "read_max_bytes" in s:
+            top, rest = s.get("read_max_bytes") or 0, s.get("read_rest_bytes") or 0
+            if not rest or top < SKEW_RATIO * rest:
+                continue
+            width = top / max(s.get("read_max_records") or 0, 1)
+            width_rest = rest / max(s.get("read_rest_records") or 0, 1)
+            if width >= SKEW_RATIO * width_rest:
+                continue
+            return s, (f"heaviest partition read {top / 2**20:.0f}MB, {top / rest:.0f}x "
+                       f"the median {rest / 2**20:.0f}MB of the other "
+                       f"{s.get('read_tasks', 0) - 1}")
         mx, md = s.get("task_max_ms") or 0, s.get("task_median_ms") or 0
-        if (s.get("spill") or 0) > 0 and md and mx >= SKEW_RATIO * md:
-            return s
+        if md and mx >= SKEW_RATIO * md:
+            return s, f"task max {mx}ms is {mx / md:.0f}x the median {md}ms"
     return None
 
 
@@ -184,11 +212,10 @@ def classify(ev: dict) -> dict:
         # A few partitions hold most of the rows. More heap only helps until the hot
         # partition grows again, so the lever is the partition count. Checked after the
         # single-task read: one task has no spread to measure.
-        s = _skewed_stage(stages)
-        if s:
-            why.append(f"failed stage {s['stage_id']}.{s['attempt_id']} task max "
-                       f"{s['task_max_ms']}ms is {s['task_max_ms'] / s['task_median_ms']:.0f}x "
-                       f"the median {s['task_median_ms']}ms · spill "
+        hit = _skewed_stage(stages)
+        if hit:
+            s, spread = hit
+            why.append(f"failed stage {s['stage_id']}.{s['attempt_id']} {spread} · spill "
                        f"{(s['spill'] or 0) / 2**20:.0f}MB")
             why.append("shuffle.partitions="
                        f"{cfg['conf'].get('spark.sql.shuffle.partitions', 'unset')}"
