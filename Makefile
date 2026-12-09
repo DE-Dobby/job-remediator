@@ -69,11 +69,13 @@ ops-db: ## create the ops database and load the schema, migrations and seed data
 	  (SELECT count(*) FROM failures) AS failures, (SELECT count(*) FROM attempt) AS attempts, \
 	  (SELECT count(*) FROM decision) AS decisions"
 
+# The release asset, not the chart repository: the repository index lists a digest the
+# asset does not have, and helm 4 refuses the download for it. The asset's files are
+# those of the v2.5.2 tag.
+OPERATOR_CHART := https://github.com/kubeflow/spark-operator/releases/download/v2.5.2/spark-operator-2.5.2.tgz
+
 operator: ## install the kubeflow spark-operator (chart 2.5.2)
-	helm repo add spark-operator https://kubeflow.github.io/spark-operator >/dev/null 2>&1 || true
-	helm repo update spark-operator >/dev/null
-	helm upgrade --install spark-operator spark-operator/spark-operator \
-	  --version 2.5.2 \
+	helm upgrade --install spark-operator $(OPERATOR_CHART) \
 	  --namespace spark-operator --create-namespace \
 	  --kube-context $(CTX) \
 	  -f infra/helm/spark-operator-values.yaml \
