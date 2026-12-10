@@ -4,8 +4,9 @@
 
 Classifies why a job failed and decides what to do about it: change the one setting that
 matches the cause and re-run, re-run as-is (now or after a delay), or stop and leave it
-for a human. Today it handles Spark jobs on Kubernetes (spark-operator) scheduled by
-Airflow.
+for a human. A job that does not fail but hangs past its deadline is judged the same
+way, from what it was doing, and stopped. Today it handles Spark jobs on Kubernetes
+(spark-operator) scheduled by Airflow.
 
 > Experimental. Runs on a local k3d cluster; not run in production yet.
 
@@ -117,6 +118,14 @@ core.record_attempt(run, settings, succeeded) # after the attempt ended
 decision = core.judge(run)                    # after a failure: what to do next, and why
 ```
 
+An attempt the scheduler ended itself, because its deadline passed, is judged with a
+reason and then stopped (see [A job that hangs](#a-job-that-hangs)):
+
+```python
+decision = core.judge(run, signal="timeout")  # collect from the job as it still runs
+core.stop_unit(run)                           # then stop it; a job that ended is kept
+```
+
 `decision.action` is one of the four actions above; `decision.retry` is false exactly for
 `escalate`, `decision.applied` holds the one changed setting of an `adjust`, and
 `decision.delay_s` the wait of a `retry_after`. `decision.decision_id` is the stored
@@ -195,7 +204,19 @@ Python and Airflow print, and all three were read in production task logs:
 | `service_unreachable` | `ConnectionRefusedError`, `[Errno 111] Connection refused` (also inside urllib's `URLError`) | `retry_after` 300s, twice, then `escalate` |
 | `http_read_timeout` | `ReadTimeout`, `Read timed out`, or the task SDK's `API_SERVER_ERROR … 'exception_type': 'ReadTimeout'` | `retry_after` 120s |
 
-33 error types and 37 rules in total. Rules live in Postgres, not in code:
+Four are for an attempt that timed out while its job was still running (see
+[A job that hangs](#a-job-that-hangs)). **Not reproduced on a cluster**: the evidence
+is read from fields of Kubernetes pods and Spark's REST API and from log lines named in
+[`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql).
+
+| Error type | Evidence | Action |
+|---|---|---|
+| `hang_no_executors` | the driver runs, no executor pod runs or is registered, and executors are Pending, unschedulable or were never created | `retry_after` 300s, once; `escalate` when they wait for an image |
+| `hang_stuck_stage` | an active stage has running tasks and none finished for `REMEDIATOR_HANG_IDLE_S` (default 600s) | `retry`, once |
+| `hang_stuck_commit` | the driver log ends inside a commit, or a query that writes has every task done and nothing finished for that long | `escalate` (the commit may have happened) |
+| `timeout_unknown` | none of these: tasks were still finishing (slow, not hung), the driver was busy outside any stage, it never started, or nothing could be read | `escalate` |
+
+37 error types and 42 rules in total. Rules live in Postgres, not in code:
 
 ```sql
 UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
@@ -203,6 +224,48 @@ UPDATE remediation_rules SET delay_s = 900 WHERE error_code = 'source_missing';
 UPDATE remediation_rules SET action = 'retry_after', delay_s = 300   -- instead of escalate
   WHERE error_code = 'pod_unschedulable';
 ```
+
+## A job that hangs
+
+A driver waiting for executors that never schedule, a task stuck on a connection, a
+commit that does not return: none of these fails, so nothing asks for a judgment.
+
+1. **The scheduler notices**, because only it knows the deadline. In Airflow that is
+   the task's `execution_timeout`, set per job (for the reproduction jobs, `timeout_s`
+   in [`faults/jobs.yaml`](faults/jobs.yaml)). Without one, a hung job is not detected.
+2. **The adapter says why the attempt ended.** A task that timed out fails with
+   `AirflowTaskTimeout`; the retry policy passes that on as
+   `core.judge(run, signal="timeout")`, so a timeout is never read as a crash. Airflow
+   calls the operator's `on_kill()` right after the timeout and before the policy,
+   and the Spark provider's `on_kill()` deletes the SparkApplication; on a timeout
+   `RemediatedSparkJob` skips that, so the job is still there to be read.
+3. **The job type reads the job while it lives**: its pods (Pending, unschedulable,
+   waiting for an image), the driver's own REST API through the API server's pod proxy
+   (active stages, their task counts, when a task of each last finished; the History
+   Server is asked if the driver does not answer), whether a query that writes is
+   running, and whether the driver log ends inside a commit. The attempt is stored as
+   a failed one that carries `signal: timeout` and, under `live`, the state it was
+   really in.
+4. **Rules decide** as for any other type; the cap on as-is re-runs and the cap across
+   runs apply. `hang_stuck_commit` is never re-run and has no candidate a model could
+   be asked about.
+5. **The job is stopped**, after the failure and its evidence are stored and whatever
+   was decided: `core.stop_unit(run)` deletes a SparkApplication that has not ended and
+   waits for its pods to go. A re-run never starts next to the attempt it replaces; if
+   the job cannot be stopped, the task is failed instead of re-run. The same happens
+   after any other judgment that finds the job still alive (a driver that stayed
+   Pending until the operator gave up). A job that failed by itself is kept, as before.
+
+To see what a running job would be read as, without stopping or storing anything:
+
+```sh
+python -m remediator.cli collect <app-name> --timeout
+```
+
+**Not run on a cluster.** The tests play it with hand-written pods, REST answers and
+log lines, and a fake Airflow failure; no job was made to hang on k3d, and the pod
+proxy call, the `kubectl delete` and Airflow's order of `on_kill()` and the retry
+policy (read in Airflow 3.3.2's task runner) were not exercised end to end.
 
 ## Quick start
 
@@ -369,7 +432,9 @@ leaves.
 Fixtures: seven are cluster captures, one per reproduction job that is not a writer. Fourteen, for the
 types detected by name, are the collector's output over hand-written pod objects and
 driver-log text in the cited source's message format. One is the commit-conflict writer:
-its log is the real driver log of the Docker run, the rest of it is hand-built. Thirteen
+its log is the real driver log of the Docker run, the rest of it is hand-built. Four are jobs
+that hung (`hang_*.json`, `timeout_*.json`): the collector's output over a hand-written
+SparkApplication, pods, driver log and REST answers (`tests/test_hang.py`). Thirteen
 Airflow task logs (`tests/fixtures/task_logs/`) are hand-written, with made-up tables,
 hosts and paths: five for Spark inside a task (two follow failures read in production
 logs, two are written from a job's exit codes, one did not fail) and eight for plain
@@ -396,18 +461,15 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
       restart from the checkpoint
 - [ ] Use history further: a value that fixed a job is already kept for its later runs;
       next, learn from fixes of similar jobs
-- [ ] Hang and SLA detection. Everything today starts from a failed attempt; a job that
-      hangs (a driver waiting for executors that never schedule, a stuck commit) never
-      fails, so nothing is judged. No detector exists. Where it would live:
-      - the *scheduler* notices, because only it knows the deadline: in Airflow a task
-        `execution_timeout`, or a deadline alert, set per job
-      - the adapter turns that into a failed attempt with a reason the core can see
-        (`core.judge(run, signal="timeout")`), so a timeout is told apart from a crash
-      - the job type classifies it from what it can still collect from the live job
-        (pending pods, the running stage and its task spread, time since the last
-        completed task) into types such as `hang_no_executors` or `hang_stuck_stage`
-      - rules then decide as for any other type; the adapter must delete the still-running
-        job before a re-run, which it does not do today
+- [x] Hang detection: a job that runs past its Airflow `execution_timeout` is judged
+      from the live job (`hang_no_executors`, `hang_stuck_stage`, `hang_stuck_commit`,
+      `timeout_unknown`) and stopped before any re-run
+      ([A job that hangs](#a-job-that-hangs)). Built and unit-tested; not run on a cluster
+- [ ] Next for hangs: reproduce each type on the cluster (no reproduction job exists) and
+      set `REMEDIATOR_HANG_IDLE_S` and the rules from it; a deadline that does not end
+      the task (an SLA or Airflow deadline alert, to judge a job that is late but may
+      still finish); a lever for a stuck task (speculation) where the output allows it;
+      a job left running by a worker that died
 - [x] First version of the knowledge graph ([`docs/ontology.md`](docs/ontology.md),
       section 8), as tables in the ledger: job, run and attempt identity, one immutable
       decision per failure with its outcome, declared write targets, `commit_conflict`
@@ -514,10 +576,30 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,
   which is also the Airflow task's `retries + 1`). A `retry_after` delay postpones an
   attempt; it does not add one.
-- Only failed attempts are judged. A hung job is not detected (see Roadmap), and a
-  Pending or `ImagePullBackOff` pod is judged only once the scheduler gives up on the
-  task. The failed attempt's SparkApplication is kept for its evidence and not deleted,
-  so a Pending pod stays queued; this is why `pod_unschedulable` escalates.
+- A hung job is detected only through the task's `execution_timeout`; a job without
+  one hangs unnoticed, and a deadline that should only warn (an SLA) is not handled.
+  The four hang types were never produced on a cluster (see
+  [A job that hangs](#a-job-that-hangs)). What "hung" means is one number,
+  `REMEDIATOR_HANG_IDLE_S`: no task of an active stage finished for that long. It is a
+  placeholder; a stage whose tasks each take longer than that is read as stuck.
+- The live picture needs the driver's REST API (`spark.ui.enabled`, the default) and
+  `get` on `pods/proxy` for whoever runs `kubectl`; otherwise the History Server is
+  asked, which knows a running application only if its event log can be read in
+  progress. With neither, a timeout is `timeout_unknown` unless the pods or the driver
+  log already say why. At most five active stages are read in detail, each with its
+  whole task list.
+- A stuck commit is told from log lines of Iceberg's `SparkWrite` and Spark's file and
+  V2 writers, within the last 4000 driver log lines. Another writer's commit, or a
+  commit whose lines were logged earlier than that, is not recognised and falls to
+  `timeout_unknown`. Stopping the job does not say whether the commit happened.
+- Between the timeout and the judgment the job is kept alive on purpose. If the worker
+  dies in between, or dies at any other time, the job stays running and the next
+  attempt is submitted next to it: the safety net only picks up units that failed.
+- `hang_stuck_stage` is re-run as-is once. A stage held by a skewed partition hangs the
+  same way again and costs a second deadline before it is escalated.
+- A Pending or `ImagePullBackOff` pod is judged only once the scheduler gives up on the
+  task. It is then deleted after the judgment, so it no longer stays queued;
+  `pod_unschedulable` still escalates, because whether waiting helps is not known.
 - `escalate` marks the failure in the ledger (`failures.decision`) and fails the task
   with the reason. Notifying someone is left to the scheduler's own alerting.
 
@@ -525,7 +607,8 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 
 ```
 remediator/
-  core.py         RunIdentity, judge, overrides_for, record_attempt, observe, stop conditions
+  core.py         RunIdentity, judge, overrides_for, record_attempt, stop_unit, observe,
+                  stop conditions
   rules.py        rule engine: adjust (one lever, one step), retry, retry_after, escalate
   candidates.py   the concrete actions a failure could be answered with
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds
@@ -536,8 +619,8 @@ remediator/
   config.py       settings from the environment
   cli.py          collect / classify / reclassify / judge / declare-outputs / outcomes /
                   observe (record only)
-  jobtypes/       job-type boundary; spark/ = collector (Kubernetes), airflow_log (task
-                  log), classifier, patterns (failure signatures by name), signals
+  jobtypes/       job-type boundary; spark/ = collector (Kubernetes; also reads and stops
+                  a job that is still running), airflow_log (task log), classifier, patterns (failure signatures by name), signals
                   (fixed vocabulary), capacity check; airflow_task/ = a task that is
                   not a Spark job; tasklog.py = reading Airflow task logs
                   (directory or airflow_api.py, the REST API)

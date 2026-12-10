@@ -8,7 +8,7 @@ knows is the local k3d stack.
 ## 1. Purpose and scope
 
 Today each failed attempt is judged alone: collect its signals, classify them into one of
-33 error types, follow the rule for that type. That is right when the cause sits inside
+37 error types, follow the rule for that type. That is right when the cause sits inside
 the job (a heap too small). It says nothing when the cause is shared:
 
 - Three jobs write the same Iceberg table and lose commits to each other.
@@ -34,7 +34,9 @@ before** (which action was taken, and what followed).
 
 - Replacing the classifier or the rules. The graph adds context; the rule for the error
   type stays the default answer.
-- Column-level lineage, data quality, cost optimisation, hang detection.
+- Column-level lineage, data quality, cost optimisation. Hang detection is built
+  outside the graph (README, "A job that hangs"): a timed-out attempt is a Failure like
+  any other, with the signal `task.timeout`.
 
 ## 2. Classes (nodes)
 
