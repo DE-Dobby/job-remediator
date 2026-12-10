@@ -1,11 +1,13 @@
 """Read Airflow task logs. Shared by the job types whose evidence is a task log.
 
-The logs are read from a directory in Airflow's layout (REMEDIATOR_AIRFLOW_LOG_DIR):
+An attempt's unit name is the path its log has in Airflow's layout:
 
     dag_id=<dag>/run_id=<run>/task_id=<task>[/map_index=<n>]/attempt=<try>.log
 
-Each line is one JSON record (Airflow 3 structured logging). That relative path is an
-attempt's unit name. Reading the log over Airflow's REST API is not built.
+REMEDIATOR_AIRFLOW_LOG_SOURCE says where the log is read: 'dir', that path under the
+log directory (REMEDIATOR_AIRFLOW_LOG_DIR), each line one JSON record (Airflow 3
+structured logging); or 'api', the same records from Airflow's REST API
+(jobtypes/airflow_api.py). The unit name is the same either way.
 
 Paths in object storage, result rows and anything shaped like a credential are removed
 from every text taken out of a log (scrub): the evidence is stored whole in the ledger.
@@ -24,6 +26,7 @@ import urllib.parse
 
 from remediator import config
 from remediator.errors import JobNotFound
+from remediator.jobtypes import airflow_api
 
 # The task runner's own error when it could not report to the scheduler, so the task
 # body never ran (Airflow task SDK, supervisor: "Could not reach the Execution API server")
@@ -49,6 +52,20 @@ def scrub(text: str) -> str:
     return _URL_USER.sub("://<removed>@", text)
 
 
+def source() -> str:
+    """Return where task logs are read: 'dir' or 'api'.
+
+    Raises:
+        ValueError: if REMEDIATOR_AIRFLOW_LOG_SOURCE names neither.
+    """
+    if config.SPARK_COLLECTOR == "airflow_api":
+        return "api"
+    if config.AIRFLOW_LOG_SOURCE not in ("dir", "api"):
+        raise ValueError(f"REMEDIATOR_AIRFLOW_LOG_SOURCE='{config.AIRFLOW_LOG_SOURCE}': "
+                         f"must be dir or api")
+    return config.AIRFLOW_LOG_SOURCE
+
+
 def root() -> pathlib.Path:
     """Return the configured log directory.
 
@@ -61,16 +78,27 @@ def root() -> pathlib.Path:
     return pathlib.Path(config.AIRFLOW_LOG_DIR)
 
 
-def unit_name(run) -> str:
+def unit_path(dag_id: str, run_id: str, task_id: str, map_index: int, attempt: int) -> str:
     """Return the log path of one attempt, relative to the log directory."""
-    mapped = f"map_index={run.map_index}/" if run.map_index >= 0 else ""
-    return (f"dag_id={run.workflow_id}/run_id={run.run_key}/"
-            f"task_id={run.task_id or run.job}/{mapped}attempt={run.attempt}.log")
+    mapped = f"map_index={map_index}/" if map_index is not None and map_index >= 0 else ""
+    return f"dag_id={dag_id}/run_id={run_id}/task_id={task_id}/{mapped}attempt={attempt}.log"
+
+
+def unit_name(run) -> str:
+    """Return the unit name of one attempt: its log path."""
+    return unit_path(run.workflow_id, run.run_key, run.task_id or run.job, run.map_index,
+                     run.attempt)
 
 
 def find(run) -> str | None:
-    """Return the attempt's log path if the log exists, else None."""
+    """Return the attempt's unit name if its log exists, else None."""
     name = unit_name(run)
+    if source() == "api":
+        try:
+            airflow_api.log_records(name, parse_path(name))
+        except JobNotFound:
+            return None
+        return name
     return name if (root() / name).is_file() else None
 
 
@@ -102,8 +130,11 @@ def read(app_name: str) -> list[dict]:
     """Return the records of one attempt's log.
 
     Raises:
-        JobNotFound: if there is no such log under the log directory.
+        JobNotFound: if there is no such log under the log directory, or Airflow's API
+            has none.
     """
+    if source() == "api":
+        return airflow_api.log_records(app_name, parse_path(app_name))
     base = root().resolve()
     path = (base / app_name).resolve()
     if base not in path.parents or not path.is_file():
@@ -134,14 +165,27 @@ def task_failed(r: dict) -> bool:
     return r.get("level") in ("error", "critical") and r.get("logger") == "task"
 
 
-def failed_units() -> list[str]:
-    """Return the path of every attempt log under the log directory that shows a failure."""
+def failed_units(dags: list[str] | None = None, since: str | None = None) -> list[str]:
+    """Return the unit name of every failed attempt.
+
+    From the log directory: every attempt log that shows a failure. From the API: every
+    attempt Airflow recorded as failed.
+
+    Args:
+        dags: only these dag_ids; None for all.
+        since: only attempts started at or after this ISO time. The API source only.
+    """
+    if source() == "api":
+        return airflow_api.failed_units(dags, since)
     base = root()
     out = []
     for path in sorted(base.glob("dag_id=*/run_id=*/task_id=*/**/attempt=*.log")):
+        name = path.relative_to(base).as_posix()
+        if dags and parse_path(name)["dag_id"] not in dags:
+            continue
         recs = records(path.read_text(encoding="utf-8", errors="replace"))
         if any(task_failed(r) for r in recs):
-            out.append(path.relative_to(base).as_posix())
+            out.append(name)
     return out
 
 

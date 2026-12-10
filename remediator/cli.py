@@ -29,6 +29,7 @@ import yaml
 
 from remediator import config, core, jobtypes, ledger, rules
 from remediator.errors import JobNotFound
+from remediator.jobtypes import airflow_api
 
 
 def _print_result(tag: str, cls: dict, sug: dict) -> None:
@@ -148,7 +149,8 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
     return jobs
 
 
-def observe(jt, dags: list[str] | None, scheduler: str, log=print) -> list[dict]:
+def observe(jt, dags: list[str] | None, scheduler: str, log=print,
+            since: str | None = None) -> list[dict]:
     """Record a decision for every failed attempt in the Airflow task log directory.
 
     Attempts are taken in the order they failed, so each is judged, and grouped, knowing
@@ -159,6 +161,7 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print) -> list[dict]
             airflow_log collector.
         dags: only these dag_ids, or None for all.
         scheduler: name of the Airflow deployment the logs come from.
+        since: only attempts started at or after this ISO time (the API source only).
 
     Returns:
         One row per failed attempt: unit, dag, run, task, attempt, error_code,
@@ -174,11 +177,10 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print) -> list[dict]
         from remediator.jobtypes.spark import airflow_log, source
         if source() is not airflow_log:
             raise SystemExit("observe reads Airflow task logs: set REMEDIATOR_SPARK_COLLECTOR="
-                             "airflow_log, or pass --job-type airflow_task for tasks that "
-                             "are not Spark jobs")
-    units = [(tasklog.parse_path(u), u) for u in jt.failed_units()]
-    units = [(i, u, jt.collect(u)) for i, u in units
-             if i["attempt"] and i["run_id"] and (not dags or i["dag_id"] in dags)]
+                             "airflow_log (or airflow_api), or pass --job-type airflow_task "
+                             "for tasks that are not Spark jobs")
+    units = [(tasklog.parse_path(u), u) for u in tasklog.failed_units(dags, since)]
+    units = [(i, u, jt.collect(u)) for i, u in units if i["attempt"] and i["run_id"]]
     units.sort(key=lambda x: (x[2]["failed_at"] or "", x[1]))
     rows = []
     for ident, unit, _ev in units:
@@ -256,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dag", action="append", help="only this dag_id; may be repeated")
     p.add_argument("--scheduler", default=config.SCHEDULER,
                    help="name of the Airflow deployment the logs come from")
+    p.add_argument("--since", help="only attempts started at or after this ISO time, when "
+                                   "the logs are read over the API")
     p.add_argument("--json", action="store_true", help="print the rows as JSON")
     args = ap.parse_args(argv)
     jt = jobtypes.get(args.job_type)
@@ -293,8 +297,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.log_dir:
             config.AIRFLOW_LOG_DIR = args.log_dir
         config.SCHEDULER = args.scheduler      # the collectors name the unit's cluster by it
-        rows = observe(jt, args.dag, args.scheduler,
-                       log=(lambda _m: None) if args.json else print)
+        try:
+            rows = observe(jt, args.dag, args.scheduler,
+                           log=(lambda _m: None) if args.json else print, since=args.since)
+        except airflow_api.AirflowApiError as exc:
+            raise SystemExit(str(exc))
         if args.json:
             print(json.dumps(rows, ensure_ascii=False, indent=2))
         else:

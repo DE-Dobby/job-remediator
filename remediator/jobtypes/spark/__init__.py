@@ -3,8 +3,9 @@ REMEDIATOR_SPARK_COLLECTOR; what is done with it is the same either way.
 
     collector.py    'kubernetes': signals from the SparkApplication CR, pods, driver
                     log and History Server (spark-operator)
-    airflow_log.py  'airflow_log': signals from the Airflow task log of a spark-submit
-                    run inside a task (no Kubernetes, no History Server)
+    airflow_log.py  'airflow_log', 'airflow_api': signals from the Airflow task log of a
+                    spark-submit run inside a task (no Kubernetes, no History Server),
+                    read from the log directory or over Airflow's REST API
     classifier.py   signals -> error_code / failure_mode
     patterns.py     failure signatures told apart by exception or error-condition name
     capacity.py     would the changed setting still fit on a node
@@ -18,7 +19,8 @@ from remediator import config
 from remediator.jobtypes.spark import (airflow_log, capacity, classifier,  # noqa: I001
                                        collector, signals)
 
-COLLECTORS = {"kubernetes": collector, "airflow_log": airflow_log}
+# airflow_api is airflow_log with the task log read over Airflow's REST API (tasklog.py)
+COLLECTORS = {"kubernetes": collector, "airflow_log": airflow_log, "airflow_api": airflow_log}
 
 
 def source():

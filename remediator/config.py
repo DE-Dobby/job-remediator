@@ -4,7 +4,13 @@ the value the local k3d stack uses.
     REMEDIATOR_SPARK_COLLECTOR   where a Spark failure's evidence is read: 'kubernetes'
                               (SparkApplication, pods, History Server) or 'airflow_log'
                               (the Airflow task log of a spark-submit run in a task)
-    REMEDIATOR_AIRFLOW_LOG_DIR   Airflow's task log directory, for the airflow_log collector
+    REMEDIATOR_AIRFLOW_LOG_SOURCE   where Airflow task logs are read: 'dir' (the log
+                              directory) or 'api' (Airflow's REST API).
+                              REMEDIATOR_SPARK_COLLECTOR=airflow_api is airflow_log with 'api'
+    REMEDIATOR_AIRFLOW_LOG_DIR   Airflow's task log directory, for source 'dir'
+    REMEDIATOR_AIRFLOW_API_URL   Airflow's base URL, for source 'api'; _TIMEOUT_S per
+                              request, _MAX_PAGES of one log. Its credentials are read
+                              from the process environment only (jobtypes/airflow_api.py)
     REMEDIATOR_KUBE_CONTEXT   kubectl context; empty means kubectl's own default
     REMEDIATOR_NAMESPACE      namespace the jobs run in
     REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
@@ -61,6 +67,10 @@ def get(name: str, default: str | None = None) -> str | None:
 
 SPARK_COLLECTOR = get("REMEDIATOR_SPARK_COLLECTOR", "kubernetes")
 AIRFLOW_LOG_DIR = get("REMEDIATOR_AIRFLOW_LOG_DIR", "")
+AIRFLOW_LOG_SOURCE = get("REMEDIATOR_AIRFLOW_LOG_SOURCE", "dir")
+AIRFLOW_API_URL = get("REMEDIATOR_AIRFLOW_API_URL", "")
+AIRFLOW_API_TIMEOUT_S = float(get("REMEDIATOR_AIRFLOW_API_TIMEOUT_S", "10"))
+AIRFLOW_API_MAX_PAGES = int(get("REMEDIATOR_AIRFLOW_API_MAX_PAGES", "50"))
 KUBE_CONTEXT = get("REMEDIATOR_KUBE_CONTEXT", "k3d-spark-ar")
 NAMESPACE = get("REMEDIATOR_NAMESPACE", "spark")
 HISTORY_URL = get("REMEDIATOR_HISTORY_URL", "http://localhost:18080/api/v1").rstrip("/")
