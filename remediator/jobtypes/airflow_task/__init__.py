@@ -252,6 +252,10 @@ class AirflowTaskJobType:
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
         return None
 
+    def nothing_written(self, ev: dict, cls: dict) -> str | None:
+        """A task whose body never ran wrote nothing; of any other, nothing is known."""
+        return "the task body never ran" if (ev.get("task") or {}).get("not_started") else None
+
     def usage(self, ev: dict) -> tuple[float | None, float | None]:
         return ev.get("duration_s"), None
 

@@ -69,6 +69,11 @@ class JobType(Protocol):
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
         """Return why this value must not be applied (it cannot run), or None."""
 
+    def nothing_written(self, ev: dict, cls: dict) -> str | None:
+        """Optional. Return why this attempt cannot have written anything (it never
+        started), or None if it may have. Asked before re-running a job whose outputs
+        are not declared re-run safe. A job type that leaves it out never says so."""
+
     def usage(self, ev: dict) -> tuple[float | None, float | None]:
         """Return (duration_s, core_hours) of the attempt."""
 

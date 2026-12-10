@@ -33,7 +33,7 @@ def db(monkeypatch, evidence):
         cur.execute(f"SET search_path TO {schema}")
         for f in ("01-ops-schema.sql", "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
                   "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
-                  "07-ops-migrate-recurrence.sql",
+                  "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -185,6 +185,36 @@ def test_commit_conflict_group_and_shadow_scores(db):
         ("rule", "retry_after", None)]
     assert fake.states[2]["failure"]["other_jobs_failing_on_same_table"] == 1
     assert db["q"]("SELECT count(*) FROM signals WHERE key = 'exception=CommitFailedException'") == [(3,)]
+
+
+def test_a_job_declared_unsafe_is_not_rerun_unless_nothing_was_written(db):
+    """The declaration through the real sync, the gate through core.judge, the reason in
+    the columns `make failures` reads."""
+    assert ledger.sync_outputs(db["conn"], [
+        {"scheduler": "test", "workflow_id": "", "task_id": "appender", "job": "appender",
+         "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.events",
+                      "write_mode": "append", "rerun_safe": "no"}]}])["opened"] == 1
+    db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
+    submitted, refused = db["play"]("appender", "r1", {1: "executor_evicted", 2: None})
+    assert (refused.action, len(submitted)) == ("escalate", 1)
+    assert refused.reason.startswith("re-run refused: an output of this job is declared rerun_safe=no")
+    _, adjust = db["play"]("appender", "r2", {1: "skew_agg"})
+    assert adjust.action == "escalate"
+    _, allowed = db["play"]("appender", "r3", {1: "quota_exceeded"})   # never submitted
+    assert allowed.action == "retry_after" and "nothing was written" in allowed.reason
+    _, undeclared = db["play"]("other", "r1", {1: "executor_evicted"})
+    assert undeclared.action == "retry"
+    assert db["q"]("""SELECT f.action, d.action, d.rerun_safe, d.rerun_refused, o.status,
+                             f.decision, f.decision_reason = d.reason, d.candidate_id IS NULL
+                      FROM decision d JOIN failures f USING (failure_id)
+                      JOIN outcome o USING (decision_id) ORDER BY d.decision_id""") == [
+        ("retry", "escalate", "no", "declared_unsafe", "not_run", "escalate", True, True),
+        ("adjust", "escalate", "no", "declared_unsafe", "not_run", "escalate", True, True),
+        ("retry_after", "retry_after", "no", None, "pending", "retry_after", True, False),
+        ("retry", "retry", "unknown", None, "pending", "retry", True, False)]
+    assert db["q"]("SELECT count(*) FROM job_overrides") == [(0,)]
+    assert db["q"]("""SELECT kind, eligible, ineligible_reason LIKE 're-run refused%%'
+                      FROM candidate WHERE failure_id = 1""") == [("retry", False, True)]
 
 
 def test_jev_failing_is_recorded_and_the_rule_stands(db):

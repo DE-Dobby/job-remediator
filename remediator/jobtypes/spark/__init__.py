@@ -98,6 +98,32 @@ class SparkJobType:
                     f"({capacity_mb}MiB): the pod would stay Pending forever")
         return None
 
+    def nothing_written(self, ev: dict, cls: dict) -> str | None:
+        """Say why this attempt cannot have written anything, or None if it may have.
+
+        Only what the evidence shows, whatever the error type: the driver is where a
+        Spark job starts, so a driver that never ran wrote nothing.
+
+            task log    the task runner never started the task body
+            Kubernetes  the driver pod is still Pending (image pull, unschedulable), or
+                        no driver pod and no Spark application exist at all (the submit
+                        was refused, e.g. by a quota)
+
+        A driver that ran, however briefly, gives None: a failed commit, a lost executor
+        or an exception says nothing about what was written before it.
+        """
+        task = ev.get("task")
+        if task is not None:
+            return "the task body never ran" if task.get("not_started") else None
+        driver = ev.get("driver")
+        if driver is None:
+            if not ev.get("spark_app_id") and not ev.get("executors"):
+                return "no driver pod was created"
+            return None                     # the pod may only be gone by now
+        if driver.get("phase") == "Pending" and driver.get("exit_code") is None:
+            return "the driver pod never started"
+        return None
+
     def usage(self, ev: dict) -> tuple[float | None, float | None]:
         """core_hours is executor cores times instances times the run's duration."""
         cfg = ev["config"]
