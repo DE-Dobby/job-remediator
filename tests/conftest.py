@@ -455,6 +455,7 @@ class FixtureJobType:
     def __init__(self, evidence, script, blocked=None, failed_at=None, mutate=None):
         self.evidence, self.script, self.submitted = evidence, script, {}
         self._blocked, self.failed_at, self.mutate = blocked, failed_at, mutate
+        self.signals_seen, self.stopped = {}, []
 
     def unit_name(self, run):
         where = f"{run.workflow_id}." if run.workflow_id else ""
@@ -467,11 +468,14 @@ class FixtureJobType:
         name = self.unit_name(run)
         return name if name in self.submitted else None
 
-    def collect(self, app_name):
+    def collect(self, app_name, signal=None):
         attempt = int(app_name.rsplit("-t", 1)[1])
         fixture = self.script[attempt]
         ev = self.evidence(fixture or "ansi_error")
         ev.update(app_name=app_name, run_id=app_name, state="FAILED" if fixture else "COMPLETED")
+        self.signals_seen[attempt] = signal
+        if (ev.get("unit") or {}).get("uid"):    # one unit per attempt, as on a cluster
+            ev["unit"] = {**ev["unit"], "uid": f"{ev['unit']['uid']}/{app_name}"}
         if self.failed_at:
             ev["failed_at"] = self.failed_at
         cfg = ev["config"]
@@ -484,6 +488,17 @@ class FixtureJobType:
         if self.mutate:
             self.mutate(ev)
         return ev
+
+    def stop(self, app_name):
+        """A unit whose evidence has a `live` part was still running: stop it once."""
+        if app_name not in self.submitted or app_name in self.stopped:
+            return False
+        attempt = int(app_name.rsplit("-t", 1)[1])
+        if "live" not in self.evidence(self.script[attempt] or "ansi_error"):
+            return False
+        self.stopped.append(app_name)
+        del self.submitted[app_name]            # a deleted unit is no longer found
+        return True
 
     def blocked(self, cfg, path, value):
         return self._blocked(path, value) if self._blocked else None
@@ -522,8 +537,12 @@ def world(monkeypatch, evidence, ruleset):
     state = {"ledger": fake, "log": []}
 
     def play(job, run_key, script, blocked=None, jev=None, failed_at=None, mutate=None,
-             **identity):
+             signals=None, **identity):
         """Run attempts as a scheduler adapter would until success or a stop.
+
+        signals: attempt number -> the signal that attempt is judged with ('timeout'),
+        for attempts the scheduler ended itself. After each judgment the adapter stops
+        a unit that is still running.
 
         Returns:
             (job type, list of settings each attempt was submitted with, last Decision
@@ -541,7 +560,9 @@ def world(monkeypatch, evidence, ruleset):
             core.record_attempt(run, settings, ok, log=state["log"].append)
             if ok:
                 return jt, submitted, None
-            decision = core.judge(run, log=state["log"].append, jev_client=jev)
+            decision = core.judge(run, log=state["log"].append, jev_client=jev,
+                                  signal=(signals or {}).get(attempt))
+            core.stop_unit(run, log=state["log"].append)
             if not decision.retry:
                 break
         return jt, submitted, decision

@@ -8,11 +8,18 @@ Two kinds of branch. The memory and shuffle branches weigh several signals again
 other (exit codes, stage shape, the plan) and were checked against reproduction jobs.
 The branches after them go by a name alone: a pod status field, or an exception class or
 error condition listed in patterns.py. Those were not reproduced on a cluster.
+
+A third kind does not start from a failure at all: an attempt the scheduler ended
+because its deadline passed (evidence with signal 'timeout' and a `live` part). It is
+classified from what the job was doing when it was looked at (_timed_out), and never by
+the crash branches: an exception in the log of a job that was still running did not
+end it. Not reproduced on a cluster either.
 """
 from __future__ import annotations
 
 import re
 
+from remediator import config
 from remediator.jobtypes.spark import patterns
 
 SKEW_RATIO = 5          # heaviest partition / median of the others, at or above: skew
@@ -26,6 +33,8 @@ IMAGE_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrIma
 # DisruptionTarget condition reasons (Kubernetes "Pod disruption conditions")
 DISRUPTIONS = ("PreemptionByScheduler", "TerminationByKubelet", "EvictionByEvictionAPI",
                "DeletionByTaintManager")
+# Share of a stuck stage's tasks that are done, at or above: a few tasks hold it back
+STRAGGLER_DONE = 0.9
 
 
 # A maintenance task's own guard: more candidates to delete than its cap allows, so it
@@ -82,6 +91,112 @@ def _never_started(ev: dict, test) -> tuple[str, dict] | None:
     if executors and all(test(e) for e in executors):
         return "executor", executors[0]
     return None
+
+
+def _timed_out(ev: dict, why: list[str]) -> tuple[str, str]:
+    """Return (error_code, failure_mode) for a job that was still running when the
+    scheduler's deadline passed. Reads `live` (collector.live_signals); the first
+    matching branch wins.
+
+        the driver never ran     image_pull, pod_unschedulable (the existing types), or
+                                 timeout_unknown/driver_not_started
+        a commit is going on     hang_stuck_commit. First of the hangs: during a commit
+                                 no task runs and executors may already be released, so
+                                 it would otherwise look like the two below
+        no executor              hang_no_executors: the driver waits for executors that
+                                 are Pending, unschedulable or were never created
+        a stage does not move    hang_stuck_stage: tasks are running and none finished
+                                 for REMEDIATOR_HANG_IDLE_S
+        otherwise                timeout_unknown: still finishing tasks (slow, not
+                                 hung), a driver doing nothing a stage shows, or no
+                                 live evidence at all
+    """
+    live = ev["live"]
+    ex, stages, commit = live.get("executors") or {}, live.get("active_stages") or [], \
+        live.get("commit") or {}
+    idle, limit = live.get("idle_s"), config.HANG_IDLE_S
+    driver = ev.get("driver") or {}
+    why.append(f"the scheduler's deadline passed after {live.get('elapsed_s')}s; the job was "
+               f"still {live.get('state') or 'not started'}")
+
+    # The driver itself never ran: the same causes as a job that failed to start.
+    if driver.get("phase") != "Running":
+        if driver.get("waiting_reason") in IMAGE_REASONS:
+            why.append(f"driver pod {driver.get('pod_name')} is waiting: "
+                       f"{driver['waiting_reason']}")
+            return "image_pull", "driver_image"
+        if driver.get("unschedulable"):
+            why.append(f"driver pod {driver.get('pod_name')} is Pending, unschedulable: "
+                       f"{driver['unschedulable']}")
+            return "pod_unschedulable", "driver_pending"
+        waits = driver.get("waiting_reason")
+        why.append(f"the driver never ran: pod phase {driver.get('phase') or 'none (no pod)'}"
+                   f"{', waiting: ' + waits if waits else ''}")
+        return "timeout_unknown", "driver_not_started"
+
+    busy = sum(s.get("tasks_active") or 0 for s in stages)
+    if commit.get("open"):
+        why.append("the driver log ends inside a commit: one was started and nothing after "
+                   "it says it finished or was given up; it may or may not have happened")
+        return "hang_stuck_commit", commit.get("kind") or "table_commit"
+    if (live.get("write_running") and not busy and (live.get("stages_complete") or 0) > 0
+            and idle is not None and idle >= limit):
+        why.append(f"a query that writes is running, {live['stages_complete']} stage(s) "
+                   f"completed, no task is running and none finished for {idle:.0f}s: the "
+                   f"driver is past the tasks and has not finished the write")
+        return "hang_stuck_commit", "write_after_tasks"
+
+    # No executor is running, and something is waiting for one.
+    if not ex.get("running") and not ex.get("registered") and not busy:
+        pending, pods = ex.get("pending") or 0, ex.get("pods") or 0
+        waiting = pending or stages or (not pods and ex.get("requested")
+                                        and not ex.get("dynamic"))
+        if waiting:
+            pend = [e for e in ev["executors"] if e.get("phase") == "Pending"]
+            why.append(f"no executor is running: {ex.get('requested')} requested, "
+                       f"{pods} pod(s), {pending} Pending")
+            if pend and all(e.get("waiting_reason") in IMAGE_REASONS for e in pend):
+                why.append(f"executor pod {pend[0]['pod_name']} is waiting: "
+                           f"{pend[0]['waiting_reason']}")
+                return "hang_no_executors", "executor_image"
+            stuck = next((e for e in pend if e.get("unschedulable")), None)
+            if stuck:
+                why.append(f"executor pod {stuck['pod_name']} is unschedulable: "
+                           f"{stuck['unschedulable']}")
+                return "hang_no_executors", "unschedulable"
+            if pend:
+                return "hang_no_executors", "pending"
+            quota = next((e["message"] for e in ev["log"].get("exceptions") or []
+                          if "exceeded quota" in e["message"]), None)
+            if quota:
+                why.append(f"pod creation refused: {quota[quota.index('exceeded quota'):][:240]}")
+                return "quota_exceeded", "executor"
+            return "hang_no_executors", "none_created"
+
+    if busy and idle is not None:
+        s = max(stages, key=lambda x: x.get("tasks_active") or 0)
+        total, done = s.get("num_tasks") or 0, s.get("tasks_complete") or 0
+        shape = (f"stage {s.get('stage_id')}.{s.get('attempt_id')}: {done} of {total} tasks "
+                 f"done, {s.get('tasks_active')} running, the longest for "
+                 f"{s.get('longest_task_s')}s (finished ones took a median "
+                 f"{s.get('median_done_s')}s)")
+        if idle >= limit:
+            why.append(f"{shape}; no task finished for {idle:.0f}s (limit {limit}s)")
+            # Nearly done and held by a few tasks (skew, or one task stuck on a node or
+            # a connection), or not getting anywhere at all.
+            return "hang_stuck_stage", ("straggler" if total and done >= STRAGGLER_DONE * total
+                                        else "no_progress")
+        why.append(f"{shape}; a task finished {idle:.0f}s ago: slow, not hung. The deadline "
+                   f"or the job's resources are too small for it")
+        return "timeout_unknown", "still_progressing"
+
+    if live.get("ui") is None:
+        why.append("neither the driver's REST API nor the History Server answered: what "
+                   "the job was doing is not known")
+        return "timeout_unknown", "no_live_evidence"
+    why.append(f"{ex.get('running')} executor(s) running, no stage is active and no commit "
+               f"is logged: the driver is busy or waiting outside any stage")
+    return "timeout_unknown", "driver_idle"
 
 
 def _plan_has(ops: list[str], needle: str) -> bool:
@@ -222,6 +337,15 @@ def classify(ev: dict) -> dict:
     def out(code: str, mode: str | None) -> dict:
         return {"error_code": code, "failure_mode": mode, "evidence": why,
                 "error_class": error_class, "error_text": error_text}
+
+    # The scheduler ended the attempt while the job was still running. Nothing below
+    # applies: those branches read how a job died.
+    if ev.get("signal") == "timeout" and ev.get("live"):
+        error_class, error_text = "timeout", (
+            f"the scheduler's deadline passed after {ev['live'].get('elapsed_s')}s while "
+            f"the job was still {ev['live'].get('state') or 'not started'}")
+        why.clear()
+        return out(*_timed_out(ev, why))
 
     # 0) The scheduler task says why it ended (evidence from a task log only).
     if task:

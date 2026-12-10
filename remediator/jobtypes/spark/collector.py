@@ -6,12 +6,18 @@ Four sources:
     driver log            exceptions and their messages
     History Server REST   failed stage shape, executor peaks, failed SQL plan
 
+A job that did not fail but ran past its deadline (collect(..., signal="timeout")) is
+still alive, so a fifth source is read while it is: the driver's own REST API, for the
+stages that are running now (live_signals). stop() then deletes the SparkApplication.
+
 CLI: python -m remediator.cli collect <app-name>
 """
 from __future__ import annotations
 
+import datetime
 import json
 import re
+import statistics
 import subprocess
 import urllib.error
 import urllib.request
@@ -44,12 +50,40 @@ NON_RESOURCE_EXC = ("AnalysisException", "ParseException", "ArithmeticException"
 PYTHON_OPS = ("MapInPandas", "ArrowEvalPython", "BatchEvalPython", "FlatMapGroupsInPandas",
               "AggregateInPandas", "MapInArrow", "WindowInPandas")
 
+# SparkApplication states in which the driver has ended (spark-operator's
+# ApplicationStateType). In any other state the job may still be running.
+ENDED_STATES = ("COMPLETED", "FAILED", "SUBMISSION_FAILED", "FAILING", "SUCCEEDING")
+# Plan nodes of a query that writes (Spark's V1 and V2 write commands). Only whether one
+# is running is kept: the node's own text can name a table or a path.
+WRITE_OPS = ("AppendData", "OverwriteByExpression", "OverwritePartitionsDynamic",
+             "ReplaceData", "WriteDelta", "InsertIntoHadoopFsRelationCommand",
+             "InsertIntoHiveTable", "SaveIntoDataSourceCommand", "CreateTableAsSelect",
+             "ReplaceTableAsSelect", "WriteFiles")
+# What the driver logs when a commit starts and when it is over. A start with no end
+# after it is a commit that is still going on. Names from source, not from a cluster:
+#   Iceberg SparkWrite            "Committing <op> with N new data files to table <t>",
+#                                 then "Committed in <n> ms"; SnapshotProducer
+#                                 "Committed snapshot <id> (<op>)"
+#   Spark FileFormatWriter        "Start to commit write Job <uuid>.", then
+#                                 "Write Job <uuid> committed. Elapsed time: <n> ms."
+#   Spark WriteToDataSourceV2Exec "... is committing.", then "... committed."
+COMMIT_START = ((re.compile(r"Committing .{0,200}to table "), "table_commit"),
+                (re.compile(r"Start to commit write Job "), "file_commit"),
+                (re.compile(r" is committing\."), "table_commit"))
+COMMIT_END_RE = re.compile(r"Committed in \d+ ms|Committed snapshot |Write Job \S+ committed"
+                           r"| committed\.|[Aa]borting (?:commit|job|write)| aborted\.")
+LIVE_STAGES = 5          # active stages looked at in detail
+STOP_TIMEOUT_S = 120     # how long stop() waits for the job and its pods to be gone
+
+
+def _kubectl(*args: str) -> subprocess.CompletedProcess:
+    ctx = ["--context", config.KUBE_CONTEXT] if config.KUBE_CONTEXT else []
+    return subprocess.run(["kubectl", *ctx, *args], capture_output=True, text=True)
+
 
 def kubectl(*args: str) -> str:
     """Run kubectl against the configured context and return stdout."""
-    ctx = ["--context", config.KUBE_CONTEXT] if config.KUBE_CONTEXT else []
-    r = subprocess.run(["kubectl", *ctx, *args], capture_output=True, text=True)
-    return r.stdout
+    return _kubectl(*args).stdout
 
 
 def kubectl_json(*args: str) -> dict:
@@ -162,9 +196,14 @@ def failing_exception(lines: list[str]) -> dict:
     return out
 
 
+def driver_log(driver_pod: str) -> str:
+    """Return the last LOG_TAIL lines of a driver pod's log."""
+    return kubectl("-n", NAMESPACE, "logs", driver_pod, f"--tail={LOG_TAIL}")
+
+
 def log_signals(driver_pod: str) -> dict:
     """Read a driver pod's log and extract its error content. See parse_log()."""
-    return parse_log(kubectl("-n", NAMESPACE, "logs", driver_pod, f"--tail={LOG_TAIL}"))
+    return parse_log(driver_log(driver_pod))
 
 
 def parse_log(log: str) -> dict:
@@ -423,6 +462,228 @@ def history_signals(app_id: str) -> dict:
     return {"failed_stages": stages, "executor_peaks": peaks, "sql_ops": sql_ops,
             "sql_has_python": any(any(p in op for p in PYTHON_OPS) for op in sql_ops)}
 
+# ---------------------------------------------------------------- a job that is still running
+
+def driver_api(driver_pod: str, path: str, port: int = 4040):
+    """GET a path of a running driver's own REST API, or None if it does not answer.
+
+    The driver serves the same REST API as the History Server (`/api/v1/...`) on its UI
+    port for as long as it lives. It is reached through the API server's pod proxy, so
+    nothing has to be forwarded and it works from wherever kubectl does. The caller
+    needs `get` on `pods/proxy` in the namespace.
+    """
+    r = _kubectl("get", "--request-timeout=10s", "--raw",
+                 f"/api/v1/namespaces/{NAMESPACE}/pods/{driver_pod}:{port}/proxy/api/v1/{path}")
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _spark_time(text: str | None) -> datetime.datetime | None:
+    """Parse a time of Spark's REST API ('2026-11-20T03:11:38.123GMT'), or None."""
+    try:
+        return datetime.datetime.strptime(text or "", "%Y-%m-%dT%H:%M:%S.%fGMT").replace(
+            tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _since(then: datetime.datetime | None, now: datetime.datetime) -> float | None:
+    return None if then is None else round(max(0.0, (now - then).total_seconds()), 1)
+
+
+def commit_progress(log: str) -> dict:
+    """Say whether the driver log ends inside a commit: one was started and nothing
+    after it says it finished or was given up (COMMIT_START, COMMIT_END_RE).
+
+    Returns:
+        {open: bool, kind: 'table_commit' | 'file_commit' | None}. The line itself is
+        not kept: it names the table.
+    """
+    kind, started, ended = None, -1, -1
+    for i, line in enumerate(log.splitlines()):
+        hit = next((k for rx, k in COMMIT_START if rx.search(line)), None)
+        if hit:
+            kind, started = hit, i
+        elif COMMIT_END_RE.search(line):
+            ended = i
+    return {"open": started > ended, "kind": kind if started > ended else None}
+
+
+def stage_progress(stage: dict, tasks: list[dict], now: datetime.datetime) -> dict:
+    """Describe one active stage: how far it is, and how long since it last moved.
+
+    Args:
+        stage: its entry in the REST API's stage list.
+        tasks: the task objects of its `?details=true` answer; may be empty.
+        now: the time of the observation.
+
+    Returns:
+        num_tasks, tasks_active, tasks_complete, tasks_failed; running_s since the stage
+        was submitted; idle_s since one of its tasks last finished (since it was
+        submitted, if none has); longest_task_s, the longest a task still running has
+        run; median_done_s, the median run time of its finished tasks.
+    """
+    done = [t for t in tasks if t.get("status") == "SUCCESS"]
+    finished = [start + datetime.timedelta(milliseconds=t.get("duration") or 0)
+                for t in done if (start := _spark_time(t.get("launchTime")))]
+    last = max(finished, default=None)
+    running = [r for r in (_since(_spark_time(t.get("launchTime")), now)
+                           for t in tasks if t.get("status") == "RUNNING") if r is not None]
+    submitted = _spark_time(stage.get("submissionTime"))
+    return {
+        "stage_id": stage.get("stageId"),
+        "attempt_id": stage.get("attemptId"),
+        "num_tasks": stage.get("numTasks"),
+        "tasks_active": stage.get("numActiveTasks"),
+        "tasks_complete": stage.get("numCompleteTasks"),
+        "tasks_failed": stage.get("numFailedTasks"),
+        "running_s": _since(submitted, now),
+        "idle_s": _since(last or submitted, now),
+        "longest_task_s": max(running, default=None),
+        "median_done_s": (round(statistics.median((t.get("duration") or 0) for t in done) / 1000, 1)
+                          if done else None),
+    }
+
+
+def live_signals(cr: dict, pods: list[dict], log: str,
+                 now: datetime.datetime | None = None) -> dict:
+    """Read what a job that is still running is doing, for a job the scheduler gave up
+    waiting for.
+
+    Three questions, each from where it can be answered while the job lives:
+
+        does it have executors?   the pods (Pending, unschedulable, waiting for an
+                                  image) and the driver's executor list
+        is a stage moving?        the driver's REST API: the active stages, their task
+                                  counts and when a task of each last finished. If the
+                                  driver does not answer, the History Server is asked
+                                  (it knows a running application only when its event
+                                  log is readable in progress)
+        is it committing?         the driver log (commit_progress), and whether a query
+                                  that writes is running
+
+    Args:
+        cr: the SparkApplication.
+        pods: pod_signal() of its pods.
+        log: the driver log's text.
+        now: the time of the observation; the current time when left out.
+
+    Returns:
+        state, observed_at, elapsed_s; executors {requested, pods, running, pending,
+        unschedulable, image_wait, registered}; ui ('driver', 'history' or None);
+        active_stages (stage_progress, at most LIVE_STAGES), stages_complete, idle_s
+        (since anything last finished: the smallest of the active stages', or since the
+        last stage completed), write_running, commit.
+    """
+    now = now or _now()
+    status, spec = cr.get("status", {}), cr.get("spec", {})
+    app_id = status.get("sparkApplicationId", "")
+    driver = next((p for p in pods if p["role"] == "driver"), None)
+    executors = [p for p in pods if p["role"] == "executor"]
+    pending = [e for e in executors if e.get("phase") == "Pending"]
+    conf = spec.get("sparkConf", {}) or {}
+    started = None
+    try:
+        started = datetime.datetime.strptime(
+            status.get("lastSubmissionAttemptTime") or "", "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc)
+    except ValueError:
+        pass
+    out = {
+        "state": (status.get("applicationState") or {}).get("state") or "",
+        "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "elapsed_s": _since(started, now),
+        "executors": {
+            "requested": (spec.get("executor") or {}).get("instances"),
+            "dynamic": str(conf.get("spark.dynamicAllocation.enabled", "")).lower() == "true",
+            "pods": len(executors),
+            "running": sum(1 for e in executors if e.get("phase") == "Running"),
+            "pending": len(pending),
+            "unschedulable": sum(1 for e in pending if e.get("unschedulable")),
+            "image_wait": sum(1 for e in pending if e.get("waiting_reason")),
+            "registered": None,
+        },
+        "ui": None, "active_stages": [], "stages_complete": None, "idle_s": None,
+        "write_running": False, "commit": commit_progress(log),
+    }
+    if not app_id or not driver or driver.get("phase") != "Running":
+        return out                      # no driver to ask, and nothing has run
+
+    try:
+        port = int(conf.get("spark.ui.port") or 4040)
+    except ValueError:
+        port = 4040
+    base = f"applications/{app_id}"
+    stages = driver_api(driver["pod_name"], f"{base}/stages", port)
+    if stages is not None:
+        out["ui"], ask = "driver", lambda path: driver_api(driver["pod_name"], path, port)
+    else:
+        stages, ask = history(f"{base}/stages"), history
+        if stages is None:
+            return out
+        out["ui"] = "history"
+
+    active = [s for s in stages if s.get("status") == "ACTIVE"]
+    for s in active[:LIVE_STAGES]:
+        detail = ask(f"{base}/stages/{s.get('stageId')}/{s.get('attemptId')}?details=true") or {}
+        raw = detail.get("tasks") or {}
+        out["active_stages"].append(
+            stage_progress(s, list(raw.values()) if isinstance(raw, dict) else [], now))
+    done = [s for s in stages if s.get("status") == "COMPLETE"]
+    out["stages_complete"] = len(done)
+    idle = [s["idle_s"] for s in out["active_stages"] if s["idle_s"] is not None]
+    last_stage = max((t for t in (_spark_time(s.get("completionTime")) for s in done) if t),
+                     default=None)
+    out["idle_s"] = min(idle) if idle else _since(last_stage, now)
+    registered = ask(f"{base}/executors")
+    if registered is not None:
+        out["executors"]["registered"] = sum(1 for e in registered if e.get("id") != "driver")
+    for x in (ask(f"{base}/sql") or []):
+        if x.get("status") == "RUNNING" and any(
+                any(w in (n.get("nodeName") or "") for w in WRITE_OPS)
+                for n in (x.get("nodes") or [])):
+            out["write_running"] = True
+    return out
+
+
+def stop(app_name: str) -> bool:
+    """Delete a SparkApplication that has not ended, and wait until its pods are gone.
+
+    Called once the job's evidence is stored: a deleted SparkApplication takes its
+    pods, its driver log and its live REST API with it. A job that has ended
+    (ENDED_STATES) is left as it is; it holds no resources and is kept for its evidence.
+
+    Returns:
+        True if the job was still running and is now deleted; False if there was nothing
+        to stop (it has ended, or it does not exist).
+
+    Raises:
+        RuntimeError: if it could not be deleted, or its pods are still there after
+            STOP_TIMEOUT_S. The job may still be running.
+    """
+    cr = kubectl_json("-n", NAMESPACE, "get", "sparkapplication", app_name)
+    if not cr or (cr.get("status", {}).get("applicationState") or {}).get("state") in ENDED_STATES:
+        return False
+    r = _kubectl("-n", NAMESPACE, "delete", "sparkapplication", app_name,
+                 "--ignore-not-found", "--wait=true", f"--timeout={STOP_TIMEOUT_S}s")
+    if r.returncode != 0:
+        raise RuntimeError(f"could not delete SparkApplication '{app_name}': "
+                           f"{(r.stderr or r.stdout).strip()[:300]}")
+    # The pods go by garbage collection after their owner; a re-run must not start
+    # while the old driver can still write.
+    r = _kubectl("-n", NAMESPACE, "wait", "--for=delete", "pod",
+                 "-l", f"sparkoperator.k8s.io/app-name={app_name}", f"--timeout={STOP_TIMEOUT_S}s")
+    if r.returncode != 0:
+        raise RuntimeError(f"SparkApplication '{app_name}' is deleted but its pods are not "
+                           f"gone: {(r.stderr or r.stdout).strip()[:300]}")
+    return True
+
 
 def find(prefix: str) -> str | None:
     """Return the most recent SparkApplication whose name starts with the attempt's prefix."""
@@ -455,15 +716,20 @@ def _elapsed(start: str | None, end: str | None) -> float | None:
     return round((b - a).total_seconds(), 1)
 
 
-def collect(app_name: str) -> dict:
+def collect(app_name: str, signal: str | None = None) -> dict:
     """Collect every signal for one failed SparkApplication.
 
     Args:
         app_name: SparkApplication name.
+        signal: why the scheduler ended the attempt, if it was not the job failing:
+            'timeout' when its deadline passed. A job that is then still running is
+            read while it lives (live_signals) and recorded as a failed attempt: state
+            'FAILED', ended now, with the state it was really in under `live`.
 
     Returns:
         Identity, state, config snapshot, executor and driver pod signals, log signals
-        and History Server signals.
+        and History Server signals; `signal` and `live` for an attempt the scheduler
+        ended.
 
     Raises:
         JobNotFound: if the SparkApplication does not exist.
@@ -499,7 +765,14 @@ def collect(app_name: str) -> dict:
     labels = cr["metadata"].get("labels", {})
     job_name = labels.get("job-name") or stable_job_name(
         history_app_name(app_id) if app_id else None, app_name)
-    return {
+    log_text = driver_log(driver_pod)
+    state = status.get("applicationState", {}).get("state")
+    ended_at = status.get("terminationTime")
+    live = None
+    if signal and state not in ENDED_STATES:
+        live = live_signals(cr, pods, log_text)
+        state, ended_at = "FAILED", ended_at or live["observed_at"]
+    ev = {
         "app_name": app_name,
         # The name is unique only inside one namespace and can be reused; the uid cannot.
         "unit": {"cluster": config.KUBE_CONTEXT or "default", "namespace": NAMESPACE,
@@ -508,12 +781,11 @@ def collect(app_name: str) -> dict:
         # run_id equals the app name by convention; for external jobs it is the only id.
         "run_id": labels.get("run-id") or app_name,
         "spark_app_id": app_id,
-        "state": status.get("applicationState", {}).get("state"),
+        "state": state,
         "error_message": status.get("applicationState", {}).get("errorMessage"),
-        "failed_at": status.get("terminationTime"),
+        "failed_at": ended_at,
         "started_at": status.get("lastSubmissionAttemptTime"),
-        "duration_s": _elapsed(status.get("lastSubmissionAttemptTime"),
-                               status.get("terminationTime")),
+        "duration_s": _elapsed(status.get("lastSubmissionAttemptTime"), ended_at),
         "config": {
             # Python or R changes Spark's default memoryOverhead factor on Kubernetes
             "app_type": spec.get("type"),
@@ -531,6 +803,11 @@ def collect(app_name: str) -> dict:
         "driver": next((p for p in pods if p["role"] == "driver"), None),
         "oom_killed": [e for e in executors if e["reason"] == "OOMKilled" or e["exit_code"] == 137],
         "jvm_oom_exit": [e for e in executors if e["exit_code"] == 52],
-        "log": log_signals(driver_pod),
+        "log": parse_log(log_text),
         "history": hist,
     }
+    if signal:
+        ev["signal"] = signal
+    if live:
+        ev["live"] = live
+    return ev

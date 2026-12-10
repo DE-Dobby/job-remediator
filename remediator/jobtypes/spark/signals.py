@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 
+from remediator import config
 from remediator.jobtypes.spark import classifier, patterns
 
 # Container termination reasons Kubernetes itself sets.
@@ -103,6 +104,27 @@ def extract(ev: dict) -> list[tuple[str, str, str | None, str]]:
             add(f"submit.exit_code={sub['rc']}", "exit_code", sub["rc"], "task_log")
     if classifier.CANDIDATE_CAP_RE.search(task.get("message") or ""):
         add("task.guard=candidate_cap", "task_state", "candidate_cap", "task_log")
+
+    # An attempt the scheduler ended, and what the job was doing then (collector.live_signals)
+    if ev.get("signal") == "timeout":
+        add("task.timeout", "task_state", source="scheduler")
+    live = ev.get("live")
+    if live:
+        ex = live.get("executors") or {}
+        if not ex.get("running"):
+            add("live.executors=none", "live_state", "none")
+        if ex.get("pending"):
+            add("live.executors_pending", "live_state")
+        if (live.get("commit") or {}).get("open"):
+            add("live.commit_open", "live_state", source="log")
+        if live.get("write_running"):
+            add("live.write_running", "live_state", source="live")
+        if any(s.get("tasks_active") for s in live.get("active_stages") or []):
+            add("live.stage_active", "live_state", source="live")
+        if live.get("idle_s") is not None and live["idle_s"] >= config.HANG_IDLE_S:
+            add("live.idle", "live_state", source="live")
+        if live.get("ui") is None:
+            add("live.no_ui", "live_state", source="live")
 
     hist = ev.get("history") or {}
     for op in hist.get("sql_ops") or []:

@@ -1,7 +1,7 @@
 """Command line. Used by hand and by the Makefile; the operating path is a scheduler
 adapter calling core.
 
-    python -m remediator.cli collect <app-name>
+    python -m remediator.cli collect <app-name> [--timeout]  # --timeout: a job still running
     python -m remediator.cli classify <app-name> [--no-store]
     python -m remediator.cli classify --all                # every failed unit
     python -m remediator.cli reclassify [--apply]          # re-classify stored raw
@@ -232,6 +232,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("collect", help="print the collected signals of one failed unit")
     p.add_argument("app")
+    p.add_argument("--timeout", action="store_true",
+                   help="read a job that is still running the way a timed-out attempt is "
+                        "read, and print how it would be classified; nothing is stopped "
+                        "or stored")
     p = sub.add_parser("classify", help="collect, classify and store failures")
     p.add_argument("app", nargs="?")
     p.add_argument("--all", action="store_true", help="every unit in a failed state")
@@ -266,7 +270,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "collect":
         try:
-            print(json.dumps(jt.collect(args.app), ensure_ascii=False, indent=2))
+            ev = jt.collect(args.app, signal="timeout") if args.timeout else jt.collect(args.app)
+            print(json.dumps(ev, ensure_ascii=False, indent=2))
+            if args.timeout:
+                cls = jt.classify(ev)
+                print(f"-> {cls['error_code']}/{cls['failure_mode']}", file=sys.stderr)
+                for line in cls["evidence"]:
+                    print(f"   {line}", file=sys.stderr)
         except JobNotFound as exc:
             raise SystemExit(str(exc))
     elif args.cmd == "classify":

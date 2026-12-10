@@ -69,8 +69,18 @@ class SparkJobType:
             return airflow_log.find(run)
         return collector.find(self.unit_name(run))
 
-    def collect(self, app_name: str) -> dict:
+    def collect(self, app_name: str, signal: str | None = None) -> dict:
+        """Collect the unit's evidence. With a signal ('timeout') the attempt was ended
+        by the scheduler; only the Kubernetes collector can then read the job while it
+        is still running. A task log is read the same either way."""
+        if signal and source() is collector:
+            return collector.collect(app_name, signal=signal)
         return source().collect(app_name)
+
+    def stop(self, app_name: str) -> bool:
+        """Delete the SparkApplication if it has not ended; see collector.stop. Under a
+        task-log collector there is no unit this job type could stop."""
+        return collector.stop(app_name) if source() is collector else False
 
     def classify(self, ev: dict) -> dict:
         return classifier.classify(ev)

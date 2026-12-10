@@ -233,3 +233,31 @@ def test_the_shipped_declaration_groups_the_commit_conflict_writers(db):
                       JOIN incident_member m USING (incident_id) GROUP BY 1, 2""") == [
         ("suspected", "lake.repro.orders", 2)]
     assert db["q"]("SELECT DISTINCT eligible FROM candidate") == [(True,)]   # declared safe
+
+
+def test_a_hang_is_stored_like_any_failure_and_found_again_once_its_job_is_stopped(
+        db, monkeypatch, evidence):
+    """A timed-out attempt: the failure, its signals and the decision are rows like any
+    other, and after the job is stopped the decision is still found by the attempt."""
+    jt = FixtureJobType(evidence, {1: "hang_no_executors"})
+    monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+    run = RunIdentity("orders_daily", "nightly", 1, scheduler="test")
+    core.overrides_for(run, log=db["log"].append)
+    jt.submit(run, {})
+    d = core.judge(run, log=db["log"].append, jev_client=None, signal="timeout")
+    assert (d.action, d.delay_s, d.error_code) == ("retry_after", 300, "hang_no_executors")
+    assert core.stop_unit(run, log=db["log"].append) is True and jt.find(run) is None
+
+    assert db["q"]("""SELECT f.state, f.error_code, f.failure_mode, f.error_class, f.action,
+                             f.raw->>'signal', f.raw->'live'->>'state', a.state, o.status
+                      FROM failures f JOIN attempt a ON a.attempt_id = f.attempt_id
+                      JOIN decision d ON d.failure_id = f.failure_id
+                      JOIN outcome o ON o.decision_id = d.decision_id""") == [
+        ("FAILED", "hang_no_executors", "unschedulable", "timeout", "retry_after",
+         "timeout", "RUNNING", "FAILED", "pending")]
+    assert {"task.timeout", "live.executors=none"} <= {
+        r[0] for r in db["q"]("SELECT key FROM signals")}
+
+    again = core.judge(run, log=db["log"].append, jev_client=None, signal="timeout")
+    assert (again.decision_id, again.action, again.delay_s) == (d.decision_id, "retry_after", 300)
+    assert db["q"]("SELECT count(*) FROM decision") == [(1,)]

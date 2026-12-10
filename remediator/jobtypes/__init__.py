@@ -34,6 +34,8 @@ class JobType(Protocol):
         unit        {cluster, namespace, uid} of the failed unit, if the collector has it
         resource    optional: {kind, value, key} of the file or address the failure
                     points at; failures with one error_code and one key are grouped
+        signal      optional: why the scheduler ended the attempt, when the job did not
+                    fail by itself ('timeout')
     """
 
     name: str
@@ -45,8 +47,18 @@ class JobType(Protocol):
     def find(self, run: RunIdentity) -> str | None:
         """Return the app_name of the unit this attempt submitted, or None."""
 
-    def collect(self, app_name: str) -> dict:
-        """Collect the evidence for one unit. Raises JobNotFound if it does not exist."""
+    def collect(self, app_name: str, signal: str | None = None) -> dict:
+        """Collect the evidence for one unit. Raises JobNotFound if it does not exist.
+
+        `signal` is given only when the scheduler ended the attempt itself ('timeout':
+        its deadline passed). The unit may then still be running: collect what it is
+        doing, and return it as a failed attempt (state 'FAILED') that carries `signal`.
+        A job type that cannot tell the difference may ignore it."""
+
+    def stop(self, app_name: str) -> bool:
+        """Optional. Stop the unit if it is still running and return True; return False
+        if it has ended or is gone. Raise if it could not be stopped. Called after the
+        unit's evidence is stored: stopping may delete what collect() reads."""
 
     def classify(self, ev: dict) -> dict:
         """Return error_code, failure_mode, evidence, error_class and error_text."""

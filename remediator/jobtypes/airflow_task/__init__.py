@@ -236,7 +236,8 @@ class AirflowTaskJobType:
     def find(self, run) -> str | None:
         return tasklog.find(run)
 
-    def collect(self, app_name: str) -> dict:
+    def collect(self, app_name: str, signal: str | None = None) -> dict:
+        """A task log reads the same whatever ended the task; `signal` is not used."""
         return collect(app_name)
 
     def classify(self, ev: dict) -> dict:

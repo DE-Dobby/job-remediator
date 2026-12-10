@@ -29,6 +29,8 @@ the value the local k3d stack uses.
                               same way are counted
     REMEDIATOR_MAX_RECURRENCES    that many earlier runs in the window, and an as-is
                               re-run is no longer tried: the failure is escalated
+    REMEDIATOR_HANG_IDLE_S    a job that ran past its deadline is hung, not slow, when no
+                              task finished for this long
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
@@ -96,6 +98,9 @@ RESOURCE_WINDOW_S = int(get("REMEDIATOR_RESOURCE_WINDOW_S", "86400"))
 # Placeholders, not measured values.
 RECURRENCE_WINDOW_S = int(get("REMEDIATOR_RECURRENCE_WINDOW_S", "86400"))
 MAX_RECURRENCES = int(get("REMEDIATOR_MAX_RECURRENCES", "3"))
+# A job the scheduler gave up waiting for: this long without a finished task is a stage
+# that does not move; less is a job that is slow. A placeholder, not a measured value.
+HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")

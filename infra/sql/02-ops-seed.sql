@@ -261,8 +261,9 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('dependency_missing',   1, 'escalate',    NULL, NULL),
   -- The kubelet already retried the pull with back-off before this was collected.
   ('image_pull',           1, 'escalate',    NULL, NULL),
-  -- The Pending pod of the failed attempt is still there (the CR is kept for evidence).
-  -- A re-run would queue a second one behind it, so this is not retried.
+  -- The pod fits no node as things are. The Airflow adapter deletes the job that is
+  -- still Pending once it is judged, so a re-run would not queue behind it; whether
+  -- waiting helps depends on the cluster, so this stays a human's until someone says.
   ('pod_unschedulable',    1, 'escalate',    NULL, NULL),
   -- Quota frees up when other jobs in the namespace finish.
   ('quota_exceeded',       1, 'retry_after', 300,  NULL),
@@ -332,6 +333,54 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   -- A restart takes minutes. After two waits it is an outage, and a human's.
   ('service_unreachable', 1, 'retry_after', 300,  2),
   ('http_read_timeout',   1, 'retry_after', 120,  NULL)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
+-- A job that did not fail: the scheduler's deadline passed (Airflow execution_timeout)
+-- while it was still running. Classified from the job as it was then: its pods, the
+-- driver's REST API (active stages and their tasks) and the driver log. None of these
+-- was produced on a cluster; the names come from the cited sources.
+INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
+  -- Kubernetes: executor pods in phase Pending, PodScheduled=False / Unschedulable or
+  -- a waiting image; Spark REST API: /applications/<id>/executors lists the driver only
+  ('hang_no_executors', 'the driver waits for executors that never come',
+   'timed out while running: the driver runs, no executor pod runs or is registered, and executors are Pending, unschedulable or were never created',
+   true),
+  -- Spark REST API: /applications/<id>/stages (status ACTIVE, numActiveTasks,
+  -- numCompleteTasks) and /stages/<id>/<attempt>?details=true (task status, launchTime,
+  -- duration)
+  ('hang_stuck_stage',  'a stage with running tasks stopped moving',
+   'timed out while running: an active stage has running tasks and none of its tasks finished for REMEDIATOR_HANG_IDLE_S seconds',
+   true),
+  -- Iceberg SparkWrite logs "Committing <op> with N new data files to table <t>" and
+  -- then "Committed in <n> ms"; Spark FileFormatWriter "Start to commit write Job
+  -- <uuid>." and then "Write Job <uuid> committed."; WriteToDataSourceV2Exec "... is
+  -- committing." and then "... committed.". A start with no end is a commit under way.
+  -- Whether it happened is not known, as with commit_state_unknown.
+  ('hang_stuck_commit', 'the job hung while committing its output',
+   'timed out while running: the driver log ends inside a commit, or a query that writes is running with every task done and nothing finished for REMEDIATOR_HANG_IDLE_S seconds',
+   false),
+  ('timeout_unknown',   'timed out for no reason the live job shows',
+   'timed out while running and none of the above: tasks were still finishing (slow, not hung), the driver was busy outside any stage, it never started, or nothing could be read from it',
+   false)
+ON CONFLICT (error_code) DO NOTHING;
+
+-- delay_s and max_retries are starting values, not measured ones. Every re-run here
+-- costs a whole deadline before it is known to have failed again, so each is tried once.
+INSERT INTO remediation_rules
+  (error_code, priority, condition, action, delay_s, max_retries) VALUES
+  -- The kubelet already retried the pull with back-off for the whole deadline.
+  ('hang_no_executors', 1, 'mode:executor_image', 'escalate', NULL, NULL),
+  -- The stuck job is deleted before the re-run, so its Pending executors leave the
+  -- queue. Capacity frees up when other jobs finish; once.
+  ('hang_no_executors', 2, NULL, 'retry_after', 300, 1),
+  -- A task stuck on one node or one connection usually runs through on a new attempt;
+  -- a skewed one hangs again, and then it is a human's. Once.
+  ('hang_stuck_stage',  1, NULL, 'retry', NULL, 1),
+  -- The commit may have happened: a re-run could write the data twice. Someone has to
+  -- look at the table first. The stuck job is still stopped, so it cannot commit later.
+  ('hang_stuck_commit', 1, NULL, 'escalate', NULL, NULL),
+  -- Slow, not hung, or not known: the same job with the same deadline ends the same way.
+  ('timeout_unknown',   1, NULL, 'escalate', NULL, NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 UPDATE error_types SET job_type = 'airflow_task'

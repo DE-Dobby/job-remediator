@@ -10,7 +10,12 @@ A scheduler adapter needs three calls, all keyed by a RunIdentity:
     record_attempt(run, settings, ok)     after the attempt ended
     judge(run) -> Decision                after a failure: what to do next, and why
 
-A fourth call is for watching a scheduler without steering it:
+An attempt the scheduler ended itself, because its deadline passed, is judged with
+judge(run, signal="timeout"). Its job may still be running, so one more call follows:
+
+    stop_unit(run)                        stop what the attempt submitted, if it still runs
+
+A further call is for watching a scheduler without steering it:
 
     observe(run)                          judge and store, return nothing, change nothing
 
@@ -399,7 +404,30 @@ def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None =
     return g
 
 
-def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False) -> Decision:
+def _stored_decision(run: RunIdentity) -> Decision | None:
+    """Return the decision already made for this attempt's failure, or None.
+
+    For an attempt whose unit is gone: a job that was still running is stopped once it
+    is judged (stop_unit), and judging it again must still return the same decision.
+    A ledger that cannot be read answers None.
+    """
+    try:
+        conn = ledger.connect()
+        try:
+            ids = ledger.ensure_run(conn, run)
+            # previous_attempt reads the failure of attempt - 1
+            after = dataclasses.replace(run, attempt=run.attempt + 1)
+            mine = ledger.previous_attempt(conn, ids, after)
+            row = ledger.get_decision(conn, mine["failure_id"]) if mine else None
+            return _from_row(row, mine["failure_id"]) if row else None
+        finally:
+            conn.close()
+    except Exception:                      # noqa: BLE001
+        return None
+
+
+def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
+          signal: str | None = None) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
     The rule's action is followed unless a stop condition turns it into 'escalate'.
@@ -418,6 +446,11 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             (none if it is not set), None turns scoring off.
         record_only: store the decision with mode 'observe' and write no override, even
             for 'adjust'. See observe().
+        signal: why the scheduler ended the attempt, when the job did not fail by
+            itself: 'timeout' if its deadline passed. The job type then collects from
+            the job as it is, possibly still running, and classifies a hang instead of
+            a crash. Nothing is stopped here: the evidence is stored first, and the
+            adapter calls stop_unit() afterwards.
 
     Raises:
         NoRunIdentity: if the scheduler gave no run id. The attempt is not judged; a
@@ -428,9 +461,14 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
     jt = jobtypes.get(run.job_type)
     app = jt.find(run)
     if not app:
+        earlier = _stored_decision(run)
+        if earlier:
+            log(f"the unit is gone; already decided (decision_id={earlier.decision_id}): "
+                f"{earlier.action}")
+            return earlier
         return Decision(False, f"no {jt.name} job found for {jt.unit_name(run)}")
 
-    ev = jt.collect(app)
+    ev = jt.collect(app, signal=signal) if signal else jt.collect(app)
     cls = jt.classify(ev)
     signals = jt.signals(ev, cls)
     conn = ledger.connect()
@@ -531,6 +569,37 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         alert=not (group and group["incident_id"] and not group["alert"]))
     finally:
         conn.close()
+
+
+def stop_unit(run: RunIdentity, log=print) -> bool:
+    """Stop the unit this attempt submitted, if it is still running.
+
+    For the scheduler adapter, after judge(): an attempt the scheduler gave up on (its
+    deadline passed, or the job never started) leaves a job that still runs or still
+    waits in a queue. A re-run next to it would be two writers of one output, and a
+    queued one would start later with nobody waiting for it. The failure and its
+    evidence are in the ledger by then, which is why this is not part of judge():
+    stopping deletes what the job type collects from.
+
+    A unit that has ended is not touched; it is kept for its evidence, as before.
+
+    Returns:
+        True if a running unit was stopped; False if there was nothing to stop, or the
+        job type cannot stop units.
+
+    Raises:
+        Whatever the job type raises when the unit could not be stopped. It may still be
+        running: the adapter must not start a re-run.
+    """
+    if not run.identified:
+        return False
+    jt = jobtypes.get(run.job_type)
+    stop = getattr(jt, "stop", None)
+    app = jt.find(run) if stop else None
+    if not app or not stop(app):
+        return False
+    log(f"stopped {app}: it was still running; its evidence is stored")
+    return True
 
 
 def observe(run: RunIdentity, log=print) -> None:
