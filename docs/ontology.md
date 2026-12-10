@@ -748,6 +748,14 @@ Built first, for Airflow and spark-operator only:
 | Shadow scoring | two candidates: the rule's `retry` and one allowed `retry_after`. Jev scores both; on a validation sample a person labels them too |
 | Decisions | by the rules, exactly as today |
 
+Built since, outside that first version (README, "A task that is not a Spark job"):
+incidents keyed by the resource a failure points at (`incident.resource_key`, a file
+path or `host:port`) instead of a declared write target, and a cap on as-is re-runs
+counted across the runs of one job. The second is a rule in code, not a model's
+judgment: N earlier runs of the job with the same error type and resource inside a
+window turn `retry` into `escalate`, and the incident records the one failure that
+alerts for it (`incident.escalated_failure_id`).
+
 The structure part needs no history: declared targets plus live failures are enough for
 the grouping. The scoring part needs outcomes, and those come only with failures. Until
 enough exist, thresholds stay unset. Past failures cannot fill the gap: they have no

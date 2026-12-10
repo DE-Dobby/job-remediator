@@ -51,7 +51,12 @@ flowchart LR
 5. **Stop** (the decision becomes `escalate`) when the attempts are used up, the setting
    reached its ceiling, the same suggestion comes back, the new value would not fit on
    any node, or the run was already re-run as-is as often as allowed
-   (`REMEDIATOR_MAX_ASIS_RETRIES`, default 2, or the rule's `max_retries`).
+   (`REMEDIATOR_MAX_ASIS_RETRIES`, default 2, or the rule's `max_retries`). An as-is
+   re-run also stops when the failure recurs across runs: earlier runs of the same job
+   failed with the same error type, on the same resource where the failure names one,
+   `REMEDIATOR_MAX_RECURRENCES` times (default 3) within
+   `REMEDIATOR_RECURRENCE_WINDOW_S` (default one day). A cap counted inside one run
+   never stops a job whose every scheduled run fails once the same way.
 6. **Keep what worked.** When a run succeeds, the settings it changed are marked verified
    and later runs of that job start with them. Settings from a run that stopped are not
    carried over.
@@ -282,8 +287,21 @@ as a driver pod's log. Pod signals, stage shapes, the SQL plan and the Spark
 configuration are not in a task log and stay empty, so the memory branches that weigh
 them cannot fire and no `adjust` rule has a current value to step from. Storage paths
 (`s3://…`), result rows (`rows=[…]`) and anything shaped like a credential are removed
-while collecting, before the evidence is stored. The log is read from a directory;
-reading it over Airflow's REST API is not built.
+while collecting, before the evidence is stored.
+
+The log is read from the directory, or over Airflow 3's REST API when the directory
+cannot be mounted where the judgment runs: `REMEDIATOR_AIRFLOW_LOG_SOURCE=api` (for
+Spark, `REMEDIATOR_SPARK_COLLECTOR=airflow_api` says the same) with
+`REMEDIATOR_AIRFLOW_API_URL`. It only sends GET requests: one attempt's log
+(`…/taskInstances/{task}/logs/{try}`, following `continuation_token`), the failed task
+instances and their tries. Credentials are read from the process environment, never
+from `.env`: `REMEDIATOR_AIRFLOW_API_TOKEN` (a bearer token), or
+`REMEDIATOR_AIRFLOW_API_USER` and `_PASSWORD`, exchanged once at `POST /auth/token`
+because Airflow 3 takes no basic auth on `/api/v2`. A read-only account is enough. A
+missing log (404) is "no such attempt", not an error; a timeout
+(`REMEDIATOR_AIRFLOW_API_TIMEOUT_S`, default 10) or a refusal ends the judgment with an
+error and the scheduler's own retry settings apply. Checked by hand against a local
+Airflow 3.3.2; the tests use a fake server.
 
 ### A task that is not a Spark job
 
@@ -303,6 +321,13 @@ place of a declared write target. The first failure alerts on its own; every lat
 within `REMEDIATOR_RESOURCE_WINDOW_S` (default one day) of the last joins the incident
 and alerts nobody (`Decision.alert` is false). Grouping never changes a decision.
 
+When such a failure is escalated for recurring across runs, the incident remembers which
+failure said so (`incident.escalated_failure_id`): that one alerts, and the runs after
+it are escalated without a new alert. A recurring failure that names no resource is
+grouped by its own job (key `job:<id>`) for the same purpose. So an outage that fails a
+task every five minutes is two alerts, when it starts and when re-running is given up,
+however long it lasts.
+
 ### Recording only
 
 ```sh
@@ -310,6 +335,9 @@ REMEDIATOR_SPARK_COLLECTOR=airflow_log \
   python -m remediator.cli observe --log-dir /path/to/airflow/logs --dag my_spark_dag --scheduler airflow:prod-a
 python -m remediator.cli --job-type airflow_task \
   observe --log-dir /path/to/airflow/logs --dag my_check_dag --dag my_watch_dag --scheduler airflow:prod-a
+# the same over the REST API, for attempts started since a time
+REMEDIATOR_AIRFLOW_LOG_SOURCE=api REMEDIATOR_AIRFLOW_API_URL=http://airflow:8080 \
+  python -m remediator.cli --job-type airflow_task observe --dag my_check_dag --since 2026-01-01T00:00:00Z
 ```
 
 `observe` (alias `replay`) goes through every failed attempt in the log directory, in
@@ -396,9 +424,12 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
   Spark run by `spark-submit` inside an Airflow task, and plain Airflow tasks, from
   their task logs only, and for those only by `observe` (the Airflow adapters submit
   SparkApplications).
-- A resource incident stays inside one Airflow deployment, and a cap on re-runs inside
-  one run: a service that is down fails every scheduled run once, each is told to wait
-  and re-run, and only the incident says they are one outage.
+- A resource incident stays inside one Airflow deployment. The recurrence cap counts
+  runs of one job: ten jobs failing on one dead service each get their own three
+  re-runs before each is escalated.
+- Over the REST API, `observe` asks for every failed task instance and then for the
+  tries of each: one request per task instance. Use `--dag` and `--since` on a small
+  API server.
 - The task-log collector knows one job's conventions: the `spark| ` prefix, the
   `rc=<n>` line, exit code 3 and the Korean wording of its candidate-cap guard. Another
   job's task log gives the task's exception and the driver's exceptions, nothing more.
@@ -509,6 +540,7 @@ remediator/
                   log), classifier, patterns (failure signatures by name), signals
                   (fixed vocabulary), capacity check; airflow_task/ = a task that is
                   not a Spark job; tasklog.py = reading Airflow task logs
+                  (directory or airflow_api.py, the REST API)
   adapters/       scheduler adapters; airflow.py, airflow_spark.py
 config/         declared write targets of jobs
 docs/           ontology.md: the design; its first version is what is built
