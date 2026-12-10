@@ -1,6 +1,10 @@
 # Settings for the failure-reproduction jobs; a test tool. `jobs.<name>` overrides
 # `defaults`, and --set overrides both at submit time.
 #
+# `jobs.<name>.timeout_s` (optional) is the job's deadline: the DAG sets it as the
+# task's execution_timeout. A job still running after it is judged as a hang and
+# stopped. No job sets one today.
+#
 # The collector and classifier never read this file. They take the configuration from
 # the failed SparkApplication CR, so a job that is not listed here is handled the same
 # way.

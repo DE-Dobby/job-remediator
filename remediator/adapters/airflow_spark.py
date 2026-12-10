@@ -8,12 +8,20 @@ Three operator defaults must be set by the DAG: delete_on_termination=False (the
 collector still needs the failed CR), reattach_on_restart=False (reattaching to a live
 driver would ignore the judged setting) and random_name_suffix=True (a per-attempt
 name keeps each attempt's evidence).
+
+A hang is noticed by the task's `execution_timeout`, set per job in the DAG. When it
+passes, Airflow raises AirflowTaskTimeout in execute() and calls on_kill(), which in
+the provider deletes the SparkApplication at once, before the RetryPolicy runs. The
+policy would then find nothing to judge. So on a timeout on_kill() leaves the job
+alone: the policy reads it while it still runs, stores the evidence, and stops it
+(adapters/airflow.py). Any other kill deletes the job as the provider does.
 """
 from __future__ import annotations
 
 from typing import Callable
 
 from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKubernetesOperator
+from airflow.sdk.exceptions import AirflowTaskTimeout
 
 from remediator import core, jobtypes
 from remediator.adapters.airflow import run_identity
@@ -32,6 +40,7 @@ class RemediatedSparkJob(SparkKubernetesOperator):
     def __init__(self, job: str, render: Callable[[str, str, dict], str], **kwargs) -> None:
         self.job = job
         self.render = render
+        self._timed_out = False
         super().__init__(application_file="placeholder", **kwargs)
 
     def execute(self, context):
@@ -48,14 +57,31 @@ class RemediatedSparkJob(SparkKubernetesOperator):
         self.application_file = self.render(self.job, self.name, settings)
         self.log.info("submitting %s", self.name)
 
+        self._timed_out = False
         try:
             result = super().execute(context)
-        except BaseException:
+        except BaseException as exc:
+            # Read by on_kill(), which Airflow calls next when this is a timeout
+            self._timed_out = isinstance(exc, AirflowTaskTimeout)
             # On failure the RetryPolicy fills in the outcome while collecting
             self._record(run, settings, succeeded=False)
             raise
         self._record(run, settings, succeeded=True)
         return result
+
+    def on_kill(self) -> None:
+        """Delete the job when the task is killed, except when its deadline passed.
+
+        After a timeout the job is the only evidence of why it hung, and the retry
+        policy has not seen it yet. It is left running here and stopped by the policy
+        once the failure is stored. If the policy never runs (the worker dies first),
+        the job stays; see the README's limitations.
+        """
+        if self._timed_out:
+            self.log.info("execution_timeout passed: leaving %s for the retry policy to "
+                          "judge and stop", self.name)
+            return
+        super().on_kill()
 
     def _record(self, run: core.RunIdentity, settings: dict, succeeded: bool) -> None:
         """Bookkeeping must not change the job's outcome, so its errors are only logged."""

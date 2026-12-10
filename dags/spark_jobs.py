@@ -41,8 +41,13 @@ def render(job: str, name: str, settings: dict) -> str:
                           sort_keys=False)
 
 
-def build(job: str) -> DAG:
-    """Build the DAG for one job."""
+def build(job: str, timeout_s: int | None = None) -> DAG:
+    """Build the DAG for one job.
+
+    Args:
+        timeout_s: the job's deadline (`timeout_s` in faults/jobs.yaml), or None for
+            no deadline. A job still running after it is judged as a hang and stopped.
+    """
     with DAG(
         dag_id=f"spark_{job}",
         schedule=None,
@@ -63,10 +68,11 @@ def build(job: str) -> DAG:
             get_logs=False,
             retries=config.MAX_TRIES - 1,
             retry_delay=pendulum.duration(seconds=15),
+            execution_timeout=pendulum.duration(seconds=timeout_s) if timeout_s else None,
             retry_policy=Remediate(job, workflow_id=f"spark_{job}", task_id="run"),
         )
     return dag
 
 
-for _job in yaml.safe_load(JOBS_FILE.read_text())["jobs"]:
-    globals()[f"dag_{_job}"] = build(_job)
+for _job, _spec in yaml.safe_load(JOBS_FILE.read_text())["jobs"].items():
+    globals()[f"dag_{_job}"] = build(_job, (_spec or {}).get("timeout_s"))

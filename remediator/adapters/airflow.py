@@ -15,6 +15,12 @@ How a Decision maps onto Airflow 3.3's RetryDecision:
 An attempt Airflow gives no run id for is not judged: core.judge raises, Airflow logs
 it and applies the task's own retry settings.
 
+A task that ran past its `execution_timeout` fails with AirflowTaskTimeout. That is not
+the job failing: it is judged with signal 'timeout' (signal_of), from the job as it
+still runs. After any judgment a job that is still running is stopped
+(core.stop_unit), so a re-run never starts next to the attempt it replaces. If it
+cannot be stopped, the task is failed instead of re-run.
+
 The delay only postpones the next attempt; it does not add attempts. Every retry kind
 spends one of the task's `retries`.
 """
@@ -24,6 +30,7 @@ import datetime
 import logging
 
 from airflow.sdk import RetryDecision, RetryPolicy
+from airflow.sdk.exceptions import AirflowTaskTimeout
 
 from remediator import config, core
 
@@ -69,6 +76,12 @@ def run_identity(job: str, context, try_number: int | None = None,
         interval_end=_iso(context.get("data_interval_end")))
 
 
+def signal_of(exception) -> str | None:
+    """Return the reason the core is told when Airflow, not the job, ended the attempt:
+    'timeout' for a task that ran past its execution_timeout, None for a failure."""
+    return "timeout" if isinstance(exception, AirflowTaskTimeout) else None
+
+
 class Remediate(RetryPolicy):
     """Runs synchronously in the worker process before the next state is decided.
 
@@ -93,14 +106,41 @@ class Remediate(RetryPolicy):
 
     def evaluate(self, exception, try_number, max_tries, context=None):
         """Judge the failure and decide whether Airflow should retry."""
-        log.info("judging try_number=%s max_tries=%s", try_number, max_tries)
-        d = core.judge(run_identity(self.job, context, try_number, self.job_type,
-                                    self.workflow_id, self.task_id), log=log.info)
+        signal = signal_of(exception)
+        log.info("judging try_number=%s max_tries=%s signal=%s", try_number, max_tries, signal)
+        run = run_identity(self.job, context, try_number, self.job_type, self.workflow_id,
+                           self.task_id)
+        try:
+            d = core.judge(run, log=log.info, signal=signal)
+        except Exception:
+            # Not judged: Airflow applies the task's own retry settings. The attempt's
+            # job must still not be running when that retry starts.
+            why = self._stop(run)
+            if why:
+                return RetryDecision.fail(reason=f"not judged, and {why}")
+            raise
         if d.incident_id and not d.alert:
             log.info("incident %s was already reported; this failure adds no new alert",
                      d.incident_id)
+        # The failure and its evidence are stored. Whatever was decided, the attempt is
+        # over for Airflow, so a job that is still running or queued is stopped now.
+        still_running = self._stop(run)
         # Airflow's retries enforces the cap; a policy can only stop earlier.
         if not d.retry:
             return RetryDecision.fail(reason=d.reason)
+        if still_running:
+            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {still_running}")
         delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
         return RetryDecision.retry(delay=delay, reason=d.reason)
+
+    @staticmethod
+    def _stop(run: core.RunIdentity) -> str | None:
+        """Stop the attempt's job if it still runs. Return None when nothing is left
+        running, or why it could not be stopped."""
+        try:
+            core.stop_unit(run, log=log.info)
+            return None
+        except Exception as exc:               # noqa: BLE001
+            log.exception("could not stop the job of try %s", run.attempt)
+            return (f"the attempt's job is still running and could not be stopped "
+                    f"({type(exc).__name__}: {exc})")

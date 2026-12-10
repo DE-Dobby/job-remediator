@@ -10,6 +10,7 @@ import pytest
 pytest.importorskip("airflow.sdk")
 
 from airflow.sdk import RetryAction  # noqa: E402
+from airflow.sdk.exceptions import AirflowTaskTimeout  # noqa: E402
 
 from remediator import core  # noqa: E402
 from remediator.adapters import airflow as adapter  # noqa: E402
@@ -59,9 +60,109 @@ def test_no_run_id_means_no_identity():
 ])
 def test_policy_maps_the_decision(monkeypatch, decision, action, delay):
     seen = []
-    monkeypatch.setattr(core, "judge", lambda run, log: seen.append(run) or decision)
+    monkeypatch.setattr(core, "judge", lambda run, log, signal: seen.append(run) or decision)
+    monkeypatch.setattr(core, "stop_unit", lambda run, log: False)
     policy = adapter.Remediate("skew_agg", workflow_id="spark_skew_agg", task_id="run")
     out = policy.evaluate(RuntimeError("x"), 2, 2, {"run_id": "r1"})
     assert (out.action, out.retry_delay, out.reason) == (action, delay, decision.reason)
     assert seen == [core.RunIdentity("skew_agg", "r1", 2, scheduler=adapter.config.SCHEDULER,
                                      workflow_id="spark_skew_agg", task_id="run")]
+
+
+# ---------------------------------------------------------------- a task that timed out
+
+RETRY = core.Decision(True, "retrying as-is", action="retry")
+STOP = core.Decision(False, "hang_stuck_commit is not re-run")
+
+
+def _policy(monkeypatch, judge, stop):
+    """A policy whose core calls are recorded: [('judge', signal), ('stop',), ...]."""
+    calls = []
+
+    def judged(run, log, signal):
+        calls.append(("judge", signal))
+        if isinstance(judge, Exception):
+            raise judge
+        return judge
+
+    def stopped(run, log):
+        calls.append(("stop",))
+        if isinstance(stop, Exception):
+            raise stop
+        return stop
+    monkeypatch.setattr(core, "judge", judged)
+    monkeypatch.setattr(core, "stop_unit", stopped)
+    return adapter.Remediate("orders", workflow_id="spark_orders", task_id="run"), calls
+
+
+def test_a_timeout_reaches_the_core_as_a_signal_and_a_crash_does_not(monkeypatch):
+    assert adapter.signal_of(AirflowTaskTimeout()) == "timeout"
+    assert adapter.signal_of(RuntimeError("driver failed")) is None
+    policy, calls = _policy(monkeypatch, RETRY, True)
+    out = policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
+    # judged first, from the job as it still runs; stopped only once that is stored
+    assert calls == [("judge", "timeout"), ("stop",)]
+    assert out.action == RetryAction.RETRY
+    policy, calls = _policy(monkeypatch, RETRY, False)
+    policy.evaluate(RuntimeError("driver failed"), 1, 2, {"run_id": "r1"})
+    assert calls == [("judge", None), ("stop",)]
+
+
+def test_the_job_is_stopped_whatever_was_decided(monkeypatch):
+    """An escalated hang is not re-run, and its job must not finish on its own later."""
+    policy, calls = _policy(monkeypatch, STOP, True)
+    out = policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
+    assert calls == [("judge", "timeout"), ("stop",)]
+    assert (out.action, out.reason) == (RetryAction.FAIL, STOP.reason)
+
+
+def test_no_rerun_next_to_a_job_that_could_not_be_stopped(monkeypatch):
+    policy, calls = _policy(monkeypatch, RETRY, RuntimeError("could not delete"))
+    out = policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
+    assert out.action == RetryAction.FAIL
+    assert "still running and could not be stopped" in out.reason
+    assert "retrying as-is" in out.reason
+
+
+def test_a_judgment_that_fails_still_stops_the_job(monkeypatch):
+    """Airflow falls back to the task's own retries when the policy raises; that retry
+    must not start next to the hung job either."""
+    policy, calls = _policy(monkeypatch, ConnectionError("ledger down"), True)
+    with pytest.raises(ConnectionError):
+        policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
+    assert calls == [("judge", "timeout"), ("stop",)]
+    policy, calls = _policy(monkeypatch, ConnectionError("ledger down"), RuntimeError("no"))
+    out = policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
+    assert out.action == RetryAction.FAIL and out.reason.startswith("not judged, and ")
+
+
+def test_on_a_timeout_the_operator_leaves_the_job_for_the_policy(monkeypatch):
+    """Airflow calls on_kill() right after the timeout and before the retry policy; the
+    provider's on_kill deletes the SparkApplication the policy has yet to read."""
+    spark = pytest.importorskip("airflow.providers.cncf.kubernetes.operators.spark_kubernetes")
+    from remediator.adapters import airflow_spark
+
+    deleted, ended = [], []
+    monkeypatch.setattr(spark.SparkKubernetesOperator, "on_kill",
+                        lambda self: deleted.append(self.name))
+    monkeypatch.setattr(core, "overrides_for", lambda run, log: {})
+    monkeypatch.setattr(core, "record_attempt",
+                        lambda run, settings, succeeded, log: ended.append(succeeded))
+    monkeypatch.setattr(airflow_spark.jobtypes, "get",
+                        lambda name: types.SimpleNamespace(unit_name=lambda run: "orders-t1"))
+    op = airflow_spark.RemediatedSparkJob(task_id="run", job="orders",
+                                          render=lambda job, name, settings: "kind: x")
+    ctx = {"run_id": "r1", "ti": types.SimpleNamespace(try_number=1, map_index=-1)}
+
+    def execute(raising):
+        def run(self, context):
+            raise raising
+        monkeypatch.setattr(spark.SparkKubernetesOperator, "execute", run)
+        with pytest.raises(type(raising)):
+            op.execute(ctx)
+        op.on_kill()
+
+    execute(AirflowTaskTimeout())
+    assert deleted == [] and ended == [False]            # kept: the policy reads it
+    execute(RuntimeError("killed"))                      # any other kill deletes as before
+    assert deleted == ["orders-t1"]
