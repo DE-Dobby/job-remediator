@@ -191,3 +191,60 @@ def test_grouping_never_changes_the_decision(recorded, logdir):
         _observe(logdir("http_read_timeout", hour=hour))
     assert [d["action"] for d in recorded.decisions] == ["retry_after"] * 3
     assert len(recorded.incidents) == 1 and recorded.overrides == []
+
+
+# ---------------------------------------------------------------- recurring across runs
+
+def test_a_failure_recurring_every_run_is_escalated_past_the_cap(world, monkeypatch, logdir):
+    """A service that stays down fails every scheduled run once. Each run alone is told
+    to wait and re-run; seen across runs, the fourth is not."""
+    monkeypatch.setattr(jobtypes, "get", lambda name: JT)
+    got = [core.judge(_run(logdir("connection_refused", hour=h)), log=lambda m: None,
+                      jev_client=None) for h in range(6)]
+    assert [d.action for d in got] == ["retry_after"] * 3 + ["escalate"] * 3
+    assert "recurring across runs: 3 earlier run(s)" in got[3].reason
+    assert "endpoint:10.0.0.5:9100" in got[3].reason and got[5].reason.count("5 earlier")
+    # The first failure alerts, the escalation alerts once, nothing else does.
+    assert [d.alert for d in got] == [True, False, False, True, False, False]
+    assert len({d.incident_id for d in got[1:]}) == 1
+
+
+def test_recurrence_counts_runs_of_the_same_job_error_and_resource(recorded, logdir, monkeypatch):
+    for h in range(3):
+        _observe(logdir("connection_refused", hour=h))
+    _observe(logdir("connection_refused", task="other_check", hour=3))     # another job
+    _observe(logdir("http_read_timeout", hour=3))                          # another error
+    assert [d["action"] for d in recorded.decisions][3:] == ["retry_after", "retry_after"]
+    monkeypatch.setattr(config, "RECURRENCE_WINDOW_S", 7200)
+    _observe(logdir("connection_refused", hour=4))                         # only 2 in the window
+    assert recorded.decisions[-1]["action"] == "retry_after"
+    monkeypatch.setattr(config, "RECURRENCE_WINDOW_S", 86400)
+    _observe(logdir("connection_refused", hour=5))
+    assert recorded.decisions[-1]["action"] == "escalate"
+
+
+def test_attempts_of_one_run_are_one_recurrence(recorded, logdir):
+    for attempt in (1, 2):
+        _observe(logdir("connection_refused", attempt=attempt, hour=0))
+    _observe(logdir("connection_refused", hour=1))
+    _observe(logdir("connection_refused", hour=2))
+    assert {d["action"] for d in recorded.decisions} == {"retry_after"}     # 2 earlier runs
+
+
+def test_a_recurring_failure_that_names_no_resource_is_grouped_by_its_job(world, monkeypatch, logdir):
+    """Nothing to key an incident by, so the job itself is the key: still one alert."""
+    monkeypatch.setattr(jobtypes, "get", lambda name: JT)
+    monkeypatch.setitem(CASES, "x", None)
+    monkeypatch.setattr(airflow_task, "resource_of", lambda task: None)
+    got = [core.judge(_run(logdir("http_read_timeout", hour=h)), log=lambda m: None,
+                      jev_client=None) for h in range(5)]
+    assert [d.action for d in got] == ["retry_after"] * 3 + ["escalate"] * 2
+    assert [d.incident_id for d in got] == [None, None, None, 1, 1]
+    assert [d.alert for d in got] == [True, True, True, True, False]
+    assert world["ledger"].incidents[0]["resource_key"].startswith("job:")
+
+
+def test_an_escalate_rule_is_not_called_recurring(recorded, logdir):
+    for h in range(5):
+        _observe(logdir("permission_denied", hour=h))
+    assert all("recurring" not in d["reason"] for d in recorded.decisions)

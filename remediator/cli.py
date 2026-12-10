@@ -163,7 +163,8 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print) -> list[dict]
     Returns:
         One row per failed attempt: unit, dag, run, task, attempt, error_code,
         failure_mode, action, reason, duration_s, incident_id, `alert` (False when the
-        failure joined an incident somebody was already told about), and what the
+        failure joined an incident somebody was already told about; True again for the
+        one failure whose decision escalated the incident), and what the
         scheduler did next: `next` is 'none' (no later attempt on record), 'failed' or
         'not_failed', and `wasted_s` is the duration of a later attempt the scheduler
         ran although the decision here was to stop.
@@ -194,11 +195,13 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print) -> list[dict]
                 cur.execute("""
                     SELECT f.error_code, f.failure_mode, d.action, d.reason,
                            (f.raw->>'duration_s')::float, m.incident_id,
-                           m.incident_id IS NULL OR f.failure_id =
-                             (SELECT min(x.failure_id) FROM incident_member x
-                              WHERE x.incident_id = m.incident_id)
+                           m.incident_id IS NULL
+                             OR COALESCE(i.escalated_failure_id = f.failure_id, false)
+                             OR f.failure_id = (SELECT min(x.failure_id) FROM incident_member x
+                                                WHERE x.incident_id = m.incident_id)
                     FROM failures f JOIN decision d USING (failure_id)
                     LEFT JOIN incident_member m USING (failure_id)
+                    LEFT JOIN incident i USING (incident_id)
                     WHERE f.unit_cluster = %s AND f.unit_uid = %s
                     ORDER BY m.incident_id LIMIT 1""", (scheduler, unit))
                 code, mode, action, reason, duration, incident, alert = cur.fetchone()

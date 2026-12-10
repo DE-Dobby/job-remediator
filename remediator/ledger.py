@@ -16,6 +16,7 @@ called between calls, never inside one.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 from typing import Callable
 
@@ -33,6 +34,17 @@ def connect():
     user, password = config.db_credentials()
     return psycopg2.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
                             user=user, password=password)
+
+
+def now(conn) -> datetime.datetime:
+    """Return the database's clock. Rows are stamped by it (collected_at, decided_at), so
+    a judgment's "as of" has to be read from it too: this machine's clock can be behind,
+    and then a failure stored a moment ago looks like it has not arrived yet."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT clock_timestamp()")
+        at = cur.fetchone()[0]
+    conn.commit()
+    return at
 
 
 def _json(v) -> str | None:
@@ -877,7 +889,49 @@ def group_commit_conflict(conn, failure_id: int, as_of, window_s: int) -> dict:
     return out
 
 
-def group_by_resource(conn, failure_id: int, as_of, window_s: int) -> dict:
+def recurrences(conn, failure_id: int, as_of, window_s: int) -> int:
+    """Return how many earlier runs of the same job failed the way this failure did.
+
+    The same way: the same error_code and the same resource (failures.resource_key, or
+    both without one). Earlier: another run of this job whose failure is not later than
+    this one, inside the window before it, and had been collected by as_of. A run counts
+    once however many of its attempts failed.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT count(DISTINCT o.job_run_id)
+            FROM failures f
+            JOIN failures o ON o.job_id = f.job_id
+                           AND o.job_run_id <> f.job_run_id
+                           AND o.error_code = f.error_code
+                           AND o.resource_key IS NOT DISTINCT FROM f.resource_key
+                           AND COALESCE(o.failed_at, o.collected_at)
+                               >  COALESCE(f.failed_at, f.collected_at) - make_interval(secs => %s)
+                           AND COALESCE(o.failed_at, o.collected_at)
+                               <= COALESCE(f.failed_at, f.collected_at)
+                           AND o.collected_at <= %s
+            WHERE f.failure_id = %s""", (window_s, as_of, failure_id))
+        n = cur.fetchone()[0]
+    conn.commit()
+    return n
+
+
+def escalate_incident(conn, incident_id: int, failure_id: int) -> bool:
+    """Mark that an incident's failures stopped being re-run, by this failure's decision.
+
+    Returns:
+        True if this call is the first to say so: the one alert for the escalation.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE incident SET escalated_at = now(), escalated_failure_id = %s
+                       WHERE incident_id = %s AND escalated_at IS NULL
+                       RETURNING incident_id""", (failure_id, incident_id))
+        first = cur.fetchone() is not None
+    conn.commit()
+    return first
+
+
+def group_by_resource(conn, failure_id: int, as_of, window_s: int, by_job: bool = False) -> dict:
     """Group a failure with earlier ones of the same error type on the same resource.
 
     The resource is what the failure points at (failures.resource_key): a file it could
@@ -895,6 +949,10 @@ def group_by_resource(conn, failure_id: int, as_of, window_s: int) -> dict:
     it is the one alert of the incident the next failure opens. So nobody who joins or
     opens a resource incident alerts again.
 
+    With by_job the group is this job's own failures of one error type, for a failure
+    that points at no resource: the key is 'job:<job_id>' and the match is the job, not
+    failures.resource_key. Used when such a failure recurs across runs.
+
     Returns:
         {"resource_key": the key or None, "others": earlier failures in the window,
          "incident_id": the incident or None, "members": its size, "confidence": its
@@ -905,13 +963,15 @@ def group_by_resource(conn, failure_id: int, as_of, window_s: int) -> dict:
            "confidence": None, "alert": False}
     with conn.cursor() as cur:
         cur.execute("""SELECT error_code, resource_key, COALESCE(failed_at, collected_at),
-                              unit_cluster
+                              unit_cluster, job_id
                        FROM failures WHERE failure_id = %s""", (failure_id,))
         row = cur.fetchone()
-        if not row or not row[1]:
+        if not row or not (row[4] if by_job else row[1]):
             conn.commit()
             return out
-        code, key, at, cluster = row
+        code, key, at, cluster, job_id = row
+        if by_job:
+            key = f"job:{job_id}"
         out["resource_key"] = key
         # Two failures judged at the same moment must not open two incidents.
         cur.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
@@ -919,12 +979,14 @@ def group_by_resource(conn, failure_id: int, as_of, window_s: int) -> dict:
         cur.execute("""
             SELECT o.failure_id, COALESCE(o.failed_at, o.collected_at)
             FROM failures o
-            WHERE o.error_code = %s AND o.resource_key = %s AND o.failure_id <> %s
-              AND o.unit_cluster IS NOT DISTINCT FROM %s
+            WHERE o.error_code = %s AND o.failure_id <> %s
+              AND CASE WHEN %s THEN o.job_id = %s AND o.resource_key IS NULL
+                       ELSE o.resource_key = %s AND o.unit_cluster IS NOT DISTINCT FROM %s END
               AND COALESCE(o.failed_at, o.collected_at) >  %s - make_interval(secs => %s)
               AND COALESCE(o.failed_at, o.collected_at) <= %s          -- the past only
               AND o.collected_at <= %s                                 -- had arrived
-            ORDER BY 2""", (code, key, failure_id, cluster, at, window_s, at, as_of))
+            ORDER BY 2""", (code, failure_id, by_job, job_id, key, cluster, at, window_s,
+                            at, as_of))
         earlier = cur.fetchall()
         out["others"] = len(earlier)
         if not earlier:

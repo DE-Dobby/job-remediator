@@ -327,10 +327,41 @@ def _check_candidates(cands: list[dict], run, cls, sug, stop, cfg, prev, blocked
         c["eligible"], c["ineligible_reason"] = why is None, why
 
 
-def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None = None) -> dict | None:
+def _recurring(conn, failure_id: int, cls: dict, resource: dict | None, as_of) -> str | None:
+    """Return the reason to stop re-running as-is a failure that recurs across runs, or
+    None.
+
+    The cap on as-is re-runs is counted inside one run. A job whose every scheduled run
+    fails once the same way never reaches it: each run is told to wait and try again,
+    for ever. So earlier runs of the same job that failed with the same error type (on
+    the same resource, where the failure names one) are counted too. A count that cannot
+    be read stops nothing.
+    """
+    try:
+        n = ledger.recurrences(conn, failure_id, as_of, config.RECURRENCE_WINDOW_S)
+    except Exception:                      # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:                  # noqa: BLE001
+            pass
+        return None
+    if n < config.MAX_RECURRENCES:
+        return None
+    on = f" on {resource['key']}" if (resource or {}).get("key") else ""
+    return (f"{cls['error_code']}: recurring across runs: {n} earlier run(s) of this job "
+            f"failed the same way{on} in the last {config.RECURRENCE_WINDOW_S}s "
+            f"(cap {config.MAX_RECURRENCES}): not transient")
+
+
+def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None = None,
+           recurring: bool = False) -> dict | None:
     """Put a failure in the suspected incident it belongs to, if any: a commit_conflict
     in the one of its write target, a failure that points at a resource (a file, an
-    address) in the one of that resource.
+    address) in the one of that resource, and a failure that recurs across runs without
+    naming a resource in the one of its own job.
+
+    A recurring failure is the first of its incident to be escalated only once: that one
+    alerts (`alert` True), the runs after it are escalated without a new alert.
 
     The group only saves alerts: N writers losing commits on one table, or one
     unreadable file failing a task every hour, are one thing to look at. It changes no
@@ -338,12 +369,19 @@ def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None =
     failure goes on ungrouped.
     """
     by_resource = cls["error_code"] != "commit_conflict"
-    if by_resource and not (resource or {}).get("key"):
+    keyed = bool((resource or {}).get("key"))
+    if by_resource and not keyed and not recurring:
         return None
     try:
-        g = (ledger.group_by_resource(conn, failure_id, as_of, config.RESOURCE_WINDOW_S)
-             if by_resource else
-             ledger.group_commit_conflict(conn, failure_id, as_of, config.INCIDENT_WINDOW_S))
+        if not by_resource:
+            g = ledger.group_commit_conflict(conn, failure_id, as_of, config.INCIDENT_WINDOW_S)
+        elif keyed:
+            g = ledger.group_by_resource(conn, failure_id, as_of, config.RESOURCE_WINDOW_S)
+        else:
+            g = ledger.group_by_resource(conn, failure_id, as_of, config.RECURRENCE_WINDOW_S,
+                                         by_job=True)
+        if recurring and g["incident_id"]:
+            g["alert"] = ledger.escalate_incident(conn, g["incident_id"], failure_id)
     except Exception as exc:               # noqa: BLE001
         log(f"could not group the failure - {type(exc).__name__}: {exc}")
         try:
@@ -352,7 +390,8 @@ def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None =
             pass
         return None
     if g["incident_id"]:
-        what = (f"{cls['error_code']} on {resource['key']}" if by_resource
+        what = (f"{cls['error_code']} on {resource['key']}" if by_resource and keyed
+                else f"{cls['error_code']} recurring in one job" if by_resource
                 else "commit_conflict on a shared write target")
         head = (f"incident {g['incident_id']} (suspected, confidence {g['confidence']}): "
                 f"{what}, {g['members']} failures")
@@ -414,12 +453,16 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             log(f"already decided (decision_id={earlier['decision_id']}): {earlier['action']}")
             return _from_row(earlier, fid)
 
-        as_of = _now()
+        as_of = ledger.now(conn)
         prev = ledger.previous_attempt(conn, ids, run)
         asis = ledger.asis_retries(conn, ids, run)
         stop = stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
                            asis_retries=asis)
-        group = _group(conn, fid, cls, as_of, log, ev.get("resource"))
+        recurring = False
+        if not stop and sug.get("action") in rules.AS_IS:
+            stop = _recurring(conn, fid, cls, ev.get("resource"), as_of)
+            recurring = stop is not None
+        group = _group(conn, fid, cls, as_of, log, ev.get("resource"), recurring)
 
         # Shadow: candidates, code checks, Jev. Nothing below reads the scores.
         policy = chosen = suggestion = None

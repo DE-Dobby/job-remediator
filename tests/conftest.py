@@ -355,26 +355,48 @@ class FakeLedger:
                 else "yes" if vals and all(v == "yes" for v in vals) else "unknown")
         return {"declared": bool(vals), "rerun_safe": safe}
 
-    def group_by_resource(self, conn, failure_id, as_of, window_s):
+    def now(self, conn):
+        return core._now()
+
+    def recurrences(self, conn, failure_id, as_of, window_s):
         f = self.failures[failure_id - 1]
-        out = {"resource_key": f["resource_key"], "others": 0, "incident_id": None,
+        window = datetime.timedelta(seconds=window_s)
+        return len({o["ids"].job_run_id for o in self.failures
+                    if o["ids"] and o["ids"].job_id == f["ids"].job_id
+                    and o["ids"].job_run_id != f["ids"].job_run_id
+                    and o["error_code"] == f["error_code"]
+                    and o["resource_key"] == f["resource_key"]
+                    and f["failed_at"] - window < o["failed_at"] <= f["failed_at"]})
+
+    def escalate_incident(self, conn, incident_id, failure_id):
+        inc = self.incidents[incident_id - 1]
+        first = "escalated_by" not in inc
+        inc.setdefault("escalated_by", failure_id)
+        return first
+
+    def group_by_resource(self, conn, failure_id, as_of, window_s, by_job=False):
+        f = self.failures[failure_id - 1]
+        key = f"job:{f['ids'].job_id}" if by_job else f["resource_key"]
+        out = {"resource_key": key, "others": 0, "incident_id": None,
                "members": 0, "confidence": None, "alert": False}
-        if not f["resource_key"]:
+        if not key:
             return out
         window = datetime.timedelta(seconds=window_s)
+        same = ((lambda o: o["ids"] and o["ids"].job_id == f["ids"].job_id
+                 and o["resource_key"] is None) if by_job else
+                (lambda o: o["resource_key"] == key and o["unit"][0] == f["unit"][0]))
         earlier = [o for o in self.failures
-                   if o is not f and o["error_code"] == f["error_code"]
-                   and o["resource_key"] == f["resource_key"] and o["unit"][0] == f["unit"][0]
+                   if o is not f and o["error_code"] == f["error_code"] and same(o)
                    and f["failed_at"] - window < o["failed_at"] <= f["failed_at"]]
         out["others"] = len(earlier)
         if not earlier:
             return out
         ids = {o["failure_id"] for o in earlier}
-        inc = next((i for i in self.incidents if i.get("resource_key") == f["resource_key"]
+        inc = next((i for i in self.incidents if i.get("resource_key") == key
                     and i["error_code"] == f["error_code"] and ids & i["members"]), None)
         if inc is None:
             inc = {"incident_id": len(self.incidents) + 1, "members": set(), "alerted": True,
-                   "status": "suspected", "resource_key": f["resource_key"],
+                   "status": "suspected", "resource_key": key,
                    "error_code": f["error_code"]}
             self.incidents.append(inc)
         inc["members"] |= ids | {failure_id}

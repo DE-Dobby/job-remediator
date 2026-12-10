@@ -33,6 +33,7 @@ def db(monkeypatch, evidence):
         cur.execute(f"SET search_path TO {schema}")
         for f in ("01-ops-schema.sql", "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
                   "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
+                  "07-ops-migrate-recurrence.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -107,6 +108,27 @@ def test_observe_records_the_decision_and_writes_no_override(db, monkeypatch, ev
     assert db["q"]("SELECT count(*) FROM job_overrides") == [(0,)]
     assert db["q"]("SELECT count(*) FROM judgment") == [(0,)]
     assert core.overrides_for(dataclasses.replace(run, attempt=2), log=db["log"].append) == {}
+
+
+def test_a_failure_recurring_across_runs_is_escalated_and_alerts_once(db, monkeypatch, evidence):
+    """catalog_unavailable is re-run as-is. The fourth run in a row is escalated, the
+    job's own incident carries it, and the fifth does not alert again."""
+    got = []
+    for n in range(5):
+        jt = FixtureJobType(evidence, {1: "catalog_unavailable"})
+        monkeypatch.setattr(jobtypes, "get", lambda name, jt=jt: jt)
+        run = RunIdentity("loader", f"run{n}", 1, scheduler="test")
+        jt.submit(run, {})
+        got.append(core.judge(run, log=db["log"].append, jev_client=None))
+    assert [d.action for d in got] == ["retry"] * 3 + ["escalate"] * 2
+    assert "recurring across runs: 3 earlier run(s)" in got[3].reason
+    assert [d.alert for d in got] == [True, True, True, True, False]
+    assert db["q"]("""SELECT i.resource_key LIKE 'job:%%', i.escalated_failure_id,
+                             (SELECT count(*) FROM incident_member m
+                              WHERE m.incident_id = i.incident_id)
+                      FROM incident i""") == [(True, got[3].failure_id, 5)]
+    assert db["q"]("SELECT status, count(*) FROM outcome GROUP BY 1 ORDER BY 1") == [
+        ("not_run", 2), ("pending", 3)]
 
 
 def test_judging_twice_changes_nothing(db):

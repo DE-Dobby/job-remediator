@@ -64,6 +64,7 @@ ops-db: ## create the ops database and load the schema, migrations and seed data
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/04-ops-migrate-actions.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/05-ops-migrate-ontology.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/06-ops-migrate-resource-incidents.sql > /dev/null; \
+	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/07-ops-migrate-recurrence.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/02-ops-seed.sql > /dev/null; \
 	$$psql -d ops -c "SELECT (SELECT count(*) FROM error_types) AS error_types, \
 	  (SELECT count(*) FROM remediation_rules) AS rules, \

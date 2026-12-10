@@ -19,6 +19,10 @@ the value the local k3d stack uses.
     REMEDIATOR_INCIDENT_WINDOW_S  how far back commit conflicts on one table are grouped
     REMEDIATOR_RESOURCE_WINDOW_S  how long after its last failure a file or address that
                               keeps failing tasks is still the same incident
+    REMEDIATOR_RECURRENCE_WINDOW_S  how far back earlier runs of a job that failed the
+                              same way are counted
+    REMEDIATOR_MAX_RECURRENCES    that many earlier runs in the window, and an as-is
+                              re-run is no longer tried: the failure is escalated
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
@@ -78,6 +82,10 @@ ENV = get("REMEDIATOR_ENV", "reproduction")
 OBSERVE_WINDOW_S = int(get("REMEDIATOR_OBSERVE_WINDOW_S", "21600"))
 INCIDENT_WINDOW_S = int(get("REMEDIATOR_INCIDENT_WINDOW_S", "600"))
 RESOURCE_WINDOW_S = int(get("REMEDIATOR_RESOURCE_WINDOW_S", "86400"))
+# A re-run cap inside one run never stops a job whose every run fails once the same way.
+# Placeholders, not measured values.
+RECURRENCE_WINDOW_S = int(get("REMEDIATOR_RECURRENCE_WINDOW_S", "86400"))
+MAX_RECURRENCES = int(get("REMEDIATOR_MAX_RECURRENCES", "3"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")

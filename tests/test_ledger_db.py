@@ -23,7 +23,8 @@ pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set"
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
 SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
-              "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql")
+              "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
+              "07-ops-migrate-recurrence.sql")
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
@@ -65,6 +66,11 @@ def q(conn, sql, *params):
         rows = cur.fetchall()
     conn.commit()
     return rows
+
+
+def db_now(conn):
+    """The clock rows are stamped by; this machine's can be behind or ahead of it."""
+    return q(conn, "SELECT clock_timestamp()")[0][0]
 
 
 def run_of(job="skew_agg", key="r1", attempt=1, dag=None, **kw):
@@ -381,7 +387,7 @@ def test_history_counts_only_results_once_per_run(conn, evidence):
     decide(conn, fid, cls, sug)                                  # pending: not counted
     fid2, _, cls2, sug2 = fail(conn, evidence, run_of("orders", "f"), "commit_conflict")
     decide(conn, fid2, cls2, sug2, action="escalate")            # not_run: not counted
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = db_now(conn)
     assert ledger.history_counts(conn, ids.job_id, "commit_conflict", now) == {
         "retry_after": {"succeeded": 2, "failed_same": 1, "failed_other": 1}}
     assert ledger.history_counts(conn, ids.job_id, "commit_conflict", now, env="production") == {}
@@ -553,7 +559,7 @@ def conflict(conn, evidence, job, minutes, key="r1"):
 
 
 def group(conn, fid):
-    return ledger.group_commit_conflict(conn, fid, datetime.datetime.now(datetime.timezone.utc), 600)
+    return ledger.group_commit_conflict(conn, fid, db_now(conn), 600)
 
 
 def backdate(conn, when=T0 - datetime.timedelta(days=1)):
@@ -632,7 +638,7 @@ def refused(conn, job, hours, key="path:/opt/app/credentials", code="permission_
 
 
 def by_resource(conn, fid, window_s=86400):
-    return ledger.group_by_resource(conn, fid, datetime.datetime.now(datetime.timezone.utc),
+    return ledger.group_by_resource(conn, fid, db_now(conn),
                                     window_s)
 
 
@@ -674,6 +680,42 @@ def test_resource_groups_keep_apart_by_key_type_window_and_time(conn):
     g = by_resource(conn, again)                       # late and again: a new incident
     assert (g["members"], q(conn, "SELECT opened_at FROM incident")) == (
         2, [(T0 + datetime.timedelta(hours=30),)])
+
+
+def test_recurrences_count_earlier_runs_of_the_same_job_error_and_resource(conn):
+    code = "service_unreachable"
+    first = refused(conn, "watch", 0, code=code)
+    assert ledger.recurrences(conn, first, db_now(conn), 86400) == 0
+    refused(conn, "watch", 1, code=code)
+    refused(conn, "watch", 2, code=code, key="path:/opt/app/other")     # another resource
+    refused(conn, "watch", 3, code="permission_denied")                 # another error
+    refused(conn, "other_watch", 3, code=code)                          # another job
+    fourth = refused(conn, "watch", 4, code=code)
+    assert ledger.recurrences(conn, fourth, db_now(conn), 86400) == 2            # runs 0 and 1
+    assert ledger.recurrences(conn, fourth, db_now(conn), 4 * 3600) == 1         # run 0 is outside
+    assert ledger.recurrences(conn, first, db_now(conn), 86400) == 0             # the past only
+    long_ago = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    assert ledger.recurrences(conn, fourth, long_ago, 86400) == 0       # none had arrived
+
+
+def test_an_incident_is_escalated_once(conn):
+    a = refused(conn, "watch", 0, code="service_unreachable")
+    b = refused(conn, "watch", 1, code="service_unreachable")
+    inc = by_resource(conn, b)["incident_id"]
+    assert ledger.escalate_incident(conn, inc, b) is True
+    assert ledger.escalate_incident(conn, inc, a) is False
+    assert q(conn, "SELECT escalated_failure_id, escalated_at IS NOT NULL FROM incident") == [
+        (b, True)]
+
+
+def test_a_job_without_a_resource_is_its_own_group(conn):
+    fids = [refused(conn, "watch", h, key=None, code="http_read_timeout") for h in range(3)]
+    refused(conn, "other_watch", 1, key=None, code="http_read_timeout")
+    assert by_resource(conn, fids[2])["incident_id"] is None            # no key: not grouped
+    g = ledger.group_by_resource(conn, fids[2], db_now(conn),
+                                 86400, by_job=True)
+    assert (g["members"], g["resource_key"].startswith("job:")) == (3, True)
+    assert sorted(r[0] for r in q(conn, "SELECT failure_id FROM incident_member")) == fids
 
 
 def test_a_target_declared_after_the_failure_does_not_group_it(conn, evidence):
