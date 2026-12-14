@@ -12,10 +12,11 @@ import shutil
 
 import pytest
 
-from remediator import cli, config, core, jobtypes, rules
+from remediator import cli, config, core, jobtypes, kube, rules
 from remediator.errors import JobNotFound
 from remediator.jobtypes import spark
 from remediator.jobtypes.spark import airflow_log, classifier, signals
+from tests.kubefake import FakeKube
 
 LOGS = pathlib.Path(__file__).parent / "fixtures" / "task_logs"
 RUN = "scheduled__2026-01-01T00:00:00+00:00"
@@ -108,8 +109,10 @@ def test_the_collector_is_chosen_by_config(monkeypatch, logdir):
     assert spark.source() is airflow_log
     monkeypatch.setattr(config, "SPARK_COLLECTOR", "kubernetes")
     assert spark.source() is spark.collector
-    monkeypatch.setattr(spark.collector, "kubectl_json", lambda *a: {"items": [
-        {"metadata": {"name": "j-1"}, "status": {"applicationState": {"state": "FAILED"}}}]})
+    fake = FakeKube()
+    fake.app("spark", "j-1"), fake.app("spark", "j-2", state="COMPLETED")
+    monkeypatch.setattr(kube, "client", lambda: fake)
+    monkeypatch.setattr(config, "NAMESPACES", ("spark",))
     assert spark.JOB_TYPE.failed_units() == ["j-1"]
     monkeypatch.setattr(config, "SPARK_COLLECTOR", "history_only")
     with pytest.raises(ValueError, match="kubernetes, airflow_log"):

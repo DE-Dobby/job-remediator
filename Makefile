@@ -9,7 +9,7 @@ HADOOP_AWS_URL := https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.
 AWS_BUNDLE_URL := https://repo1.maven.org/maven2/software/amazon/awssdk/bundle/2.29.52/bundle-2.29.52.jar
 
 .PHONY: help up down cluster jars secrets infra ops-db operator image data job classify reclassify failures status test \
-        outputs outcomes \
+        outputs outcomes cleanup \
         airflow-up airflow-down airflow-status
 
 help:
@@ -107,6 +107,9 @@ outputs: ## load the declared write targets (config/job_outputs.yaml) into the l
 
 outcomes: ## close decisions that got no result inside their observation window
 	.venv/bin/python -m remediator.cli outcomes
+
+cleanup: ## delete SparkApplications and pods of judged attempts past the retention: make cleanup [DRY=1] [DAYS=7]
+	.venv/bin/python -m remediator.cli cleanup -v $(if $(DRY),--dry-run,) $(if $(DAYS),--retention-days $(DAYS),)
 
 test: ## run the unit tests (no cluster or database needed)
 	.venv/bin/python -m pytest

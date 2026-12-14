@@ -166,3 +166,41 @@ def test_on_a_timeout_the_operator_leaves_the_job_for_the_policy(monkeypatch):
     assert deleted == [] and ended == [False]            # kept: the policy reads it
     execute(RuntimeError("killed"))                      # any other kill deletes as before
     assert deleted == ["orders-t1"]
+
+
+def test_the_operator_submits_each_attempt_with_its_labels(monkeypatch):
+    """The attempt is found again by label, so the labels are added to whatever the
+    DAG's renderer wrote."""
+    spark = pytest.importorskip("airflow.providers.cncf.kubernetes.operators.spark_kubernetes")
+    import yaml
+
+    from remediator import config
+    from remediator.adapters import airflow_spark
+    from remediator.jobtypes.spark import JOB_TYPE
+
+    submitted = []
+    monkeypatch.setattr(spark.SparkKubernetesOperator, "execute",
+                        lambda self, context: submitted.append((self.name, self.application_file)))
+    monkeypatch.setattr(core, "overrides_for", lambda run, log: {"executor.memory": "2g"})
+    monkeypatch.setattr(core, "record_attempt", lambda run, settings, succeeded, log: None)
+    monkeypatch.setattr(config, "SPARK_COLLECTOR", "kubernetes")
+    op = airflow_spark.RemediatedSparkJob(
+        task_id="run", job="orders",
+        render=lambda job, name, settings: yaml.safe_dump({
+            "kind": "SparkApplication", "metadata": {"name": name, "labels": {"job-name": job}},
+            "spec": {"driver": {}, "executor": {"memory": settings["executor.memory"]}}}))
+    op.execute({"run_id": "scheduled__2026-11-20T03:00:00+00:00",
+                "ti": types.SimpleNamespace(try_number=2, map_index=-1)})
+    (name, manifest), = submitted
+    doc = yaml.safe_load(manifest)
+    labels = doc["spec"]["driver"]["labels"]
+    assert labels["remediator/job"] == "orders" and labels["remediator/attempt"] == "2"
+    assert name.startswith(f"orders-{labels['remediator/run'][:8]}-t2")
+    assert doc["metadata"]["labels"] == {**labels, "job-name": "orders"}
+    assert doc["spec"]["executor"] == {"memory": "2g", "labels": labels}
+    # ... and they are the labels the job type looks for
+    run = airflow_spark.run_identity("orders", {"run_id": "scheduled__2026-11-20T03:00:00+00:00",
+                                                "ti": types.SimpleNamespace(try_number=2,
+                                                                            map_index=-1)},
+                                     workflow_id=op.dag_id, task_id="run")
+    assert JOB_TYPE.labels(run) == labels

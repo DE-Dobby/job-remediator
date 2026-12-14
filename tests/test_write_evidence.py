@@ -6,10 +6,11 @@ The REST answers here are hand-written in the shape of Spark 4.1's `/sql`, `/job
 """
 import pytest
 
-from remediator import config
+from remediator import config, kube
 from remediator.jobtypes.spark import JOB_TYPE as SPARK
 from remediator.jobtypes.spark import collector
 from remediator.jobtypes.spark.collector import write_evidence
+from tests.kubefake import FakeKube
 
 APP = {"id": "spark-1", "attempts": [{"completed": True}]}
 READ = ["AdaptiveSparkPlan", "HashAggregate", "Exchange", "Scan parquet "]
@@ -314,10 +315,10 @@ def test_the_owner_can_turn_the_reading_off(evidence, monkeypatch, setting):
 
 @pytest.mark.parametrize("state, read", [("FAILED", True), ("COMPLETED", False)])
 def test_only_a_job_that_did_not_complete_is_read(monkeypatch, state, read):
-    cr = {"metadata": {"name": "a", "uid": "u"}, "spec": {},
-          "status": {"sparkApplicationId": "spark-1", "applicationState": {"state": state}}}
-    monkeypatch.setattr(collector, "kubectl_json", lambda *a: cr if "sparkapplication" in a else {})
-    monkeypatch.setattr(collector, "kubectl", lambda *a: "")
+    fake = FakeKube()
+    fake.app("spark", "a", state=state)["status"]["sparkApplicationId"] = "spark-1"
+    monkeypatch.setattr(kube, "client", lambda: fake)
+    monkeypatch.setattr(config, "NAMESPACES", ("spark",))
     monkeypatch.setattr(collector, "history", lambda path: APP if path.endswith("spark-1") else [])
     ev = collector.collect("a")
     assert ("writes" in ev) == read

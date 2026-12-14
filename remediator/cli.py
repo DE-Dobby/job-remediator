@@ -12,6 +12,8 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator outcomes                                    # close outcomes past their window
     remediator overrides list [--job JOB] [--json]         # the kept settings of jobs
     remediator overrides clear <job> [--setting PATH]      # delete one or all of a job's
+    remediator cleanup [--dry-run] [--retention-days N] [--only PATTERN] [--classified] [-v]
+                                                           # delete what judged attempts left
     remediator [--job-type T] observe [--log-dir DIR] [--dag DAG]...
                                                            # record only; alias: replay
     remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
@@ -33,7 +35,7 @@ import sys
 import psycopg2
 import yaml
 
-from remediator import config, core, dbinit, jev_eval, jobtypes, ledger, rules
+from remediator import config, core, dbinit, jev_eval, jobtypes, kube, ledger, rules
 from remediator.errors import JobNotFound
 from remediator.jobtypes import airflow_api
 
@@ -351,6 +353,22 @@ def main(argv: list[str] | None = None) -> int:
                                            "airflow:local, when the name is not unique")
         o.add_argument("--workflow", help="the job's workflow id (Airflow dag_id), when "
                                           "the name is not unique")
+    p = sub.add_parser("cleanup", help="delete the SparkApplications and pods of attempts "
+                                       "that ended, are judged in the ledger and are "
+                                       "older than the retention")
+    p.add_argument("--dry-run", action="store_true",
+                   help="delete nothing; print what would be deleted")
+    p.add_argument("--retention-days", type=float, default=config.UNIT_RETENTION_DAYS,
+                   help="how long ago an attempt must have ended (default: "
+                        "REMEDIATOR_UNIT_RETENTION_DAYS, %(default)s)")
+    p.add_argument("--only", metavar="PATTERN",
+                   help="only units whose name matches this shell pattern, e.g. "
+                        "'orders-daily-*' ('<namespace>/<name>' outside the first namespace)")
+    p.add_argument("--classified", action="store_true",
+                   help="also delete failed units whose failure is stored but was never "
+                        "decided on (stored by `classify`, or picked up by the safety net)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="also print each unit that is kept, and why")
     p = sub.add_parser("observe", aliases=["replay"],
                        help="record what the rules would decide for failed Airflow task "
                             "attempts; nothing is returned or applied")
@@ -377,6 +395,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "overrides":
         return overrides(args)
+    if args.cmd == "cleanup":
+        try:
+            done = core.cleanup(args.job_type, args.retention_days * 86400, args.dry_run,
+                                args.classified, args.only)
+        except (kube.KubeError, kube.KubeSetupError, psycopg2.Error, RuntimeError) as exc:
+            raise SystemExit(f"cleanup: {str(exc).strip()}")
+        if args.verbose:
+            for k in done["kept"]:
+                print(f"kept {k['name']}: {k['why']}")
+        print(f"{len(done['deleted'])} unit(s) and "
+              f"{sum(len(d['pods']) for d in done['deleted'])} pod(s) "
+              f"{'would be deleted' if args.dry_run else 'deleted'}, "
+              f"{len(done['kept'])} kept, {len(done['failed'])} could not be deleted")
+        return 1 if done["failed"] else 0
     jt = jobtypes.get(args.job_type)
 
     if args.cmd == "collect":

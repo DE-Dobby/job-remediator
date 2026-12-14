@@ -105,6 +105,16 @@ class JobType(Protocol):
     def failed_units(self) -> list[str]:
         """Return the app_name of every unit currently in a failed state."""
 
+    def units(self) -> list[dict]:
+        """Optional. Describe every unit attempts left behind where it ran, for
+        core.cleanup: {name, cluster, namespace, uid, state, ended (it will not run
+        again), ended_at (ISO time, or None)}. Raise if they cannot be listed."""
+
+    def delete_unit(self, unit: dict, dry_run: bool = False) -> dict:
+        """Optional, with units(). Delete one of them and whatever belongs to it, after
+        checking once more that it has ended. Return {deleted, pods, why}: whether it
+        was (or, with dry_run, would be) deleted, what else went with it, and why not."""
+
 
 # name -> "module:attribute" of a JobType instance, imported on first use
 _REGISTRY: dict[str, str] = {

@@ -19,6 +19,11 @@ A further call is for watching a scheduler without steering it:
 
     observe(run)                          judge and store, return nothing, change nothing
 
+What attempts leave behind where they ran is kept for its evidence and deleted later:
+
+    cleanup(job_type, retention_s)        delete the units of attempts that ended that
+                                          long ago and are done with
+
 A setting that worked is kept for the job's later runs, and re-tested: after enough
 runs completed with it, or once it has expired, the first attempt of the next run is
 submitted with it one step back toward the job's original value (_stepdown).
@@ -33,6 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import fnmatch
 from typing import Callable
 
 from remediator import candidates, commit_check, config, jev, jobtypes, ledger, rules, shadow
@@ -917,6 +923,115 @@ def stop_unit(run: RunIdentity, log=print) -> bool:
         return False
     log(f"stopped {app}: it was still running; its evidence is stored")
     return True
+
+
+def cleanup_verdict(unit: dict, record: dict | None, now: datetime.datetime,
+                    retention_s: float, classified: bool = False) -> str | None:
+    """Say why a unit must be kept, or None if it is done with and may be deleted.
+
+    A unit is done with when all of this holds:
+
+        it has ended             its state is final; one that runs, is being submitted
+                                 or has no state yet is never touched
+        the ledger is done with it   a unit that completed is the unit of an attempt
+                                 recorded as COMPLETED; any other has its failure stored
+                                 and a decision made on it. A unit the ledger does not
+                                 know was submitted by someone else, or is not judged yet
+        it is old enough         it ended at least retention_s ago
+
+    Args:
+        unit: an entry of JobType.units().
+        record: what ledger.unit_records() holds for it, or None.
+        classified: a failure that is stored but was never decided on also counts
+            (collected by `remediator classify`, or by the safety net for an attempt
+            whose worker died; neither is ever decided on).
+    """
+    if not unit.get("ended"):
+        return f"it has not ended (state '{unit.get('state') or 'none'}')"
+    record = record or {}
+    if unit.get("state") == "COMPLETED" and not record.get("failure_id"):
+        if record.get("attempt_state") != "COMPLETED":
+            return "no attempt in the ledger recorded it as completed"
+    elif not record.get("failure_id"):
+        return "its failure is not in the ledger: not judged yet"
+    elif not record.get("decision_id") and not classified:
+        return "its failure is stored but no decision was made on it"
+    try:
+        ended = datetime.datetime.fromisoformat((unit.get("ended_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return "when it ended is not known"
+    if ended.tzinfo is None:
+        ended = ended.replace(tzinfo=datetime.timezone.utc)
+    age_s = (now - ended).total_seconds()
+    if age_s < retention_s:
+        return (f"it ended {age_s / 86400:.1f} day(s) ago; kept for "
+                f"{retention_s / 86400:g}")
+    return None
+
+
+def cleanup(job_type: str = "spark", retention_s: float | None = None, dry_run: bool = False,
+            classified: bool = False, only: str | None = None, log=print) -> dict:
+    """Delete what attempts that are done with left behind where they ran (for Spark on
+    Kubernetes: SparkApplications and their driver and executor pods).
+
+    Jobs are submitted so that a failed attempt's objects stay: they are the evidence a
+    judgment reads. Once the judgment is in the ledger they are only kept for a human to
+    look at, for retention_s. See cleanup_verdict() for what is deleted; the job type
+    checks each unit once more before it deletes it (JobType.delete_unit).
+
+    Args:
+        retention_s: default REMEDIATOR_UNIT_RETENTION_DAYS.
+        dry_run: delete nothing; report what would be deleted.
+        classified: see cleanup_verdict().
+        only: a shell pattern ('orders-daily-*'); units whose name does not match it
+            are left out altogether.
+
+    Returns:
+        {deleted: [{name, pods}], kept: [{name, why}], failed: [{name, why}]}. `failed`
+        are units a delete was tried on and refused; the others were still gone through.
+
+    Raises:
+        Whatever the job type raises when the units cannot be listed, and the ledger's
+        errors: with either missing nothing is deleted.
+    """
+    jt = jobtypes.get(job_type)
+    if retention_s is None:
+        retention_s = config.UNIT_RETENTION_DAYS * 86400
+    out: dict = {"deleted": [], "kept": [], "failed": []}
+    list_units = getattr(jt, "units", None)
+    units = [u for u in (list_units() if list_units else [])
+             if not only or fnmatch.fnmatchcase(u["name"], only)]
+    if not units:
+        return out
+    conn = ledger.connect()
+    try:
+        records: dict = {}
+        for cluster in {u["cluster"] for u in units}:
+            uids = [u["uid"] for u in units if u["cluster"] == cluster and u.get("uid")]
+            records.update({(cluster, *key): r
+                            for key, r in ledger.unit_records(conn, cluster, uids).items()})
+    finally:
+        conn.close()
+    now = _now()
+    for u in sorted(units, key=lambda u: (u.get("ended_at") or "", u["name"])):
+        why = cleanup_verdict(u, records.get((u["cluster"], u["namespace"], u.get("uid"))),
+                              now, retention_s, classified)
+        if why:
+            out["kept"].append({"name": u["name"], "why": why})
+            continue
+        try:
+            done = jt.delete_unit(u, dry_run=dry_run)
+        except Exception as exc:        # one refused delete must not stop the others
+            out["failed"].append({"name": u["name"], "why": str(exc)})
+            log(f"could not delete {u['name']}: {exc}")
+            continue
+        if not done["deleted"]:
+            out["kept"].append({"name": u["name"], "why": done["why"]})
+            continue
+        out["deleted"].append({"name": u["name"], "pods": done["pods"]})
+        log(f"{'would delete' if dry_run else 'deleted'} {u['name']} ({u['state']}, ended "
+            f"{u['ended_at']}) and {len(done['pods'])} pod(s)")
+    return out
 
 
 def observe(run: RunIdentity, log=print) -> None:

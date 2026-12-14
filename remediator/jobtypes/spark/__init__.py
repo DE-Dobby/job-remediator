@@ -2,7 +2,8 @@
 REMEDIATOR_SPARK_COLLECTOR; what is done with it is the same either way.
 
     collector.py    'kubernetes': signals from the SparkApplication CR, pods, driver
-                    log and History Server (spark-operator)
+                    log and History Server (spark-operator); also the labels an attempt
+                    is submitted with and found by, and the cleanup of what it leaves
     airflow_log.py  'airflow_log', 'airflow_api': signals from the Airflow task log of a
                     spark-submit run inside a task (no Kubernetes, no History Server),
                     read from the log directory or over Airflow's REST API
@@ -12,8 +13,6 @@ REMEDIATOR_SPARK_COLLECTOR; what is done with it is the same either way.
     signals.py      evidence -> facts under keys from a fixed vocabulary
 """
 from __future__ import annotations
-
-import hashlib
 
 from remediator import config
 from remediator.jobtypes.spark import (airflow_log, capacity, classifier,  # noqa: I001
@@ -47,27 +46,48 @@ class SparkJobType:
     def unit_name(self, run) -> str:
         """Build the SparkApplication name prefix for one attempt.
 
-        The operator appends eight random characters to it. A scheduler's own labels do
-        not reach the driver pod, so attempts are told apart by this prefix instead. The
-        token covers the whole identity of the run, so the same job name in two DAGs,
-        two map indexes or two deployments never share a prefix.
+        The operator appends eight random characters to it. The token covers the whole
+        identity of the run, so the same job name in two DAGs, two map indexes or two
+        deployments never share a prefix. It is the start of the run's label (labels),
+        which is what the attempt is found by; the prefix finds a SparkApplication
+        that was submitted without the labels.
 
         Under the airflow_log collector nothing is submitted by this name: it is the
         path of the attempt's task log.
         """
         if source() is airflow_log:
             return airflow_log.unit_name(run)
-        ident = "\x1f".join((run.scheduler, run.workflow_id, run.task_id or run.job,
-                             run.run_key or "", str(run.map_index), str(run.generation)))
-        token = hashlib.sha1(ident.encode()).hexdigest()[:8]
+        token = self.labels(run)[collector.RUN_LABEL][:8]
         return f"{run.job.replace('_', '-')}-{token}-t{run.attempt}"
+
+    def labels(self, run) -> dict:
+        """Return the labels this attempt's SparkApplication and pods are submitted
+        with: the job, a hash of the run's whole identity, and the attempt number."""
+        return collector.run_labels(
+            run.job, (run.scheduler, run.workflow_id, run.task_id or run.job,
+                      run.run_key or "", str(run.map_index), str(run.generation)),
+            run.attempt)
+
+    def label_manifest(self, manifest: str, run) -> str:
+        """Add this attempt's labels to its SparkApplication manifest (YAML text), so
+        that find() selects it by label. Called by whoever submits the attempt."""
+        return collector.label_manifest(manifest, self.labels(run))
 
     def find(self, run) -> str | None:
         """Return the unit this attempt left behind: the most recent SparkApplication
         submitted for it, or its task log."""
         if source() is airflow_log:
             return airflow_log.find(run)
-        return collector.find(self.unit_name(run))
+        return collector.find(self.unit_name(run), self.labels(run))
+
+    def units(self) -> list[dict]:
+        """Describe what attempts left on the cluster; see collector.units. A task log
+        is nothing this job type could delete."""
+        return collector.units() if source() is collector else []
+
+    def delete_unit(self, unit: dict, dry_run: bool = False) -> dict:
+        """Delete one ended SparkApplication and its pods; see collector.delete_unit."""
+        return collector.delete_unit(unit, dry_run)
 
     def collect(self, app_name: str, signal: str | None = None) -> dict:
         """Collect the unit's evidence. With a signal ('timeout') the attempt was ended

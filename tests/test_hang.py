@@ -12,10 +12,11 @@ import types
 
 import pytest
 
-from remediator import config, core, rules
+from remediator import config, core, kube, rules
 from remediator.jobtypes.spark import JOB_TYPE, collector, signals
 from remediator.jobtypes.spark.classifier import classify, current_value
 from tests.conftest import FIXTURES
+from tests.kubefake import FakeKube
 
 APP = "orders-daily-f00a15ec-t1-6eddf807"
 APP_ID = "spark-3f2c9d1e8a7b4c6d"
@@ -115,45 +116,27 @@ CASES = {
 }
 
 
-class Cluster:
-    """Answers the collector's kubectl calls from hand-written objects, and keeps the
-    calls that change something."""
-
-    def __init__(self, pods, log, rest, state="RUNNING", ui=True):
-        self.pods, self.log, self.rest, self.state, self.ui = pods, log, rest, state, ui
-        self.deleted, self.calls = False, []
-
-    def cr(self):
-        return {"metadata": {"name": APP, "uid": "5f0c1b9e-2a77-4f0e-9c55-7e1f6a2d9b10",
-                             "labels": {"job-name": "orders_daily", "run-id": APP}},
-                "spec": {"type": "Python", "sparkConf": {"spark.eventLog.enabled": "true"},
-                         "driver": {"cores": 1, "memory": "1g",
-                                    "env": [{"name": "AWS_REGION", "value": "us-east-1"}]},
-                         "executor": {"cores": 1, "memory": "1g", "instances": 2}},
-                "status": {"sparkApplicationId": APP_ID,
-                           "applicationState": {"state": self.state},
-                           "lastSubmissionAttemptTime": "2026-11-20T03:11:38Z",
-                           "driverInfo": {"podName": f"{APP}-driver"}}}
-
-    def __call__(self, *args):
-        def done(out="", rc=0, err=""):
-            return types.SimpleNamespace(stdout=out, returncode=rc, stderr=err)
-        if "--raw" in args:
-            path = args[-1].split(f"/proxy/api/v1/applications/{APP_ID}/", 1)[1]
-            if not self.ui or path not in self.rest:
-                return done(rc=1, err="error: the server could not find the requested resource")
-            return done(json.dumps(self.rest[path]))
-        verb = args[2]
-        if verb == "get" and args[3] == "sparkapplication":
-            return done("" if self.deleted else json.dumps(self.cr()))
-        if verb == "get" and args[3] == "pods":
-            return done(json.dumps({"items": [] if self.deleted else self.pods}))
-        if verb == "logs":
-            return done(self.log)
-        self.calls.append(args[2:])
-        if verb == "delete":
-            self.deleted = True
-        return done()
+def _cluster(pods, log, rest, state="RUNNING", ui=True) -> FakeKube:
+    """Put hand-written objects behind the collector's cluster calls. `rest` is what the
+    driver's REST API answers; with ui=False the driver does not answer."""
+    c = FakeKube()
+    c.rest = rest
+    c.apps[("spark", APP)] = {
+        "metadata": {"name": APP, "uid": "5f0c1b9e-2a77-4f0e-9c55-7e1f6a2d9b10",
+                     "labels": {"job-name": "orders_daily", "run-id": APP}},
+        "spec": {"type": "Python", "sparkConf": {"spark.eventLog.enabled": "true"},
+                 "driver": {"cores": 1, "memory": "1g",
+                            "env": [{"name": "AWS_REGION", "value": "us-east-1"}]},
+                 "executor": {"cores": 1, "memory": "1g", "instances": 2}},
+        "status": {"sparkApplicationId": APP_ID,
+                   "applicationState": {"state": state},
+                   "lastSubmissionAttemptTime": "2026-11-20T03:11:38Z",
+                   "driverInfo": {"podName": f"{APP}-driver"}}}
+    c.pods = {("spark", p["metadata"]["name"]): p for p in pods}
+    c.logs[("spark", f"{APP}-driver")] = log
+    if ui:
+        c.proxy = {f"api/v1/applications/{APP_ID}/{path}": answer for path, answer in rest.items()}
+    return c
 
 
 @pytest.fixture
@@ -162,12 +145,14 @@ def cluster(monkeypatch):
     monkeypatch.setattr(collector, "history", lambda path: None)     # no History Server
     monkeypatch.setattr(collector, "_now", lambda: NOW)
     monkeypatch.setattr(config, "SPARK_COLLECTOR", "kubernetes")
+    monkeypatch.setattr(config, "NAMESPACES", ("spark",))
+    monkeypatch.setattr(collector, "STOP_POLL_S", 0)
 
     def put(case=None, **parts):
         pods, log, rest = CASES[case][:3] if case else ([DRIVER], "", {})
-        c = Cluster(parts.pop("pods", pods), parts.pop("log", log), parts.pop("rest", rest),
-                    **parts)
-        monkeypatch.setattr(collector, "_kubectl", c)
+        c = _cluster(parts.pop("pods", pods), parts.pop("log", log), parts.pop("rest", rest),
+                     **parts)
+        monkeypatch.setattr(kube, "client", lambda: c)
         return c
     return put
 
@@ -401,25 +386,41 @@ def test_signals_say_it_was_a_timeout_and_what_the_job_was_doing(evidence):
 def test_stop_deletes_a_running_job_and_waits_for_its_pods(cluster):
     c = cluster("hang_stuck_stage")
     assert JOB_TYPE.stop(APP) is True
-    assert [call[0] for call in c.calls] == ["delete", "wait"]
-    assert c.calls[0][1:3] == ("sparkapplication", APP)
-    assert f"sparkoperator.k8s.io/app-name={APP}" in c.calls[1]
+    # only the object that was read is deleted, and its pods are waited for
+    assert c.changes() == [("delete_app", "spark", APP, "5f0c1b9e-2a77-4f0e-9c55-7e1f6a2d9b10")]
+    assert c.calls[-1] == ("list_pods", "spark", f"sparkoperator.k8s.io/app-name={APP}")
     assert JOB_TYPE.stop(APP) is False                   # gone: nothing to stop
+
+
+def test_stop_says_when_the_pods_outlive_the_job(cluster, monkeypatch):
+    c = cluster("hang_stuck_stage")
+    c.keep_pods = True
+    monkeypatch.setattr(collector, "STOP_TIMEOUT_S", 0)
+    with pytest.raises(RuntimeError, match=f"its pods are not gone: {APP}-driver"):
+        JOB_TYPE.stop(APP)
+
+
+def test_stop_does_not_take_a_cluster_that_did_not_answer_for_a_job_that_ended(cluster):
+    """`kubectl get` printing nothing was read as "there is no such job", and the re-run
+    went ahead next to a job that might still run."""
+    c = cluster("hang_stuck_stage")
+    c.fail["get_app"] = kube.KubeError("GET ...: no answer ReadTimeoutError")
+    with pytest.raises(RuntimeError, match="could not delete .* no answer"):
+        JOB_TYPE.stop(APP)
+    assert c.changes() == []
 
 
 @pytest.mark.parametrize("state", collector.ENDED_STATES)
 def test_stop_keeps_a_job_that_has_ended(cluster, state):
     """A failed job holds nothing and is still the evidence of its failure."""
     c = cluster("hang_stuck_stage", state=state)
-    assert JOB_TYPE.stop(APP) is False and c.calls == []
+    assert JOB_TYPE.stop(APP) is False and c.changes() == []
 
 
 def test_stop_says_when_the_job_may_still_be_running(cluster, monkeypatch):
     c = cluster("hang_stuck_stage")
-    monkeypatch.setattr(collector, "_kubectl", lambda *a: (
-        types.SimpleNamespace(stdout="", returncode=1, stderr="error: timed out waiting")
-        if "delete" in a else c(*a)))
-    with pytest.raises(RuntimeError, match="could not delete"):
+    c.fail["delete_app"] = kube.KubeError("DELETE ...: 403 Forbidden", 403)
+    with pytest.raises(RuntimeError, match="could not delete .* 403 Forbidden"):
         JOB_TYPE.stop(APP)
 
 
@@ -499,4 +500,4 @@ def test_cli_shows_what_a_running_job_would_be_read_as_and_stops_nothing(cluster
     out, err = capsys.readouterr()
     assert json.loads(out)["live"]["executors"]["pending"] == 2
     assert err.startswith("-> hang_no_executors/unschedulable")
-    assert c.calls == [] and not c.deleted
+    assert c.changes() == [] and ("spark", APP) in c.apps

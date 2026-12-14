@@ -31,7 +31,7 @@ jobs:
       - name: Install the test requirements and Airflow 3.3.2
         run: |
           python -m venv .venv
-          .venv/bin/pip install -r requirements-test.txt "apache-airflow==3.3.2" \
+          .venv/bin/pip install -r requirements-test.txt "apache-airflow==3.3.2" kubernetes \
             --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
       - name: make test
         run: make test

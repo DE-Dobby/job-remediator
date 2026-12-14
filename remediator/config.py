@@ -12,8 +12,27 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_AIRFLOW_API_URL   Airflow's base URL, for source 'api'; _TIMEOUT_S per
                               request, _MAX_PAGES of one log. Its credentials are read
                               from the process environment only (jobtypes/airflow_api.py)
-    REMEDIATOR_KUBE_CONTEXT   kubectl context; empty means kubectl's own default
-    REMEDIATOR_NAMESPACE      namespace the jobs run in
+    REMEDIATOR_KUBE_AUTH      how the cluster is reached (remediator/kube.py): 'kubeconfig',
+                              'in_cluster' (the pod's service account) or 'auto'
+                              (default): the kubeconfig when there is one, else in_cluster
+    REMEDIATOR_KUBE_CONFIG    path of the kubeconfig file; empty means the client's own
+                              default ($KUBECONFIG, then ~/.kube/config)
+    REMEDIATOR_KUBE_CONTEXT   context of that file; empty means its current one
+    REMEDIATOR_KUBE_CLUSTER   the name the cluster has in the ledger (a unit is cluster,
+                              namespace, uid); default: the context, or 'default'. Set it
+                              where there is no context (in_cluster), and keep it when
+                              the context is renamed
+    REMEDIATOR_KUBE_TIMEOUT_S seconds one request to the API server may take
+    REMEDIATOR_NAMESPACE      namespace the jobs run in; several, comma separated, when
+                              jobs run in more than one. Each attempt is looked for in
+                              all of them; the first is where the DAGs here submit
+    REMEDIATOR_KUBE_NAME_FALLBACK   'on' (default): an attempt that has no
+                              SparkApplication with the remediator's labels is looked
+                              for by name prefix among those that carry none; anything
+                              else: by label only
+    REMEDIATOR_UNIT_RETENTION_DAYS  `remediator cleanup` deletes the SparkApplications
+                              and pods of attempts that ended this many days ago and
+                              are done with (docs/kubernetes.md)
     REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
     REMEDIATOR_DB_HOST / _PORT / _NAME / _USER / _PASSWORD   the ops database
     REMEDIATOR_DB_DSN         the ops database as one libpq connection string or URL;
@@ -108,8 +127,18 @@ AIRFLOW_LOG_SOURCE = get("REMEDIATOR_AIRFLOW_LOG_SOURCE", "dir")
 AIRFLOW_API_URL = get("REMEDIATOR_AIRFLOW_API_URL", "")
 AIRFLOW_API_TIMEOUT_S = float(get("REMEDIATOR_AIRFLOW_API_TIMEOUT_S", "10"))
 AIRFLOW_API_MAX_PAGES = int(get("REMEDIATOR_AIRFLOW_API_MAX_PAGES", "50"))
+KUBE_AUTH = (get("REMEDIATOR_KUBE_AUTH", "auto") or "auto").strip().lower()
+KUBE_CONFIG = get("REMEDIATOR_KUBE_CONFIG", "")
 KUBE_CONTEXT = get("REMEDIATOR_KUBE_CONTEXT", "k3d-spark-ar")
-NAMESPACE = get("REMEDIATOR_NAMESPACE", "spark")
+KUBE_CLUSTER = get("REMEDIATOR_KUBE_CLUSTER") or KUBE_CONTEXT or "default"
+# A judgment runs inside the failed task: a cluster that does not answer must not hold it.
+KUBE_TIMEOUT_S = float(get("REMEDIATOR_KUBE_TIMEOUT_S", "10"))
+NAMESPACES = tuple(n.strip() for n in (get("REMEDIATOR_NAMESPACE", "spark") or "").split(",")
+                   if n.strip()) or ("spark",)
+NAMESPACE = NAMESPACES[0]
+KUBE_NAME_FALLBACK = (get("REMEDIATOR_KUBE_NAME_FALLBACK", "on") or "on").strip().lower()
+# How long the evidence of an attempt that is done with stays on the cluster.
+UNIT_RETENTION_DAYS = float(get("REMEDIATOR_UNIT_RETENTION_DAYS", "7"))
 HISTORY_URL = get("REMEDIATOR_HISTORY_URL", "http://localhost:18080/api/v1").rstrip("/")
 DB_HOST = get("REMEDIATOR_DB_HOST", "localhost")
 DB_PORT = int(get("REMEDIATOR_DB_PORT", "15432"))

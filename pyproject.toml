@@ -22,6 +22,9 @@ airflow = [
     "apache-airflow>=3.3",
     "apache-airflow-providers-cncf-kubernetes>=10.22",
 ]
+# The 'kubernetes' collector (REMEDIATOR_SPARK_COLLECTOR, the default) and `remediator
+# cleanup`. The airflow extra's Kubernetes provider installs it too.
+kubernetes = ["kubernetes>=28"]
 # Jev needs nothing beyond the standard library, so it has no extra.
 test = ["pytest>=9"]
 

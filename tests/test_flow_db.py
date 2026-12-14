@@ -480,3 +480,48 @@ def test_the_overrides_command_lists_and_clears(db, capsys):
     assert db["play"]("skew_agg", "wednesday", {1: None}, workflow_id="dag_a")[0] == [{}]
     assert db["play"]("skew_agg", "wednesday", {1: None}, workflow_id="dag_b")[0] == [
         {"driver.memory": "1536m"}]
+
+
+def test_cleanup_reads_from_the_ledger_which_units_are_done_with(db, monkeypatch, evidence):
+    """One run: attempt 1 failed and was judged, attempt 2 completed. Their units may go;
+    a unit whose failure is only stored (the CLI, no decision), one the ledger has never
+    seen and one in another cluster may not."""
+    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    rows = db["q"]("SELECT unit_cluster, unit_namespace, unit_uid, unit_name, state FROM attempt "
+                   "ORDER BY try_number")
+    cluster, namespace = rows[0][0], rows[0][1]
+    ev = evidence("ansi_error")
+    ev.update(app_name="by-hand",
+              unit={"cluster": cluster, "namespace": namespace, "uid": "uid-by-hand"})
+    from remediator.jobtypes.spark import JOB_TYPE as SPARK
+    ledger.store_failure(ledger.connect(), ev, SPARK.classify(ev),
+                         {"action": "escalate", "no_suggest_reason": "x"})
+    got = ledger.unit_records(db["conn"], cluster, [r[2] for r in rows] + ["uid-by-hand", "nobody"])
+    failed, completed, by_hand = (got[(namespace, uid)] for uid in
+                                  (rows[0][2], rows[1][2], "uid-by-hand"))
+    assert failed["failure_id"] and failed["decision_id"] and failed["attempt_state"] == "FAILED"
+    assert completed == {"failure_id": None, "decision_id": None, "attempt_state": "COMPLETED"}
+    assert by_hand["failure_id"] and by_hand["decision_id"] is None
+    assert (namespace, "nobody") not in got and len(got) == 3
+    assert ledger.unit_records(db["conn"], "another-cluster", [r[2] for r in rows]) == {}
+
+    old = "2026-01-01T00:00:00Z"
+    units = [{"name": name, "cluster": cluster, "namespace": namespace, "uid": uid,
+              "state": state, "ended": True, "ended_at": old}
+             for name, uid, state in ((rows[0][3], rows[0][2], "FAILED"),
+                                      (rows[1][3], rows[1][2], "COMPLETED"),
+                                      ("by-hand", "uid-by-hand", "FAILED"),
+                                      ("nobody", "nobody", "FAILED"))]
+    deleted = []
+    jt = jobtypes.get("spark")
+    jt.units = lambda: units
+    jt.delete_unit = lambda unit, dry_run=False: deleted.append((unit["name"], dry_run)) or {
+        "deleted": True, "pods": [], "why": None}
+    done = core.cleanup(retention_s=86400, dry_run=True, log=db["log"].append)
+    assert deleted == [(rows[0][3], True), (rows[1][3], True)]
+    assert {k["name"]: k["why"] for k in done["kept"]} == {
+        "by-hand": "its failure is stored but no decision was made on it",
+        "nobody": "its failure is not in the ledger: not judged yet"}
+    del deleted[:]
+    core.cleanup(retention_s=86400, classified=True, log=db["log"].append)
+    assert sorted(d[0] for d in deleted) == sorted([rows[0][3], rows[1][3], "by-hand"])

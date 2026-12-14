@@ -7,7 +7,8 @@ Jinja.
 Three operator defaults must be set by the DAG: delete_on_termination=False (the
 collector still needs the failed CR), reattach_on_restart=False (reattaching to a live
 driver would ignore the judged setting) and random_name_suffix=True (a per-attempt
-name keeps each attempt's evidence).
+name keeps each attempt's evidence). The attempt's labels (job, run, attempt) are added
+to the rendered manifest here, whatever the renderer wrote.
 
 A hang is noticed by the task's `execution_timeout`, set per job in the DAG. When it
 passes, Airflow raises AirflowTaskTimeout in execute() and calls on_kill(), which in
@@ -53,8 +54,12 @@ class RemediatedSparkJob(SparkKubernetesOperator):
             self.log.exception("could not read overrides; submitting without them")
             settings = {}
 
-        self.name = jobtypes.get(run.job_type).unit_name(run)
-        self.application_file = self.render(self.job, self.name, settings)
+        jt = jobtypes.get(run.job_type)
+        self.name = jt.unit_name(run)
+        manifest = self.render(self.job, self.name, settings)
+        # The attempt is found again by these labels, not by its name
+        label = getattr(jt, "label_manifest", None)
+        self.application_file = label(manifest, run) if label else manifest
         self.log.info("submitting %s", self.name)
 
         self._timed_out = False

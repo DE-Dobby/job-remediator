@@ -1,7 +1,9 @@
 """The Spark node-capacity check: the executor container's memory request."""
 import pytest
 
+from remediator import kube
 from remediator.jobtypes.spark import JOB_TYPE, capacity
+from tests.kubefake import FakeKube
 
 
 # Totals measured on the cluster for a PySpark job with no memoryOverhead set
@@ -57,15 +59,14 @@ def _node(name, memory, taints=None):
 
 
 def _cluster(monkeypatch, nodes, pods=()):
-    """Answer the collector's kubectl calls from these nodes and running pods."""
-    asked = []
-
-    def kubectl_json(*args):
-        asked.append(args)
-        return {"items": list(nodes) if args[:2] == ("get", "nodes") else list(pods)}
-    monkeypatch.setattr(capacity.collector, "kubectl_json", kubectl_json)
+    """Answer the collector's cluster calls from these nodes and running pods."""
+    fake = FakeKube()
+    fake.nodes = list(nodes)
+    fake.pods = {("spark", f"busy-{i}"): {"metadata": {"name": f"busy-{i}"}, **p}
+                 for i, p in enumerate(pods)}
+    monkeypatch.setattr(kube, "client", lambda: fake)
     monkeypatch.setattr(capacity.config, "NODE_HEADROOM_MB", 600)
-    return asked
+    return fake.calls
 
 
 def test_capacity_is_the_largest_schedulable_nodes_allocatable_less_headroom(monkeypatch):
@@ -83,7 +84,7 @@ def test_pods_running_at_judgment_time_do_not_shrink_the_capacity(evidence, monk
     asked = _cluster(monkeypatch, [_node("agent-0", "3584Mi"), _node("agent-1", "3584Mi")], busy)
     cfg = evidence("udf_pyspark_memory")["config"]              # 640m + 640m + pyspark
     assert JOB_TYPE.blocked(cfg, "conf.spark.executor.pyspark.memory", "512m") is None
-    assert all(a[:2] == ("get", "nodes") for a in asked)        # pods are not even read
+    assert asked and all(a == ("list_nodes",) for a in asked)   # pods are not even read
     # ... while a value no node could ever hold is still stopped.
     assert JOB_TYPE.blocked(cfg, "conf.spark.executor.pyspark.memory", "2g") == (
         "conf.spark.executor.pyspark.memory=2g exceeds the largest node's capacity "

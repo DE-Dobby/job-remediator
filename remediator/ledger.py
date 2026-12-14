@@ -330,6 +330,31 @@ def attempt_has_failure(conn, ids: Ids, run) -> bool:
         return cur.fetchone() is not None
 
 
+def unit_records(conn, cluster: str, uids: list[str]) -> dict:
+    """Say what the ledger holds about units, for core.cleanup.
+
+    Returns:
+        {(namespace, uid): {failure_id, decision_id, attempt_state}} for each unit of
+        `cluster` it knows: the failure stored for it and the decision made on that,
+        and the state of the attempt that submitted it. Each may be None.
+    """
+    out: dict = {}
+    blank = {"failure_id": None, "decision_id": None, "attempt_state": None}
+    with conn.cursor() as cur:
+        cur.execute("""SELECT f.unit_namespace, f.unit_uid, f.failure_id, d.decision_id
+                       FROM failures f LEFT JOIN decision d USING (failure_id)
+                       WHERE f.unit_cluster = %s AND f.unit_uid = ANY(%s)""", (cluster, uids))
+        for namespace, uid, failure_id, decision_id in cur.fetchall():
+            out[(namespace, uid)] = {**blank, "failure_id": failure_id,
+                                     "decision_id": decision_id}
+        cur.execute("""SELECT unit_namespace, unit_uid, state FROM attempt
+                       WHERE unit_cluster = %s AND unit_uid = ANY(%s)""", (cluster, uids))
+        for namespace, uid, state in cur.fetchall():
+            out.setdefault((namespace, uid), dict(blank))["attempt_state"] = state
+    conn.commit()
+    return out
+
+
 def previous_attempt(conn, ids: Ids, run) -> dict | None:
     """Return the cause and suggestion of the previous attempt in the same run.
 

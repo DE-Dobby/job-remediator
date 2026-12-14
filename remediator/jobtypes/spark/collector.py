@@ -10,23 +10,41 @@ A job that did not fail but ran past its deadline (collect(..., signal="timeout"
 still alive, so a fifth source is read while it is: the driver's own REST API, for the
 stages that are running now (live_signals). stop() then deletes the SparkApplication.
 
+The cluster is reached through remediator/kube.py (the Kubernetes Python client, one
+timeout per request). Jobs may run in several namespaces (REMEDIATOR_NAMESPACE): a unit
+in the first one is named by its SparkApplication's name, a unit in another one by
+`<namespace>/<name>`. An attempt's SparkApplication is found by the labels it was
+submitted with (run_labels, label_manifest), and by its name prefix if it has none.
+What is left of attempts that are done with is deleted by units() and delete_unit()
+(`remediator cleanup`).
+
 CLI: python -m remediator.cli collect <app-name>
 """
 from __future__ import annotations
 
 import datetime
+import hashlib
+import http.client
 import json
+import logging
 import re
 import statistics
-import subprocess
 import time
-import urllib.error
 import urllib.request
 
-from remediator import config
+import yaml
+
+from remediator import config, kube
 from remediator.errors import JobNotFound
 
-NAMESPACE = config.NAMESPACE
+_LOG = logging.getLogger(__name__)
+# Labels an attempt's SparkApplication and its pods are submitted with. RUN_LABEL and
+# ATTEMPT_LABEL together select one attempt; JOB_LABEL is for whoever reads the cluster.
+JOB_LABEL = "remediator/job"
+RUN_LABEL = "remediator/run"
+ATTEMPT_LABEL = "remediator/attempt"
+# The spark-operator's own label on the driver and executor pods of a SparkApplication
+APP_LABEL = "sparkoperator.k8s.io/app-name"
 LOG_TAIL = 4000          # max driver log lines to read
 EXCERPT_MAX = 40000      # max stored log excerpt length
 
@@ -124,22 +142,101 @@ WRITE_WHY = {
     "jobs_missing": "a job or stage of the query that writes is not on record",
 }
 STOP_TIMEOUT_S = 120     # how long stop() waits for the job and its pods to be gone
+STOP_POLL_S = 2.0
+# States a SparkApplication does not leave again. FAILING and SUCCEEDING are on their
+# way to one: the driver has ended, the operator has not finished with it.
+FINAL_STATES = ("COMPLETED", "FAILED", "SUBMISSION_FAILED")
 
 
-def _kubectl(*args: str) -> subprocess.CompletedProcess:
-    ctx = ["--context", config.KUBE_CONTEXT] if config.KUBE_CONTEXT else []
-    return subprocess.run(["kubectl", *ctx, *args], capture_output=True, text=True)
+# ---------------------------------------------------------------- the cluster
+
+def _read(what: str, call, default):
+    """Answer a read of the cluster, or `default` when the API server refused it or
+    did not answer in time. The reason is logged: to the caller the object is then not
+    there, as it was when a failed `kubectl` printed nothing."""
+    try:
+        return call()
+    except kube.KubeError as exc:
+        _LOG.warning("%s: %s", what, exc)
+        return default
 
 
-def kubectl(*args: str) -> str:
-    """Run kubectl against the configured context and return stdout."""
-    return _kubectl(*args).stdout
+def split_name(app_name: str) -> tuple[str | None, str]:
+    """Split a unit name into (namespace, SparkApplication name); the namespace is None
+    for a bare name."""
+    ns, slash, name = app_name.partition("/")
+    return (ns, name) if slash else (None, app_name)
 
 
-def kubectl_json(*args: str) -> dict:
-    """Run kubectl with -o json and return the parsed object, or {} if empty."""
-    out = kubectl(*args, "-o", "json")
-    return json.loads(out) if out.strip() else {}
+def unit_name(namespace: str, name: str) -> str:
+    """Name a SparkApplication as a unit: its name alone in the first configured
+    namespace, `<namespace>/<name>` in any other."""
+    return name if namespace == config.NAMESPACES[0] else f"{namespace}/{name}"
+
+
+def locate(app_name: str, strict: bool = False) -> tuple[str, dict] | None:
+    """Return (namespace, SparkApplication) for a unit name, or None if there is none.
+    A bare name is looked for in every configured namespace, in their order.
+
+    Args:
+        strict: raise kube.KubeError when the cluster could not be asked, instead of
+            taking the unit as not there.
+    """
+    ns, name = split_name(app_name)
+    for n in ((ns,) if ns else config.NAMESPACES):
+        if strict:
+            cr = kube.client().get_app(n, name)
+        else:
+            cr = _read(f"SparkApplication {n}/{name}",
+                       lambda n=n: kube.client().get_app(n, name), None)
+        if cr:
+            return n, cr
+    return None
+
+
+def nodes() -> list[dict]:
+    """Return the cluster's nodes; none if they could not be read."""
+    return _read("nodes", lambda: kube.client().list_nodes(), [])
+
+
+# ---------------------------------------------------------------- labels
+
+def label_value(text: str) -> str:
+    """Make a string a valid label value: at most 63 of [A-Za-z0-9_.-], starting and
+    ending with a letter or digit."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "-", text)[:63].strip("-_.")
+
+
+def run_labels(job: str, identity: tuple, attempt: int) -> dict:
+    """Return the labels of one attempt's SparkApplication.
+
+    A scheduler's run id is no label value (an Airflow run id holds ':' and '+'), so
+    the run is named by a hash of its whole identity.
+
+    Args:
+        identity: everything that names the run but the attempt number.
+    """
+    token = hashlib.sha1("\x1f".join(identity).encode()).hexdigest()[:16]
+    return {JOB_LABEL: label_value(job), RUN_LABEL: token, ATTEMPT_LABEL: str(attempt)}
+
+
+def label_manifest(manifest: str, labels: dict) -> str:
+    """Add labels to a SparkApplication manifest (YAML text): on the object, and on its
+    driver and executor pods. Labels the manifest sets itself are kept. Text that is not
+    one SparkApplication is returned unchanged."""
+    try:
+        doc = yaml.safe_load(manifest)
+    except yaml.YAMLError:
+        return manifest
+    if not isinstance(doc, dict) or doc.get("kind") != "SparkApplication":
+        return manifest
+    meta = doc.setdefault("metadata", {})
+    meta["labels"] = {**labels, **(meta.get("labels") or {})}
+    spec = doc.setdefault("spec", {})
+    for side in ("driver", "executor"):
+        part = spec.setdefault(side, {})
+        part["labels"] = {**labels, **(part.get("labels") or {})}
+    return yaml.safe_dump(doc, sort_keys=False)
 
 
 def history(path: str):
@@ -147,7 +244,9 @@ def history(path: str):
     try:
         with urllib.request.urlopen(f"{config.HISTORY_URL}/{path}", timeout=10) as r:
             return json.load(r)
-    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
+    except (OSError, http.client.HTTPException, json.JSONDecodeError):
+        # OSError covers URLError, timeouts and refused or reset connections; a proxy in
+        # front of a History Server that is down closes the connection without an answer
         return None
 
 
@@ -246,14 +345,21 @@ def failing_exception(lines: list[str]) -> dict:
     return out
 
 
-def driver_log(driver_pod: str) -> str:
-    """Return the last LOG_TAIL lines of a driver pod's log."""
-    return kubectl("-n", NAMESPACE, "logs", driver_pod, f"--tail={LOG_TAIL}")
+def driver_log(driver_pod: str, namespace: str | None = None) -> str:
+    """Return the last LOG_TAIL lines of a driver pod's log; '' if it cannot be read."""
+    namespace = namespace or config.NAMESPACES[0]
+    try:
+        return kube.client().pod_log(namespace, driver_pod, LOG_TAIL)
+    except kube.KubeError as exc:
+        # 404: there is no such pod; 400: its container never started. Neither has a log.
+        if exc.status not in (400, 404):
+            _LOG.warning("log of pod %s/%s: %s", namespace, driver_pod, exc)
+        return ""
 
 
-def log_signals(driver_pod: str) -> dict:
+def log_signals(driver_pod: str, namespace: str | None = None) -> dict:
     """Read a driver pod's log and extract its error content. See parse_log()."""
-    return parse_log(driver_log(driver_pod))
+    return parse_log(driver_log(driver_pod, namespace))
 
 
 def parse_log(log: str) -> dict:
@@ -675,19 +781,18 @@ def write_signals(app_id: str, log: str, wait_s: float | None = None) -> dict:
 
 # ---------------------------------------------------------------- a job that is still running
 
-def driver_api(driver_pod: str, path: str, port: int = 4040):
+def driver_api(driver_pod: str, path: str, port: int = 4040, namespace: str | None = None):
     """GET a path of a running driver's own REST API, or None if it does not answer.
 
     The driver serves the same REST API as the History Server (`/api/v1/...`) on its UI
     port for as long as it lives. It is reached through the API server's pod proxy, so
-    nothing has to be forwarded and it works from wherever kubectl does. The caller
-    needs `get` on `pods/proxy` in the namespace.
+    nothing has to be forwarded and it works from wherever the API server is reached.
+    The caller needs `get` on `pods/proxy` in the namespace.
     """
-    r = _kubectl("get", "--request-timeout=10s", "--raw",
-                 f"/api/v1/namespaces/{NAMESPACE}/pods/{driver_pod}:{port}/proxy/api/v1/{path}")
     try:
-        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
-    except json.JSONDecodeError:
+        return kube.client().pod_proxy(namespace or config.NAMESPACES[0], driver_pod, port,
+                                       f"api/v1/{path}")
+    except kube.KubeError:
         return None
 
 
@@ -831,9 +936,11 @@ def live_signals(cr: dict, pods: list[dict], log: str,
     except ValueError:
         port = 4040
     base = f"applications/{app_id}"
-    stages = driver_api(driver["pod_name"], f"{base}/stages", port)
+    namespace = (cr.get("metadata") or {}).get("namespace")
+    stages = driver_api(driver["pod_name"], f"{base}/stages", port, namespace)
     if stages is not None:
-        out["ui"], ask = "driver", lambda path: driver_api(driver["pod_name"], path, port)
+        out["ui"] = "driver"
+        ask = lambda path: driver_api(driver["pod_name"], path, port, namespace)  # noqa: E731
     else:
         stages, ask = history(f"{base}/stages"), history
         if stages is None:
@@ -863,6 +970,20 @@ def live_signals(cr: dict, pods: list[dict], log: str,
     return out
 
 
+def _state(cr: dict) -> str:
+    return ((cr.get("status") or {}).get("applicationState") or {}).get("state") or ""
+
+
+def _gone(check, timeout_s: float) -> bool:
+    """Ask `check` every STOP_POLL_S until it says True or timeout_s has passed."""
+    deadline = time.monotonic() + timeout_s
+    while not check():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(STOP_POLL_S)
+    return True
+
+
 def stop(app_name: str) -> bool:
     """Delete a SparkApplication that has not ended, and wait until its pods are gone.
 
@@ -875,42 +996,147 @@ def stop(app_name: str) -> bool:
         to stop (it has ended, or it does not exist).
 
     Raises:
-        RuntimeError: if it could not be deleted, or its pods are still there after
-            STOP_TIMEOUT_S. The job may still be running.
+        RuntimeError: if it could not be read or deleted, or its pods are still there
+            after STOP_TIMEOUT_S. The job may still be running.
     """
-    cr = kubectl_json("-n", NAMESPACE, "get", "sparkapplication", app_name)
-    if not cr or (cr.get("status", {}).get("applicationState") or {}).get("state") in ENDED_STATES:
-        return False
-    r = _kubectl("-n", NAMESPACE, "delete", "sparkapplication", app_name,
-                 "--ignore-not-found", "--wait=true", f"--timeout={STOP_TIMEOUT_S}s")
-    if r.returncode != 0:
+    k = kube.client()
+    try:
+        found = locate(app_name, strict=True)
+        if not found or _state(found[1]) in ENDED_STATES:
+            return False
+        ns, cr = found
+        name, uid = cr["metadata"]["name"], cr["metadata"].get("uid")
+        k.delete_app(ns, name, uid)
+
+        def deleted() -> bool:
+            now = k.get_app(ns, name)
+            return now is None or now["metadata"].get("uid") != uid
+        if not _gone(deleted, STOP_TIMEOUT_S):
+            raise kube.KubeError(f"it is still there after {STOP_TIMEOUT_S}s")
+    except kube.KubeError as exc:
         raise RuntimeError(f"could not delete SparkApplication '{app_name}': "
-                           f"{(r.stderr or r.stdout).strip()[:300]}")
+                           f"{str(exc)[:300]}") from exc
     # The pods go by garbage collection after their owner; a re-run must not start
     # while the old driver can still write.
-    r = _kubectl("-n", NAMESPACE, "wait", "--for=delete", "pod",
-                 "-l", f"sparkoperator.k8s.io/app-name={app_name}", f"--timeout={STOP_TIMEOUT_S}s")
-    if r.returncode != 0:
+    try:
+        left: list = []
+
+        def no_pods() -> bool:
+            left[:] = [p["metadata"]["name"] for p in k.list_pods(ns, f"{APP_LABEL}={name}")]
+            return not left
+        if not _gone(no_pods, STOP_TIMEOUT_S):
+            raise kube.KubeError(f"{', '.join(left[:5])} after {STOP_TIMEOUT_S}s")
+    except kube.KubeError as exc:
         raise RuntimeError(f"SparkApplication '{app_name}' is deleted but its pods are not "
-                           f"gone: {(r.stderr or r.stdout).strip()[:300]}")
+                           f"gone: {str(exc)[:300]}") from exc
     return True
 
 
-def find(prefix: str) -> str | None:
-    """Return the most recent SparkApplication whose name starts with the attempt's prefix."""
-    data = kubectl_json("-n", NAMESPACE, "get", "sparkapplications")
-    cands = [i for i in data.get("items", []) if i["metadata"]["name"].startswith(prefix)]
+def find(prefix: str, labels: dict | None = None) -> str | None:
+    """Return the most recent SparkApplication submitted for one attempt.
+
+    It is selected by the attempt's labels (run_labels). A SparkApplication submitted
+    without them (before they existed, or by a submitter that does not set them) is
+    found by the attempt's name prefix among those that carry no RUN_LABEL, unless
+    REMEDIATOR_KUBE_NAME_FALLBACK is turned off.
+
+    Args:
+        prefix: the attempt's name prefix (SparkJobType.unit_name).
+        labels: the attempt's labels; without them only the prefix is used.
+    """
+    k, cands = kube.client(), []
+    if labels:
+        pick = kube.selector({key: labels[key] for key in (RUN_LABEL, ATTEMPT_LABEL)})
+        for ns in config.NAMESPACES:
+            cands += [(ns, i) for i in _read(f"SparkApplications in {ns}",
+                                             lambda ns=ns: k.list_apps(ns, pick), [])]
+    if not cands and config.KUBE_NAME_FALLBACK == "on":
+        for ns in config.NAMESPACES:
+            cands += [(ns, i) for i in _read(f"SparkApplications in {ns}",
+                                             lambda ns=ns: k.list_apps(ns, f"!{RUN_LABEL}"), [])
+                      if i["metadata"]["name"].startswith(prefix)]
     if not cands:
         return None
-    cands.sort(key=lambda i: i["metadata"].get("creationTimestamp", ""))
-    return cands[-1]["metadata"]["name"]
+    ns, newest = max(cands, key=lambda c: c[1]["metadata"].get("creationTimestamp", ""))
+    return unit_name(ns, newest["metadata"]["name"])
 
 
 def failed_units() -> list[str]:
     """Return the names of every SparkApplication currently in state FAILED."""
-    data = kubectl_json("-n", NAMESPACE, "get", "sparkapplications")
-    return [i["metadata"]["name"] for i in data.get("items", [])
-            if (i.get("status", {}).get("applicationState", {}) or {}).get("state") == "FAILED"]
+    k = kube.client()
+    return [unit_name(ns, i["metadata"]["name"])
+            for ns in config.NAMESPACES
+            for i in _read(f"SparkApplications in {ns}", lambda ns=ns: k.list_apps(ns), [])
+            if _state(i) == "FAILED"]
+
+
+# ---------------------------------------------------------------- what is left behind
+
+def units() -> list[dict]:
+    """Describe every SparkApplication in the configured namespaces, for cleanup.
+
+    Returns:
+        One dict per SparkApplication: name (the unit name), cluster, namespace, uid,
+        state, ended (True in a FINAL_STATES state) and ended_at (when it ended, else
+        when it was created; ISO text or None).
+
+    Raises:
+        kube.KubeError: if a namespace could not be listed. Nothing is concluded from
+            half a list.
+    """
+    out = []
+    for ns in config.NAMESPACES:
+        for i in kube.client().list_apps(ns):
+            meta, status = i["metadata"], i.get("status") or {}
+            out.append({
+                "name": unit_name(ns, meta["name"]),
+                "cluster": config.KUBE_CLUSTER, "namespace": ns,
+                "uid": meta.get("uid"), "state": _state(i),
+                "ended": _state(i) in FINAL_STATES,
+                "ended_at": status.get("terminationTime") or meta.get("creationTimestamp"),
+            })
+    return out
+
+
+def delete_unit(unit: dict, dry_run: bool = False) -> dict:
+    """Delete one SparkApplication that has ended, and its driver and executor pods.
+
+    The object is read again first: it is deleted only if it is still the one units()
+    described (same uid), is in a final state, and none of its pods is running or
+    waiting to run. The pods are deleted by name as well, so that none stays when
+    garbage collection does not reach it.
+
+    Args:
+        unit: an entry of units().
+        dry_run: change nothing; say what would be deleted.
+
+    Returns:
+        {deleted: bool, pods: the pod names, why: the reason when it was left alone}.
+
+    Raises:
+        kube.KubeError: if the cluster could not be asked, or refused a delete.
+    """
+    k = kube.client()
+    ns, name = unit["namespace"], split_name(unit["name"])[1]
+    cr = k.get_app(ns, name)
+    if cr is None:
+        return {"deleted": False, "pods": [], "why": "it is gone already"}
+    if cr["metadata"].get("uid") != unit["uid"]:
+        return {"deleted": False, "pods": [], "why": "another object has its name now"}
+    if _state(cr) not in FINAL_STATES:
+        return {"deleted": False, "pods": [], "why": f"its state is now '{_state(cr)}'"}
+    pods = k.list_pods(ns, f"{APP_LABEL}={name}")
+    alive = [p["metadata"]["name"] for p in pods
+             if (p.get("status") or {}).get("phase") in ("Running", "Pending")]
+    names = [p["metadata"]["name"] for p in pods]
+    if alive:
+        return {"deleted": False, "pods": names,
+                "why": f"pod {alive[0]} is still running or waiting"}
+    if not dry_run:
+        k.delete_app(ns, name, unit["uid"])
+        for p in pods:
+            k.delete_pod(ns, p["metadata"]["name"], p["metadata"].get("uid"))
+    return {"deleted": True, "pods": names, "why": None}
 
 
 def _elapsed(start: str | None, end: str | None) -> float | None:
@@ -945,9 +1171,12 @@ def collect(app_name: str, signal: str | None = None) -> dict:
     Raises:
         JobNotFound: if the SparkApplication does not exist.
     """
-    cr = kubectl_json("-n", NAMESPACE, "get", "sparkapplication", app_name)
-    if not cr:
+    found = locate(app_name)
+    if not found:
         raise JobNotFound(f"SparkApplication '{app_name}' not found")
+    namespace, cr = found
+    app_name = split_name(app_name)[1]
+    cr["metadata"].setdefault("namespace", namespace)
 
     status = cr.get("status", {})
     spec = cr.get("spec", {})
@@ -959,9 +1188,9 @@ def collect(app_name: str, signal: str | None = None) -> dict:
 
     # Selected by the operator's own label, not our run-id convention, so this works
     # whoever submitted the job.
-    pods = [pod_signal(p) for p in kubectl_json(
-        "-n", NAMESPACE, "get", "pods",
-        "-l", f"sparkoperator.k8s.io/app-name={app_name}").get("items", [])]
+    pods = [pod_signal(p) for p in _read(
+        f"pods of {namespace}/{app_name}",
+        lambda: kube.client().list_pods(namespace, f"{APP_LABEL}={app_name}"), [])]
     executors = [p for p in pods if p["role"] == "executor"]
 
     hist = history_signals(app_id) if app_id else {
@@ -976,7 +1205,7 @@ def collect(app_name: str, signal: str | None = None) -> dict:
     labels = cr["metadata"].get("labels", {})
     job_name = labels.get("job-name") or stable_job_name(
         history_app_name(app_id) if app_id else None, app_name)
-    log_text = driver_log(driver_pod)
+    log_text = driver_log(driver_pod, namespace)
     state = status.get("applicationState", {}).get("state")
     ended_at = status.get("terminationTime")
     live = None
@@ -991,7 +1220,7 @@ def collect(app_name: str, signal: str | None = None) -> dict:
     ev = {
         "app_name": app_name,
         # The name is unique only inside one namespace and can be reused; the uid cannot.
-        "unit": {"cluster": config.KUBE_CONTEXT or "default", "namespace": NAMESPACE,
+        "unit": {"cluster": config.KUBE_CLUSTER, "namespace": namespace,
                  "uid": cr["metadata"].get("uid")},
         "job_name": job_name,
         # run_id equals the app name by convention; for external jobs it is the only id.

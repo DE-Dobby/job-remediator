@@ -45,7 +45,7 @@ def node_capacity_mb() -> int:
 
     Returns 0 if no node could be read.
     """
-    nodes = collector.kubectl_json("get", "nodes").get("items", [])
+    nodes = collector.nodes()
     sizes = [_k8s_mb(n["status"]["allocatable"].get("memory")) for n in nodes
              if not any(t.get("effect") == "NoSchedule"
                         for t in (n["spec"].get("taints") or []))]
