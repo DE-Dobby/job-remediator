@@ -264,13 +264,16 @@ remediator/
                   step-downs, incidents
   config.py       settings from the environment
   dbinit.py       db-init: the schema, migrations and seed applied to a Postgres
+  sidejudge.py    the side judge: failures queued by a task in the async mode are
+                  judged, stopped and re-run outside it (judge-pending)
   cli.py          the `remediator` command: db-init / collect / classify / reclassify /
                   judge / declare-outputs / outcomes / overrides (list, clear) /
-                  observe (record only) / jev-eval
+                  observe (record only) / cleanup / judge-pending / jev-eval
   jobtypes/       job-type boundary
     spark/          collector (Kubernetes; also reads and stops a job that is still
                     running), airflow_log (task log), classifier, patterns (failure
-                    signatures by name), signals (fixed vocabulary), capacity check
+                    signatures by name), signals (fixed vocabulary), capacity check,
+                    template (overrides set by path in a team's own SparkApplication)
     airflow_task/   a task that is not a Spark job
     tasklog.py      reading Airflow task logs (directory or airflow_api.py, the REST API)
   adapters/       scheduler adapters; airflow.py, airflow_spark.py, airflow_policy.py

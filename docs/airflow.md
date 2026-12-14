@@ -8,6 +8,9 @@ Three ways to use the remediator with Airflow:
 | [Cluster policy](#cluster-policy-no-dag-changes) | any task, judged as a plain task from its log; `observe` or `act` | no |
 | [`observe` command](#recording-only) | past failures in task logs; record only | no |
 
+In the DAG, `Remediate` can also judge [outside the task](#judging-outside-the-task), so
+the worker slot is not held while a failure is judged.
+
 Setting up the local Airflow is in [`infra/airflow/README.md`](../infra/airflow/README.md).
 
 ## In the DAG
@@ -266,6 +269,46 @@ k3d on one machine, Airflow 3.3.2 on the host, 2026-12-14, with these DAGs.
 - Not run there: a mapped task, the REST API as the log source, a ledger that does not
   answer, a failure no rule knows, and a success after a re-run; unit tests cover all
   but the last.
+
+## Judging outside the task
+
+By default a failed task is judged inside its retry policy: the worker slot is held
+while the evidence is read (the SparkApplication, pods, driver log, History Server)
+and the rules decide, usually a few seconds, up to the History Server wait and the
+commit check for a job that may have written. With `Remediate(..., mode="async")`, or
+`REMEDIATOR_JUDGE_MODE=async` for every `Remediate`, the policy only queues the failure
+in the ledger (`judge_queue`) and fails the task at once. A side judge does the rest:
+
+```sh
+remediator judge-pending --loop               # a long-running worker
+remediator judge-pending                      # one pass, e.g. from cron every minute
+remediator judge-pending --observe            # record decisions only, re-run nothing
+```
+
+For each queued failure it judges it as the policy would (a timed-out job is read
+while it still runs), stops what is left of the attempt, and, when the decision is a
+re-run, clears the failed task instance over Airflow's REST API
+(`POST /api/v2/dags/{dag}/clearTaskInstances`, the failed task and its downstream,
+the DAG run set running again). The next try reads the override as any try does. A
+`retry_after` is cleared once its delay has passed; an escalation is left failed. A
+step that raises (the cluster or Airflow does not answer) is tried again later, 30s
+doubling to an hour, and given up after `REMEDIATOR_SIDE_JUDGE_MAX_TRIES`. Several side
+judges can share a ledger: a row is locked while it is worked on.
+
+The side judge needs `REMEDIATOR_AIRFLOW_API_URL` and an account that may clear the
+DAG's tasks (`REMEDIATOR_AIRFLOW_API_TOKEN`, or `_USER` and `_PASSWORD`); only Airflow
+can be asked to re-run. `--observe` needs neither.
+
+| | sync (default) | async |
+|---|---|---|
+| worker slot during judgment | held | released at once |
+| who re-runs | Airflow's own retry (`retries`, `retry_delay`) | the side judge, by clearing the task; `REMEDIATOR_MAX_TRIES` is the cap and `retries` is not used |
+| between failure and re-run | the task is `up_for_retry` | the task and the DAG run are `failed` until cleared: failure callbacks and alerts fire for every failure, including ones that are re-run, and with `max_active_runs` the next run may start first |
+| when the remediator is down | the task's own retry settings | the same if the failure cannot be queued; a queued one waits for the side judge |
+| a hung job | stopped right after it is read | keeps running until the side judge reads and stops it |
+| a cluster that does not answer | not judged, Airflow's own retry | judged later, when it answers |
+
+The cluster policy (`RemediateTask`) judges in the task in either mode.
 
 ## Limits
 

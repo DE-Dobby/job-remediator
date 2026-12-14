@@ -86,6 +86,13 @@ for a package installed with pip it is the working directory.
                               dag_id.task_id ('*' is every task); an exclusion wins
     REMEDIATOR_POLICY_LOG_WAIT_S   how long a failed task waits for its own failure to
                               appear in its task log before it is left unjudged
+    REMEDIATOR_JUDGE_MODE     'sync' (default): a failed task is judged inside its retry
+                              policy; 'async': the task queues its failure and fails at
+                              once, and `remediator judge-pending` judges and re-runs it
+                              (remediator/sidejudge.py)
+    REMEDIATOR_SIDE_JUDGE_INTERVAL_S   how long `judge-pending --loop` sleeps when nothing
+                              is due; _MAX_TRIES: how often one queued failure is tried
+                              before it is given up
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
@@ -214,6 +221,11 @@ POLICY = (get("REMEDIATOR_POLICY", "off") or "off").strip().lower()
 POLICY_INCLUDE = _names(get("REMEDIATOR_POLICY_INCLUDE", ""))
 POLICY_EXCLUDE = _names(get("REMEDIATOR_POLICY_EXCLUDE", ""))
 POLICY_LOG_WAIT_S = float(get("REMEDIATOR_POLICY_LOG_WAIT_S", "5"))
+# Only the exact word 'async' moves judging out of the task, so a typo keeps it inside.
+JUDGE_MODE = "async" if (get("REMEDIATOR_JUDGE_MODE", "sync") or "").strip().lower() == "async" \
+    else "sync"
+SIDE_JUDGE_INTERVAL_S = float(get("REMEDIATOR_SIDE_JUDGE_INTERVAL_S", "15"))
+SIDE_JUDGE_MAX_TRIES = int(get("REMEDIATOR_SIDE_JUDGE_MAX_TRIES", "10"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")

@@ -8,6 +8,11 @@ Only these requests are made, all of them GET:
     /api/v2/dags/{dag}/dagRuns/~/taskInstances?state=failed&...         failed task instances
     /api/v2/dags/{dag}/dagRuns/{run}/taskInstances/{task}/tries         their attempts
 
+and one POST, by the side judge only (sidejudge.py), to re-run a task it decided to
+re-run; that needs an account that may edit the DAG:
+
+    /api/v2/dags/{dag}/clearTaskInstances                                clear_task()
+
 The log is asked for as JSON: `content` is a list of the same records the log file
 holds one per line, and `continuation_token` is set while there is more to read (a task
 still running); it is followed until it is empty.
@@ -133,6 +138,42 @@ def get(path: str, params: list[tuple[str, str]] | None = None) -> dict | None:
             raise AirflowApiError(f"Airflow API refused the credentials "
                                   f"(HTTP {exc.code} on {path})") from None
         raise AirflowApiError(f"Airflow API answered HTTP {exc.code} on {path}") from None
+
+
+def post(path: str, body: dict) -> dict:
+    """POST a JSON body to an API path and return the JSON answer.
+
+    Raises:
+        AirflowApiError: unreachable, timed out, refused, or any HTTP error (404 too).
+    """
+    req = urllib.request.Request(
+        f"{base()}{path}", method="POST", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "Authorization": f"Bearer {token()}"})
+    try:
+        return _open(req)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            _token.clear()
+        detail = exc.read()[:300].decode(errors="replace") if exc.fp else ""
+        raise AirflowApiError(f"Airflow API answered HTTP {exc.code} on {path}"
+                              + (f": {detail}" if detail else "")) from None
+
+
+def clear_task(dag_id: str, run_id: str, task_id: str, map_index: int = -1) -> list[dict]:
+    """Clear one failed task instance so the scheduler runs it again, with the next try
+    number. Its downstream tasks are cleared with it and the DAG run is set running
+    again, as `Clear` in the UI does. Only a task instance that is failed is cleared.
+
+    Returns:
+        the task instances that were cleared ([] when it was not failed any more).
+    """
+    task = [task_id, map_index] if map_index >= 0 else task_id
+    got = post(f"/api/v2/dags/{_q(dag_id)}/clearTaskInstances", {
+        "dry_run": False, "dag_run_id": run_id, "task_ids": [task], "only_failed": True,
+        "include_downstream": True, "include_upstream": False, "include_future": False,
+        "include_past": False, "reset_dag_runs": True})
+    return got.get("task_instances") or []
 
 
 def _q(segment: str) -> str:

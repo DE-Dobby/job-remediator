@@ -23,6 +23,13 @@ cannot be stopped, the task is failed instead of re-run.
 
 The delay only postpones the next attempt; it does not add attempts. Every retry kind
 spends one of the task's `retries`.
+
+In the asynchronous mode (mode="async", or REMEDIATOR_JUDGE_MODE=async) nothing is
+judged here: the failure is queued for the side judge (sidejudge.py) and the task fails
+at once, so the worker slot is not held while it is judged. The side judge re-runs the
+task by clearing it; Airflow's `retries` are not used, REMEDIATOR_MAX_TRIES is the cap.
+A failure that cannot be queued is left to the task's own retry settings, as one that
+cannot be judged is. Trade-offs: docs/airflow.md, Judging outside the task.
 """
 from __future__ import annotations
 
@@ -32,7 +39,7 @@ import logging
 from airflow.sdk import RetryDecision, RetryPolicy
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
-from remediator import config, core
+from remediator import config, core, sidejudge
 from remediator.errors import SourceUnavailable
 
 log = logging.getLogger(__name__)
@@ -91,7 +98,7 @@ class Remediate(RetryPolicy):
     """
 
     def __init__(self, job: str, job_type: str = "spark", workflow_id: str | None = None,
-                 task_id: str | None = None) -> None:
+                 task_id: str | None = None, mode: str | None = None) -> None:
         """
         Args:
             job: job name (a label).
@@ -99,11 +106,16 @@ class Remediate(RetryPolicy):
             workflow_id, task_id: the dag_id and task_id of the task this policy is
                 attached to. Give them when the policy's context may lack the task
                 instance; otherwise they are read from it.
+            mode: 'sync' to judge here, 'async' to queue the failure for the side
+                judge and fail; default REMEDIATOR_JUDGE_MODE.
         """
+        if mode not in (None, "sync", "async"):
+            raise ValueError(f"mode must be 'sync' or 'async', not {mode!r}")
         self.job = job
         self.job_type = job_type
         self.workflow_id = workflow_id
         self.task_id = task_id
+        self.mode = mode
 
     def evaluate(self, exception, try_number, max_tries, context=None):
         """Judge the failure and decide whether Airflow should retry."""
@@ -112,6 +124,11 @@ class Remediate(RetryPolicy):
         run = run_identity(self.job, context, try_number, self.job_type, self.workflow_id,
                            self.task_id)
         try:
+            if (self.mode or config.JUDGE_MODE) == "async":
+                queue_id = sidejudge.enqueue(run, signal)
+                log.info("failure queued for the side judge (queue_id=%s)", queue_id)
+                return RetryDecision.fail(reason=f"queued for the side judge (queue_id="
+                                                 f"{queue_id}); it decides whether to re-run")
             d = core.judge(run, log=log.info, signal=signal)
         except Exception as exc:
             # Not judged: Airflow applies the task's own retry settings. The attempt's

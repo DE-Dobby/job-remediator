@@ -17,6 +17,8 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator [--job-type T] observe [--log-dir DIR] [--dag DAG]...
                                                            # record only; alias: replay
     remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
+    remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
+                                                           # the side judge (async mode)
 
 Only `judge` decides. `classify` and `reclassify` collect and classify: they create no
 candidates, call no model and make no decision. `observe` stores the decision the rules
@@ -35,7 +37,8 @@ import sys
 import psycopg2
 import yaml
 
-from remediator import commit_check, config, core, dbinit, jev_eval, jobtypes, kube, ledger, rules
+from remediator import (commit_check, config, core, dbinit, jev_eval, jobtypes, kube, ledger,
+                        rules, sidejudge)
 from remediator.errors import JobNotFound
 from remediator.jobtypes import airflow_api
 
@@ -387,7 +390,30 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("jev-eval", help="build the Jev evaluation set from the ledger, "
                                         "or replay it against Jev")
     jev_eval.add_arguments(p)
+    p = sub.add_parser("judge-pending",
+                       help="the side judge: judge the failures tasks queued in the async "
+                            "mode, stop what is left of them and re-run the task when the "
+                            "decision is a re-run")
+    p.add_argument("--observe", action="store_true",
+                   help="record the decisions only: no override, nothing re-run")
+    p.add_argument("--loop", action="store_true",
+                   help="keep running, for a long-running worker")
+    p.add_argument("--interval", type=float, default=config.SIDE_JUDGE_INTERVAL_S,
+                   help="with --loop, seconds to sleep when nothing is due "
+                        "(default: REMEDIATOR_SIDE_JUDGE_INTERVAL_S, %(default)s)")
+    p.add_argument("--limit", type=int, default=20,
+                   help="rows worked on per pass (default: %(default)s)")
     args = ap.parse_args(argv)
+    if args.cmd == "judge-pending":
+        if args.loop:
+            sidejudge.serve(args.interval, not args.observe, args.limit)
+            return 0
+        try:
+            done = sidejudge.run_once(not args.observe, args.limit)
+        except (psycopg2.Error, RuntimeError) as exc:
+            raise SystemExit(f"judge-pending: {str(exc).strip()}")
+        print(f"{len(done)} queued failure(s) worked on")
+        return 1 if any(d["last_error"] and d["state"] != "done" for d in done) else 0
     if args.cmd == "db-init":
         try:
             dbinit.run(args.dsn, args.create_db)
