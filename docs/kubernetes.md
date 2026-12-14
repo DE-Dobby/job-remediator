@@ -127,9 +127,9 @@ stack does not apply the file; it uses the k3d admin kubeconfig.
 ## Run on the cluster
 
 On k3d (k3s 1.34.12, spark-operator 2.5.2, Spark 4.1.4, `kubernetes` client 36.0.3),
-on 2026-12-14. The stack's Postgres, MinIO and History Server were down that day, so the
-ledger was a separate Postgres and the jobs were Spark's own examples, not the
-reproduction jobs.
+on 2026-12-14. The first three checks ran while the stack's Postgres, MinIO and History
+Server were down, so their ledger was a separate Postgres and their jobs were Spark's own
+examples; the last ran on the rebuilt stack with its own ledger.
 
 - **Same evidence.** `collect()` of the previous version (`kubectl`) and of this one
   returned identical dicts for all 26 SparkApplications on the cluster (16 failed, 10
@@ -146,6 +146,12 @@ reproduction jobs.
   that run and their three pods and kept the other 26 ("not in the ledger"); a second
   run deleted nothing. `get secrets`, `create sparkapplications`, `delete configmaps`
   and `get pods` were refused.
+
+- **A reproduction job on the stack**, same script: `udf_oom_killed` failed twice
+  (`python_mem`, `arrow.maxBytesPerBatch` 1g to 256m to 64m) and completed on the third
+  attempt, each attempt found by its labels. `cleanup --dry-run` kept all three at the
+  default retention and listed all three with 21 pods at a retention of 0; a real run
+  narrowed with `--only '*-t1-*'` deleted the first attempt and its 9 pods.
 
 ## Limits
 
