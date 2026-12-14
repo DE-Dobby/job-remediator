@@ -3,7 +3,7 @@
 #
 # `jobs.<name>.timeout_s` (optional) is the job's deadline: the DAG sets it as the
 # task's execution_timeout. A job still running after it is judged as a hang and
-# stopped. No job sets one today.
+# stopped. Only the two hang_* jobs set one.
 #
 # The collector and classifier never read this file. They take the configuration from
 # the failed SparkApplication CR, so a job that is not listed here is handled the same
@@ -156,3 +156,25 @@ jobs:
     env:
       WRITER: c
       DURATION_S: "180"
+
+  # Two jobs that hang instead of failing, from one script whose tasks sleep for a day.
+  # They never end, so there is no state to expect: the deadline (timeout_s) is the
+  # Airflow task's execution_timeout, and only the DAG (spark_hang_*) judges and stops
+  # them. `make job` just waits for its own --timeout and leaves the job running.
+  #
+  # An executor of 4g fits on no node (3.5GiB each): the driver runs, the executor pod
+  # stays Pending and unschedulable, no task starts. Judged hang_no_executors.
+  hang_no_executors:
+    main: hang_sleep.py
+    timeout_s: 150
+    executor:
+      instances: 1
+      memory: 4g
+
+  # Executors come and both tasks run without ever finishing. Judged hang_stuck_stage
+  # only when nothing finished for REMEDIATOR_HANG_IDLE_S, so set that below the
+  # deadline where Airflow runs (60 in the cluster run). With the default of 600 this
+  # job is timeout_unknown: 180s without a finished task is not yet called hung.
+  hang_stuck_stage:
+    main: hang_sleep.py
+    timeout_s: 180

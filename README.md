@@ -142,11 +142,12 @@ in `error_types` and `remediation_rules`.
 ## What it handles
 
 Memory and shuffle-shape failures, told apart by weighing exit codes, the failed stage's
-shape and the SQL plan. Seven of the ten reproduction jobs in [`faults/`](faults/) cover
+shape and the SQL plan. Seven of the twelve reproduction jobs in [`faults/`](faults/) cover
 `python_mem` (two modes), `driver`, `jdbc_partition`, `skew_partition`
 (`few_partitions`), `heap` (`skew_agg`) and `non_resource`; `jvm_overhead` is the other
-outcome of the exit-137 branch and has no job of its own. The other three jobs are the
-writers that [reproduce a commit conflict](#reproducing-a-commit-conflict).
+outcome of the exit-137 branch and has no job of its own. Three more are the
+writers that [reproduce a commit conflict](#reproducing-a-commit-conflict), and two
+do not fail at all: they [hang](#reproducing-a-hang).
 
 | Error type | Evidence | Action |
 |---|---|---|
@@ -210,7 +211,8 @@ Python and Airflow print, and all three were read in production task logs:
 
 Four are for an attempt that timed out while its job was still running (see
 [A job that hangs](#a-job-that-hangs)). `hang_no_executors` (executors no node can
-hold) and `hang_stuck_stage` were run on the cluster; `hang_stuck_commit` and
+hold) and `hang_stuck_stage` were run on the cluster, each with
+[a job kept for it](#reproducing-a-hang); `hang_stuck_commit` and
 `timeout_unknown` were **not reproduced on a cluster**. The evidence is read from
 fields of Kubernetes pods and Spark's REST API and from log lines named in
 [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql).
@@ -266,7 +268,7 @@ failure and lists the refused re-runs in a second table. An existing ledger need
 
 The default for `unknown` is `allow` because only the three commit-conflict writers are
 declared today: `escalate` would stop every re-run of every other job, including the
-seven reproduction jobs that write nothing, until each is declared. With `allow`, a job
+nine reproduction jobs that write nothing, until each is declared. With `allow`, a job
 is protected from the moment someone declares it `no`, and
 `SELECT count(*) FROM decision WHERE rerun_safe = 'unknown' AND action <> 'escalate'`
 counts the re-runs that went ahead undeclared.
@@ -308,11 +310,11 @@ To see what a running job would be read as, without stopping or storing anything
 python -m remediator.cli collect <app-name> --timeout
 ```
 
-**Run on the cluster** (k3d on one machine, 2026-12-14), with two jobs made for it and
-not kept in `faults/jobs.yaml`. One asked for a 4g executor that no node can hold
-(deadline 150s): judged `hang_no_executors` 2s after the deadline, stopped 2s later,
-submitted again 302s after that, timed out again and escalated. The other ran tasks
-that sleep forever (deadline 180s, `REMEDIATOR_HANG_IDLE_S=60`): read through the pod
+**Run on the cluster** (k3d on one machine, 2026-12-14), with the two jobs kept for it
+([Reproducing a hang](#reproducing-a-hang)). `hang_no_executors` asks for a 4g executor
+that no node can hold (deadline 150s): judged `hang_no_executors` 2s after the deadline, stopped 2s later,
+submitted again 302s after that, timed out again and escalated. `hang_stuck_stage` runs
+tasks that sleep forever (deadline 180s, `REMEDIATOR_HANG_IDLE_S=60`): read through the pod
 proxy as 0 of 2 tasks done and none finished for 173s, judged `hang_stuck_stage`,
 stopped, re-run 17s later, and escalated at the second timeout. Declared
 `rerun_safe: "no"`, the same job was escalated at its first timeout
@@ -383,6 +385,33 @@ The delay has to outlast the writer the commit was lost to. 240s is longer than 
 of these writers (about 200s); with the earlier immediate re-run both losers used up
 their three attempts within a minute. The test fixture's log is from an earlier run of
 three writers with `spark-submit` in Docker.
+
+### Reproducing a hang
+
+`hang_no_executors` and `hang_stuck_stage` are one job
+([`faults/jobs/hang_sleep.py`](faults/jobs/hang_sleep.py)) whose two tasks sleep for a
+day. They differ in [`faults/jobs.yaml`](faults/jobs.yaml): the first asks for a 4g
+executor, which fits on no 3.5GiB node, so the driver runs and no task ever starts; the
+second gets its executors and its tasks never finish. Each has a deadline (`timeout_s`,
+150s and 180s), which the DAG sets as the task's `execution_timeout`.
+
+```sh
+make ops-db                         # once: the hang types and their rules
+export REMEDIATOR_HANG_IDLE_S=60    # before make airflow-up; see below
+make airflow-up
+. infra/airflow/env.sh
+.venv/bin/airflow dags trigger spark_hang_no_executors
+.venv/bin/airflow dags trigger spark_hang_stuck_stage
+make failures                       # hang_no_executors: retry_after; hang_stuck_stage: retry
+```
+
+`hang_stuck_stage` needs `REMEDIATOR_HANG_IDLE_S` below its deadline in the environment
+Airflow runs in: with the default of 600s, 180s without a finished task is not yet
+called hung and the job is judged `timeout_unknown`. Each job is re-run once, hangs
+again and is escalated, so a run takes two deadlines (plus 300s for
+`hang_no_executors`). Only the DAG ends these jobs: `make job JOB=hang_stuck_stage`
+has no deadline to judge by, waits for its own `--timeout` and leaves the job running.
+What the run on 2026-12-14 did is under [A job that hangs](#a-job-that-hangs).
 
 ## Spark inside an Airflow task
 
@@ -482,7 +511,7 @@ whole runs through the core on an in-memory ledger: identity, repeated judgments
 outcomes, grouping, and shadow scoring with a fake Jev, including that no raw text
 leaves.
 
-Fixtures: seven are cluster captures, one per reproduction job that is not a writer. Fourteen, for the
+Fixtures: seven are cluster captures, one per reproduction job that fails by itself. Fourteen, for the
 types detected by name, are the collector's output over hand-written pod objects and
 driver-log text in the cited source's message format. One is the commit-conflict writer:
 its log is the real driver log of the Docker run, the rest of it is hand-built. Four are jobs
@@ -519,8 +548,9 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
       `timeout_unknown`) and stopped before any re-run
       ([A job that hangs](#a-job-that-hangs)). `hang_no_executors` and
       `hang_stuck_stage` were run on the cluster, the other two were not
-- [ ] Next for hangs: reproduce the other types on the cluster (no reproduction job is kept) and
-      set `REMEDIATOR_HANG_IDLE_S` and the rules from it; a deadline that does not end
+- [ ] Next for hangs: reproduce the other two types on the cluster (reproduction jobs
+      are kept for `hang_no_executors` and `hang_stuck_stage` only) and set
+      `REMEDIATOR_HANG_IDLE_S` and the rules from it; a deadline that does not end
       the task (an SLA or Airflow deadline alert, to judge a job that is late but may
       still finish); a lever for a stuck task (speculation) where the output allows it;
       a job left running by a worker that died
@@ -592,8 +622,8 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
   on a deliberately small driver; the rule's steps are starting values.
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
-- Tested end to end on the cluster only with the ten reproduction jobs in
-  [`faults/`](faults/) and the two jobs made for the hang run. The other types
+- Tested end to end on the cluster only with the twelve reproduction jobs in
+  [`faults/`](faults/). The other types
   detected by name (see [What it handles](#what-it-handles)) were never produced on a
   cluster: the names are from source and documentation, the fixtures are hand-written,
   and the delays and retry caps are starting values, not measured ones.
@@ -630,7 +660,7 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - Jev only scores, in shadow mode. No threshold is set and nothing it says is acted on.
   Its scores were compared with outcomes on a small set only: 73 labeled pairs from the
   owner's ledger (42 ran, 31 are labeled from other runs of the same job), all from the
-  ten reproduction jobs. The set is kept privately and is not in this repository:
+  ten reproduction jobs that fail (none from the two that hang). The set is kept privately and is not in this repository:
   `python -m remediator.jev_eval build` makes one from your own ledger, and
   `REMEDIATOR_JEV_EVAL` says where it is (default `private/jev_eval.json`, a folder git
   ignores); without it `replay` stops and the tests that read it are skipped. On the jobs held out from choosing the

@@ -24,11 +24,21 @@ def test_the_shipped_file_loads():
 WRITER = "iceberg_commit_conflict.py"
 
 
+HANG = "hang_sleep.py"
+WRITES = re.compile(r"\.write\b|\.save\(|saveAsTable|insertInto|writeTo|writeStream|"
+                    r"INSERT |MERGE |CREATE TABLE", re.IGNORECASE)
+
+
+def all_jobs():
+    return yaml.safe_load((ROOT / "faults" / "jobs.yaml").read_text())["jobs"]
+
+
 def reproduction_jobs():
     """Return (jobs that end in the noop sink, the commit-conflict writers)."""
-    jobs = yaml.safe_load((ROOT / "faults" / "jobs.yaml").read_text())["jobs"]
+    jobs = all_jobs()
     writers = {n for n, j in jobs.items() if j["main"] == WRITER}
-    return set(jobs) - writers, writers
+    hangs = {n for n, j in jobs.items() if j["main"] == HANG}
+    return set(jobs) - writers - hangs, writers
 
 
 def declared_jobs():
@@ -42,13 +52,44 @@ def test_jobs_that_write_nothing_are_not_declared():
     assert len(silent) == 7
     common = (JOBS / "_common.py").read_text()
     assert re.findall(r"\.write\b.*", common) == ['.write.format("noop").mode("overwrite").save()']
-    writes = re.compile(r"\.write\b|\.save\(|saveAsTable|insertInto|writeTo|writeStream|"
-                        r"INSERT |MERGE |CREATE TABLE", re.IGNORECASE)
     for name in sorted(silent):
         code = (JOBS / f"{name}.py").read_text()
         assert "_common.run(" in code, name
-        assert not writes.search(code), f"{name} writes something: declare it"
+        assert not WRITES.search(code), f"{name} writes something: declare it"
     assert not silent & set(declared_jobs())
+
+
+def test_the_jobs_that_hang_write_nothing_and_have_a_deadline():
+    """The two hang jobs are one script that only sleeps in its tasks. They never end,
+    so each needs the deadline that gets it judged, and no state can be expected."""
+    jobs = all_jobs()
+    hangs = {n: j for n, j in jobs.items() if j["main"] == HANG}
+    assert set(hangs) == {"hang_no_executors", "hang_stuck_stage"}
+    code = (JOBS / HANG).read_text()
+    assert not WRITES.search(code) and "_common.run(" not in code
+    assert "time.sleep(" in code
+    for name, job in hangs.items():
+        assert job["timeout_s"] > 0 and "expect" not in job, name
+    assert not set(hangs) & set(declared_jobs())
+    # Nothing else has a deadline: a job that fails by itself needs none.
+    assert {n for n, j in jobs.items() if j.get("timeout_s")} == set(hangs)
+
+
+def test_the_executor_of_hang_no_executors_fits_no_node():
+    """What makes it hang: its executor asks for more memory than an agent node has
+    (infra/k3d/cluster.yaml), while its driver and the other hang job's executor fit."""
+    cfg = yaml.safe_load((ROOT / "faults" / "jobs.yaml").read_text())
+    cluster = yaml.safe_load((ROOT / "infra" / "k3d" / "cluster.yaml").read_text())
+
+    def mb(value):
+        return int(value[:-1]) * (1024 if value.endswith("g") else 1)
+
+    node = mb(cluster["options"]["runtime"]["agentsMemory"])
+    none, stuck = ({**cfg["defaults"]["executor"], **(cfg["jobs"][n].get("executor") or {})}
+                   for n in ("hang_no_executors", "hang_stuck_stage"))
+    assert mb(none["memory"]) > node
+    assert mb(cfg["defaults"]["driver"]["memory"]) < node
+    assert mb(stuck["memory"]) < node
 
 
 def test_the_commit_conflict_writers_declare_the_table_their_code_writes():
