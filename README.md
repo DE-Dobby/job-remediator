@@ -306,10 +306,17 @@ To see what a running job would be read as, without stopping or storing anything
 python -m remediator.cli collect <app-name> --timeout
 ```
 
-**Not run on a cluster.** The tests play it with hand-written pods, REST answers and
-log lines, and a fake Airflow failure; no job was made to hang on k3d, and the pod
-proxy call, the `kubectl delete` and Airflow's order of `on_kill()` and the retry
-policy (read in Airflow 3.3.2's task runner) were not exercised end to end.
+**Run on the cluster** (k3d on one machine, 2026-12-14), with two jobs made for it and
+not kept in `faults/jobs.yaml`. One asked for a 4g executor that no node can hold
+(deadline 150s): judged `hang_no_executors` 2s after the deadline, stopped 2s later,
+submitted again 302s after that, timed out again and escalated. The other ran tasks
+that sleep forever (deadline 180s, `REMEDIATOR_HANG_IDLE_S=60`): read through the pod
+proxy as 0 of 2 tasks done and none finished for 173s, judged `hang_stuck_stage`,
+stopped, re-run 17s later, and escalated at the second timeout. Declared
+`rerun_safe: "no"`, the same job was escalated at its first timeout
+(`declared_unsafe`). `hang_stuck_commit`, `timeout_unknown`, the History Server
+fallback and a job that cannot be stopped were not reproduced; the tests play those
+with hand-written pods, REST answers and log lines.
 
 ## Quick start
 
@@ -508,8 +515,8 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - [x] Hang detection: a job that runs past its Airflow `execution_timeout` is judged
       from the live job (`hang_no_executors`, `hang_stuck_stage`, `hang_stuck_commit`,
       `timeout_unknown`) and stopped before any re-run
-      ([A job that hangs](#a-job-that-hangs)). Built and unit-tested; not run on a cluster
-- [ ] Next for hangs: reproduce each type on the cluster (no reproduction job exists) and
+      ([A job that hangs](#a-job-that-hangs)). Two of the four types run on the cluster
+- [ ] Next for hangs: reproduce the other types on the cluster (no reproduction job is kept) and
       set `REMEDIATOR_HANG_IDLE_S` and the rules from it; a deadline that does not end
       the task (an SLA or Airflow deadline alert, to judge a job that is late but may
       still finish); a lever for a stuck task (speculation) where the output allows it;
@@ -601,8 +608,10 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - Every re-run is of the whole job. The rules refuse it only for a job somebody declared
   `rerun_safe: "no"`; a job that is not listed is re-run as before unless
   `REMEDIATOR_RERUN_UNKNOWN=escalate`. The declaration is written by hand and nothing
-  checks it against what the job does. The gate was **not run on a cluster**: it is
-  covered by unit tests on the fixtures and by the ledger tests against a Postgres 17.
+  checks it against what the job does. Run on the cluster (k3d, 2026-12-14): declared
+  `no`, `udf_oom_killed` (rule `adjust`) and a hung job (rule `retry`) were escalated as
+  `declared_unsafe`; undeclared, the same jobs were re-run. The "cannot have written"
+  exceptions were not reproduced there; unit tests cover them.
 - "The attempt wrote nothing" is only known when the attempt never started. A job that
   started and failed before its first write (an OOM in the read stage, a missing source)
   is treated as if it had written, so a `no` job is escalated more often than strictly
