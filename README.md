@@ -209,8 +209,10 @@ Python and Airflow print, and all three were read in production task logs:
 | `http_read_timeout` | `ReadTimeout`, `Read timed out`, or the task SDK's `API_SERVER_ERROR … 'exception_type': 'ReadTimeout'` | `retry_after` 120s |
 
 Four are for an attempt that timed out while its job was still running (see
-[A job that hangs](#a-job-that-hangs)). **Not reproduced on a cluster**: the evidence
-is read from fields of Kubernetes pods and Spark's REST API and from log lines named in
+[A job that hangs](#a-job-that-hangs)). `hang_no_executors` (executors no node can
+hold) and `hang_stuck_stage` were run on the cluster; `hang_stuck_commit` and
+`timeout_unknown` were **not reproduced on a cluster**. The evidence is read from
+fields of Kubernetes pods and Spark's REST API and from log lines named in
 [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql).
 
 | Error type | Evidence | Action |
@@ -315,8 +317,8 @@ proxy as 0 of 2 tasks done and none finished for 173s, judged `hang_stuck_stage`
 stopped, re-run 17s later, and escalated at the second timeout. Declared
 `rerun_safe: "no"`, the same job was escalated at its first timeout
 (`declared_unsafe`). `hang_stuck_commit`, `timeout_unknown`, the History Server
-fallback and a job that cannot be stopped were not reproduced; the tests play those
-with hand-written pods, REST answers and log lines.
+fallback, executors waiting for an image and a job that cannot be stopped were not
+reproduced; the tests play those with hand-written pods, REST answers and log lines.
 
 ## Quick start
 
@@ -515,7 +517,8 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - [x] Hang detection: a job that runs past its Airflow `execution_timeout` is judged
       from the live job (`hang_no_executors`, `hang_stuck_stage`, `hang_stuck_commit`,
       `timeout_unknown`) and stopped before any re-run
-      ([A job that hangs](#a-job-that-hangs)). Two of the four types run on the cluster
+      ([A job that hangs](#a-job-that-hangs)). `hang_no_executors` and
+      `hang_stuck_stage` were run on the cluster, the other two were not
 - [ ] Next for hangs: reproduce the other types on the cluster (no reproduction job is kept) and
       set `REMEDIATOR_HANG_IDLE_S` and the rules from it; a deadline that does not end
       the task (an SLA or Airflow deadline alert, to judge a job that is late but may
@@ -527,8 +530,8 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
       grouping into incidents, and Jev scoring candidates in shadow mode
 - [x] Re-run safety on the rule path: a job declared `rerun_safe: "no"` is escalated
       instead of re-run unless the failed attempt never started; undeclared jobs follow
-      `REMEDIATOR_RERUN_UNKNOWN`. Unit-tested and run against Postgres, not yet on a
-      cluster
+      `REMEDIATOR_RERUN_UNKNOWN`. Run on the cluster for a failed and a hung job
+      declared `no`; the "cannot have written" exceptions only in unit tests
 - [ ] Re-run safety, next: tell from the evidence whether a job that did start had
       reached its write (no write stage completed, no commit attempted), and use each
       output's `commit_check` to ask the table whether the failed attempt committed
@@ -590,8 +593,9 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - Collection uses `kubectl` and the History Server REST API from where the scheduler
   runs; both must be reachable from there.
 - Tested end to end on the cluster only with the ten reproduction jobs in
-  [`faults/`](faults/). The other types detected by name (see
-  [What it handles](#what-it-handles)) were never produced on a cluster: the names are from source and documentation, the fixtures are hand-written,
+  [`faults/`](faults/) and the two jobs made for the hang run. The other types
+  detected by name (see [What it handles](#what-it-handles)) were never produced on a
+  cluster: the names are from source and documentation, the fixtures are hand-written,
   and the delays and retry caps are starting values, not measured ones.
 - The error type of a failure detected by name is still chosen from every exception in
   the driver log, not only the one that ended the job. An exception that was logged and
@@ -651,8 +655,9 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
   attempt; it does not add one.
 - A hung job is detected only through the task's `execution_timeout`; a job without
   one hangs unnoticed, and a deadline that should only warn (an SLA) is not handled.
-  The four hang types were never produced on a cluster (see
-  [A job that hangs](#a-job-that-hangs)). What "hung" means is one number,
+  Two of the four hang types, `hang_stuck_commit` and `timeout_unknown`, were never
+  produced on a cluster, and of `hang_no_executors` only the case of executors that fit
+  no node was (see [A job that hangs](#a-job-that-hangs)). What "hung" means is one number,
   `REMEDIATOR_HANG_IDLE_S`: no task of an active stage finished for that long. It is a
   placeholder; a stage whose tasks each take longer than that is read as stuck.
 - The live picture needs the driver's REST API (`spark.ui.enabled`, the default) and

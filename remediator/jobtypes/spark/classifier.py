@@ -13,7 +13,8 @@ A third kind does not start from a failure at all: an attempt the scheduler ende
 because its deadline passed (evidence with signal 'timeout' and a `live` part). It is
 classified from what the job was doing when it was looked at (_timed_out), and never by
 the crash branches: an exception in the log of a job that was still running did not
-end it. Not reproduced on a cluster either.
+end it. Of its four types, hang_no_executors and hang_stuck_stage were run on a
+cluster; hang_stuck_commit and timeout_unknown were not.
 """
 from __future__ import annotations
 

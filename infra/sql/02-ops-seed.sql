@@ -337,8 +337,10 @@ ON CONFLICT (error_code, priority) DO NOTHING;
 
 -- A job that did not fail: the scheduler's deadline passed (Airflow execution_timeout)
 -- while it was still running. Classified from the job as it was then: its pods, the
--- driver's REST API (active stages and their tasks) and the driver log. None of these
--- was produced on a cluster; the names come from the cited sources.
+-- driver's REST API (active stages and their tasks) and the driver log. The names come
+-- from the cited sources. hang_no_executors (unschedulable executors) and
+-- hang_stuck_stage were then run on a cluster; hang_stuck_commit and timeout_unknown
+-- were not.
 INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
   -- Kubernetes: executor pods in phase Pending, PodScheduled=False / Unschedulable or
   -- a waiting image; Spark REST API: /applications/<id>/executors lists the driver only
