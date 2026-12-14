@@ -105,12 +105,17 @@ def test_an_alternative_needs_declared_rerun_safety(world):
         f"re-run with no change after waiting {d.delay_s} seconds"]
 
 
-def test_an_unsafe_job_gets_no_alternative_either(world):
+def test_an_unsafe_job_has_no_eligible_candidate_and_jev_is_not_asked(world):
+    """The rule's own re-run is refused for a job declared rerun_safe=no (see
+    test_rerun_safety.py), so nothing is left to score."""
     declare(world, "orders", "no")
     fake = FakeJev()
     world["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
-    assert "'no'" in world["ledger"].candidates[1]["ineligible_reason"]
-    assert len(fake.states) == 1
+    first, second = world["ledger"].candidates
+    assert (first["eligible"], second["eligible"]) == (False, False)
+    assert first["ineligible_reason"].startswith("re-run refused")
+    assert "'no'" in second["ineligible_reason"]
+    assert fake.states == []
 
 
 def test_a_candidate_stopped_by_a_cap_is_stored_and_not_scored(world):

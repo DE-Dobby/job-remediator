@@ -31,6 +31,13 @@ the value the local k3d stack uses.
                               re-run is no longer tried: the failure is escalated
     REMEDIATOR_HANG_IDLE_S    a job that ran past its deadline is hung, not slow, when no
                               task finished for this long
+    REMEDIATOR_RERUN_UNKNOWN  what a rule does with a re-run of a job whose outputs are
+                              not declared (re-run safety 'unknown'): 'allow' (default)
+                              re-runs it, 'escalate' leaves it for a human like a job
+                              declared rerun_safe=no
+    REMEDIATOR_NO_WRITE_ERRORS    error types, comma separated, that the owner states end
+                              an attempt before anything is written; such a failure is
+                              re-run even when the outputs are not re-run safe
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
@@ -101,6 +108,12 @@ MAX_RECURRENCES = int(get("REMEDIATOR_MAX_RECURRENCES", "3"))
 # A job the scheduler gave up waiting for: this long without a finished task is a stage
 # that does not move; less is a job that is slow. A placeholder, not a measured value.
 HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
+# Re-run safety on the rule path (docs/ontology.md, 2.3). 'allow' keeps a job nobody
+# declared running as before; only the exact word 'allow' allows, so a typo is the safe
+# side. Nothing is assumed write-free by its error type unless the owner lists it.
+RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "allow") or "allow").strip().lower()
+NO_WRITE_ERRORS = tuple(c.strip() for c in (get("REMEDIATOR_NO_WRITE_ERRORS", "") or "").split(",")
+                        if c.strip())
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")

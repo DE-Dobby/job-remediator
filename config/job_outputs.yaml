@@ -16,6 +16,13 @@
 # is "unknown". Two jobs that list the same target are what groups their commit
 # conflicts into one incident.
 #
+# The rules read this before re-running a job (adjust, retry, retry_after):
+#   "yes"      re-run
+#   "no"       escalate instead, unless the failed attempt never started (README,
+#              Re-run safety). Say "no" for a job that appends, or that commits more
+#              than once, so that running it twice would store rows twice.
+#   "unknown"  REMEDIATOR_RERUN_UNKNOWN: allow (default) re-runs, escalate does not
+#
 # Example:
 #
 # jobs:
@@ -38,7 +45,8 @@
 #
 # The Spark event log every job writes (spark.eventLog.dir) is the platform's, not a
 # job output. Not being listed means re-run safety "unknown" in the ledger, although a
-# re-run of these jobs repeats nothing.
+# re-run of these jobs repeats nothing; they are re-run because REMEDIATOR_RERUN_UNKNOWN
+# defaults to allow.
 #
 # The three commit_conflict writers (faults/jobs/iceberg_commit_conflict.py) all replace
 # the same partition of one Iceberg table. Sharing this target is what groups their

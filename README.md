@@ -57,7 +57,9 @@ flowchart LR
    failed with the same error type, on the same resource where the failure names one,
    `REMEDIATOR_MAX_RECURRENCES` times (default 3) within
    `REMEDIATOR_RECURRENCE_WINDOW_S` (default one day). A cap counted inside one run
-   never stops a job whose every scheduled run fails once the same way.
+   never stops a job whose every scheduled run fails once the same way. A re-run of any
+   kind also stops when the job's outputs are declared unsafe to write twice and the
+   failed attempt may have written something (see [Re-run safety](#re-run-safety)).
 6. **Keep what worked.** When a run succeeds, the settings it changed are marked verified
    and later runs of that job start with them. Settings from a run that stopped are not
    carried over.
@@ -65,7 +67,8 @@ flowchart LR
 Every failure, its evidence, the rule's action and the final decision are stored, so a
 change to the classifier can be replayed against past failures (`make reclassify`), and
 the failures waiting for a human are one query: `WHERE decision = 'escalate'`
-(`make failures` lists them with the reason).
+(`make failures` lists them with the reason, and the re-runs refused as unsafe on their
+own).
 
 ### What is recorded around a decision
 
@@ -84,7 +87,8 @@ still decide exactly as above; this records what a later judge needs:
   `not_run` for an escalation. Only the three results are ever counted.
 - **Declared write targets** (`config/job_outputs.yaml`, loaded with `make outputs`):
   which tables a job writes and whether a re-run is safe (`yes`, `no`, `unknown`; a job
-  that is not listed is `unknown`).
+  that is not listed is `unknown`). The rules read it before any re-run
+  ([Re-run safety](#re-run-safety)).
 - **`commit_conflict` grouping.** If other jobs that write the same declared target
   failed with a commit conflict in the 10 minutes before, the failures are put in one
   *suspected* incident with a confidence, and only one alert is logged for the group
@@ -225,6 +229,46 @@ UPDATE remediation_rules SET action = 'retry_after', delay_s = 300   -- instead 
   WHERE error_code = 'pod_unschedulable';
 ```
 
+### Re-run safety
+
+`adjust`, `retry` and `retry_after` all run the whole job again. After a failure that
+left a partial write that can duplicate rows, so before a rule's re-run goes ahead the
+job's declared outputs (`config/job_outputs.yaml`) are read:
+
+| Declared `rerun_safe` | What the rule's re-run becomes |
+|---|---|
+| `yes` on every output | the re-run, as before |
+| `no` on any output | `escalate`, unless the attempt cannot have written anything |
+| `unknown`, or the job is not listed | `REMEDIATOR_RERUN_UNKNOWN`: `allow` (default) re-runs as before; any other value treats it like `no` |
+
+"Cannot have written anything" is read from the failed attempt, not from the error type:
+the driver pod never started (still Pending: an image that cannot be pulled, a pod that
+cannot be scheduled), no driver pod and no Spark application exist at all (the submit was
+refused, as `quota_exceeded` at submission is), or the Airflow task runner never started
+the task body (`scheduler_api_unreachable`). Such a failure is re-run whatever the
+declaration, and the decision's reason says so. A driver that ran, however briefly, is
+taken as having possibly written.
+
+`commit_conflict` is not on that list. Iceberg's `CommitFailedException` says the commit
+that failed did not land, not that the attempt made no earlier commit (the reproduction
+writers commit repeatedly). If your jobs commit once, say so:
+`REMEDIATOR_NO_WRITE_ERRORS=commit_conflict` (comma separated, empty by default) takes
+the listed error types as write-free for every job.
+
+Every decision stores the safety it saw (`decision.rerun_safe`). A refused re-run also
+stores why (`decision.rerun_refused`: `declared_unsafe` or `not_declared_safe`), its
+reason starts with `re-run refused:` and names the action the rule wanted, and its
+candidate is kept, marked not eligible. `make failures` shows the safety next to each
+failure and lists the refused re-runs in a second table. An existing ledger needs
+`make ops-db` once more (migration 08 adds the two columns).
+
+The default for `unknown` is `allow` because only the three commit-conflict writers are
+declared today: `escalate` would stop every re-run of every other job, including the
+seven reproduction jobs that write nothing, until each is declared. With `allow`, a job
+is protected from the moment someone declares it `no`, and
+`SELECT count(*) FROM decision WHERE rerun_safe = 'unknown' AND action <> 'escalate'`
+counts the re-runs that went ahead undeclared.
+
 ## A job that hangs
 
 A driver waiting for executors that never schedule, a task stuck on a connection, a
@@ -246,8 +290,8 @@ commit that does not return: none of these fails, so nothing asks for a judgment
    running, and whether the driver log ends inside a commit. The attempt is stored as
    a failed one that carries `signal: timeout` and, under `live`, the state it was
    really in.
-4. **Rules decide** as for any other type; the cap on as-is re-runs and the cap across
-   runs apply. `hang_stuck_commit` is never re-run and has no candidate a model could
+4. **Rules decide** as for any other type; the cap on as-is re-runs, the cap across
+   runs and [re-run safety](#re-run-safety) apply. `hang_stuck_commit` is never re-run and has no candidate a model could
    be asked about.
 5. **The job is stopped**, after the failure and its evidence are stored and whatever
    was decided: `core.stop_unit(run)` deletes a SparkApplication that has not ended and
@@ -474,6 +518,13 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
       section 8), as tables in the ledger: job, run and attempt identity, one immutable
       decision per failure with its outcome, declared write targets, `commit_conflict`
       grouping into incidents, and Jev scoring candidates in shadow mode
+- [x] Re-run safety on the rule path: a job declared `rerun_safe: "no"` is escalated
+      instead of re-run unless the failed attempt never started; undeclared jobs follow
+      `REMEDIATOR_RERUN_UNKNOWN`. Unit-tested and run against Postgres, not yet on a
+      cluster
+- [ ] Re-run safety, next: tell from the evidence whether a job that did start had
+      reached its write (no write stage completed, no commit attempted), and use each
+      output's `commit_check` to ask the table whether the failed attempt committed
 - [ ] Next for the graph: run it on the cluster and against the live Jev API, collect
       outcomes and human labels, then set thresholds from them and open `suggest` mode
       for one error type. Later: lineage read from the jobs instead of declared by hand,
@@ -547,9 +598,22 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
   run time is not known to the rule; a loser re-run while the other writer is still
   committing loses again and spends an attempt. With three writers the last loser needs
   all three attempts.
-- `retry` and `retry_after` re-run the whole job. Whether that is safe after a partial
-  write can be declared per job (`config/job_outputs.yaml`), but the rules do not check
-  it: it only gates the alternative candidate a model is asked about.
+- Every re-run is of the whole job. The rules refuse it only for a job somebody declared
+  `rerun_safe: "no"`; a job that is not listed is re-run as before unless
+  `REMEDIATOR_RERUN_UNKNOWN=escalate`. The declaration is written by hand and nothing
+  checks it against what the job does. The gate was **not run on a cluster**: it is
+  covered by unit tests on the fixtures and by the ledger tests against a Postgres 17.
+- "The attempt wrote nothing" is only known when the attempt never started. A job that
+  started and failed before its first write (an OOM in the read stage, a missing source)
+  is treated as if it had written, so a `no` job is escalated more often than strictly
+  needed. An output's `commit_check` is stored and never used. The Kubernetes check
+  reads the driver pod's phase and the SparkApplication's application id as the
+  hand-written fixtures have them; for a task log it is the task runner's "could not
+  reach the Execution API" record only.
+- A job with no outputs cannot be declared safe (safe means every listed output says
+  `yes`), so under `REMEDIATOR_RERUN_UNKNOWN=escalate` a job that writes nothing is
+  escalated too. `REMEDIATOR_NO_WRITE_ERRORS` is one list for all jobs, although whether
+  an error type is write-free depends on the job.
 - Jev only scores, in shadow mode. No threshold is set and nothing it says is acted on.
   Its scores were compared with outcomes on a small set only: 73 labeled pairs from the
   owner's ledger (42 ran, 31 are labeled from other runs of the same job), all from the
@@ -608,7 +672,7 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 ```
 remediator/
   core.py         RunIdentity, judge, overrides_for, record_attempt, stop_unit, observe,
-                  stop conditions
+                  stop conditions, the re-run safety gate
   rules.py        rule engine: adjust (one lever, one step), retry, retry_after, escalate
   candidates.py   the concrete actions a failure could be answered with
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds

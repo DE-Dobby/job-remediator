@@ -193,9 +193,12 @@ A job is re-run safe only if its outputs are declared and every one is `yes`.
   `retry` turned into `retry_after`: it is still a re-run the rule did not choose. If the
   outputs are undeclared, `unknown` or `no`, the failure goes to a human with the
   suggestion attached.
-- **The rule path does not check it today** (README, Limitations). Whether rules should
-  be gated the same way is the owner's call (section 9). It is a change to current
-  behaviour, independent of any model.
+- **The rule path checks it for jobs declared `no`.** A rule's re-run of such a job
+  becomes `escalate`, unless the failed attempt never started and so cannot have
+  written (README, Re-run safety). `unknown` is a setting, `REMEDIATOR_RERUN_UNKNOWN`:
+  `allow` (the default) re-runs as before, `escalate` treats it like `no`. Which default
+  is right is the owner's call (section 9). The decision stores the safety it saw and
+  why it refused (`decision.rerun_safe`, `decision.rerun_refused`).
 - **A model's adjustment is not promoted by itself.** Today a setting that a run
   succeeded with applies to every later run. A setting that came from a model's decision
   stays with its own run until a person reviews it.
@@ -783,8 +786,9 @@ Deferred:
    `generation` is needed.
 4. **Declaring outputs.** Who declares write targets and `rerun_safe`, and where (DAG
    argument, a file in the repo, a table)? Which jobs first?
-5. **Re-run safety for rules.** Should today's rule path also refuse to re-run a job
-   whose outputs are not declared safe? It is safer and it would escalate much more.
+5. **Re-run safety for rules.** Built for jobs declared `no` (2.3). Still open: should
+   an undeclared job be refused too (`REMEDIATOR_RERUN_UNKNOWN=escalate`)? It is safer
+   and it would escalate much more; the default is `allow` until the owner says.
 6. **Allow-list.** Is the list in 6.1 acceptable to send to Jev? Are exception class
    names from the fixed vocabulary fine?
 7. **Jev.** How it is called here, and its limits. A local model via Ollama could later

@@ -325,7 +325,8 @@ class FakeLedger:
                "mode": d.get("mode", "shadow"), "policy_id": d.get("policy_id"),
                "candidate_id": d.get("candidate_id"), "suggestion_id": d.get("suggestion_id"),
                **{k: d.get(k) for k in ("action", "reason", "error_code", "failure_mode",
-                                        "classifier_ver", "env")}}
+                                        "classifier_ver", "env", "rerun_safe",
+                                        "rerun_refused")}}
         self.decisions.append(row)
         self.outcomes[row["decision_id"]] = "not_run" if d["action"] == "escalate" else "pending"
         if d.get("override"):
@@ -451,6 +452,7 @@ class FixtureJobType:
     usage = staticmethod(SPARK.usage)
     signals = staticmethod(SPARK.signals)
     ranges = staticmethod(SPARK.ranges)
+    nothing_written = staticmethod(SPARK.nothing_written)
 
     def __init__(self, evidence, script, blocked=None, failed_at=None, mutate=None):
         self.evidence, self.script, self.submitted = evidence, script, {}

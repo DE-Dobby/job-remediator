@@ -649,7 +649,9 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
 
     Args:
         d: action, reason, decided_by, mode, policy_id, candidate_id, suggestion_id,
-            error_code, failure_mode, classifier_ver; `override` as (path, value) for an
+            error_code, failure_mode, classifier_ver; rerun_safe (the job's declared
+            re-run safety as the decision saw it) and rerun_refused (why a re-run was
+            refused for it: 'declared_unsafe', 'not_declared_safe', or None); `override` as (path, value) for an
             adjust; delay_s; observe_window_s; env; `usage` as (state, duration_s,
             core_hours) of the failed attempt.
 
@@ -659,13 +661,14 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
     with conn.cursor() as cur:
         cur.execute("""
             INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
-                                  reason, suggestion_id, error_code, failure_mode, classifier_ver)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  reason, suggestion_id, error_code, failure_mode, classifier_ver,
+                                  rerun_safe, rerun_refused)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
                     (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
                      d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
                      d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
-                     d.get("classifier_ver")))
+                     d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused")))
         row = cur.fetchone()
         if row is None:
             conn.rollback()

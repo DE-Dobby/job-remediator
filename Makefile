@@ -65,6 +65,7 @@ ops-db: ## create the ops database and load the schema, migrations and seed data
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/05-ops-migrate-ontology.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/06-ops-migrate-resource-incidents.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/07-ops-migrate-recurrence.sql > /dev/null; \
+	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/08-ops-migrate-rerun-safety.sql > /dev/null; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/02-ops-seed.sql > /dev/null; \
 	$$psql -d ops -c "SELECT (SELECT count(*) FROM error_types) AS error_types, \
 	  (SELECT count(*) FROM remediation_rules) AS rules, \
@@ -113,14 +114,20 @@ outcomes: ## close decisions that got no result inside their observation window
 test: ## run the unit tests (no cluster or database needed)
 	.venv/bin/python -m pytest
 
-failures: ## list stored failures, what the rule said and what was decided
+failures: ## list stored failures, what the rule said, what was decided, and re-runs refused as unsafe
 	@set -a; source .env; set +a; \
 	pod=$$($(KUBECTL) -n storage get pod -l app=postgres -o jsonpath='{.items[0].metadata.name}'); \
 	$(KUBECTL) -n storage exec -i $$pod -- psql -U $$POSTGRES_USER -d ops -c \
-	  "SELECT failure_id id, job_name, error_code, action, coalesce(decision,'-') AS decision, \
-	          suggest_path, suggest_from AS from_, suggest_to AS to_, \
-	          coalesce(decision_reason, no_suggest_reason, '') AS note \
-	   FROM failures ORDER BY failure_id DESC LIMIT 20" -c \
+	  "SELECT f.failure_id id, f.job_name, f.error_code, f.action, coalesce(f.decision,'-') AS decision, \
+	          coalesce(d.rerun_safe,'-') AS rerun_safe, \
+	          f.suggest_path, f.suggest_from AS from_, f.suggest_to AS to_, \
+	          coalesce(f.decision_reason, f.no_suggest_reason, '') AS note \
+	   FROM failures f LEFT JOIN decision d USING (failure_id) \
+	   ORDER BY f.failure_id DESC LIMIT 20" -c \
+	  "SELECT f.failure_id id, f.job_name, f.error_code, f.action AS rule_action, \
+	          d.rerun_safe, d.rerun_refused AS refused, d.reason \
+	   FROM decision d JOIN failures f USING (failure_id) \
+	   WHERE d.rerun_refused IS NOT NULL ORDER BY f.failure_id DESC LIMIT 20" -c \
 	  "SELECT error_code, coalesce(failure_mode,'-') AS failure_mode, count(*) \
 	   FROM failures GROUP BY 1,2 ORDER BY 1,2"
 

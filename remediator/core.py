@@ -332,6 +332,68 @@ def _check_candidates(cands: list[dict], run, cls, sug, stop, cfg, prev, blocked
         c["eligible"], c["ineligible_reason"] = why is None, why
 
 
+def rerun_gate(safety: str, action: str, cls: dict, no_write: str | None,
+               unknown: str | None = None,
+               no_write_errors: tuple | None = None) -> tuple[str | None, str | None, str | None]:
+    """Decide whether the rule's re-run may go ahead given the job's declared outputs.
+
+    Every action but 'escalate' runs the whole job again. After a partial write that is
+    only safe if the job's outputs say so (config/job_outputs.yaml):
+
+        yes      re-run
+        no       do not re-run, unless this attempt cannot have written anything
+        unknown  (an undeclared job included) REMEDIATOR_RERUN_UNKNOWN: 'allow' re-runs
+                 as before, anything else is treated like 'no'
+
+    "Cannot have written anything" is the job type's nothing_written() (the driver pod
+    never started, the task body never ran), or an error type the owner listed in
+    REMEDIATOR_NO_WRITE_ERRORS.
+
+    Args:
+        safety: ledger.rerun_safety()['rerun_safe'].
+        action: the rule's action: adjust, retry or retry_after.
+        cls: the classification.
+        no_write: the job type's reason why nothing was written, or None.
+        unknown, no_write_errors: the two settings; read from config when None.
+
+    Returns:
+        (why the re-run is refused, or None; a short code for that: 'declared_unsafe' or
+        'not_declared_safe'; a note for a re-run that goes ahead although the outputs
+        are not safe, or None).
+    """
+    unknown = config.RERUN_UNKNOWN if unknown is None else unknown
+    listed = config.NO_WRITE_ERRORS if no_write_errors is None else no_write_errors
+    if safety == "yes" or (safety != "no" and unknown == "allow"):
+        return None, None, None
+    code = cls["error_code"]
+    if not no_write and code in listed:
+        no_write = f"{code} is listed in REMEDIATOR_NO_WRITE_ERRORS"
+    if no_write:
+        return None, None, f"re-run safety is '{safety}', but {no_write}: nothing was written"
+    if safety == "no":
+        return (f"re-run refused: an output of this job is declared rerun_safe=no and "
+                f"{code} may have left a partial write (the rule's action was {action})",
+                "declared_unsafe", None)
+    return (f"re-run refused: this job's outputs are not declared re-run safe "
+            f"(rerun_safe={safety}, REMEDIATOR_RERUN_UNKNOWN={unknown}) and {code} may "
+            f"have left a partial write (the rule's action was {action})",
+            "not_declared_safe", None)
+
+
+def _rerun_safety(conn, job_id: int, as_of, log) -> dict | None:
+    """Read the job's declared re-run safety. None when it cannot be read: the gate then
+    treats it as 'unknown'."""
+    try:
+        return ledger.rerun_safety(conn, job_id, as_of)
+    except Exception as exc:               # noqa: BLE001
+        log(f"could not read re-run safety, taken as unknown - {type(exc).__name__}: {exc}")
+        try:
+            conn.rollback()
+        except Exception:                  # noqa: BLE001
+            pass
+        return None
+
+
 def _recurring(conn, failure_id: int, cls: dict, resource: dict | None, as_of) -> str | None:
     """Return the reason to stop re-running as-is a failure that recurs across runs, or
     None.
@@ -430,7 +492,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
           signal: str | None = None) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
-    The rule's action is followed unless a stop condition turns it into 'escalate'.
+    The rule's action is followed unless a stop condition turns it into 'escalate'. One
+    of them is re-run safety: a job whose outputs are declared unsafe to write twice is
+    not re-run unless the attempt cannot have written anything (rerun_gate).
     Only 'adjust' writes an override. Judging the same failure twice returns the first
     decision and writes nothing.
 
@@ -496,6 +560,14 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         asis = ledger.asis_retries(conn, ids, run)
         stop = stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
                            asis_retries=asis)
+        # Re-run safety: asked only when a re-run is what would happen next.
+        rerun = _rerun_safety(conn, ids.job_id, as_of, log)
+        safety = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
+        refused = note = None
+        if not stop:
+            written = getattr(jt, "nothing_written", None)
+            stop, refused, note = rerun_gate(safety, sug["action"], cls,
+                                             written(ev, cls) if written else None)
         recurring = False
         if not stop and sug.get("action") in rules.AS_IS:
             stop = _recurring(conn, fid, cls, ev.get("resource"), as_of)
@@ -506,7 +578,6 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         policy = chosen = suggestion = None
         try:
             policy = ledger.active_policy(conn, cls["error_code"])
-            rerun = ledger.rerun_safety(conn, ids.job_id, as_of)
             cands = candidates.generate(sug, rule, retryable)
             _check_candidates(cands, run, cls, sug, stop, ev["config"], prev, jt.blocked,
                               asis, rerun)
@@ -552,6 +623,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         else:
             reason = "retrying as-is"
             log(reason)
+        if note:
+            reason = f"{reason} ({note})"
+            log(note)
 
         row, made = ledger.decide(conn, fid, {
             "action": action, "reason": reason, "decided_by": "rule",
@@ -560,6 +634,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "candidate_id": None if stop else chosen, "suggestion_id": suggestion,
             "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
             "classifier_ver": jt.classifier_version, "override": override,
+            "rerun_safe": safety if rerun else None, "rerun_refused": refused,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
             "env": config.ENV, "usage": (ev["state"], *jt.usage(ev))})
         if not made:                       # another call decided this failure first
