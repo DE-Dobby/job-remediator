@@ -30,7 +30,8 @@ print.
 
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only
 when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
-`tests/test_flow_db.py`).
+`tests/test_flow_db.py`). `tests/test_dbinit.py` runs `remediator db-init` there too: on
+an empty schema, twice, over an older ledger, and with a migration that fails.
 
 ## CI
 

@@ -1,0 +1,85 @@
+# Installing the package
+
+The repository is also a Python package: distribution `job-remediator`, import package
+`remediator`, command `remediator`. It is not on PyPI; install it from a checkout.
+Python 3.10 or later.
+
+```sh
+git clone https://github.com/DE-Dobby/job-remediator && cd job-remediator
+python3 -m venv .venv
+.venv/bin/pip install .
+.venv/bin/remediator --help
+```
+
+That installs the core, the collectors, the command and the ledger's SQL, with two
+dependencies: `psycopg2-binary` and `PyYAML`. `pip install -e .` installs it in place
+instead, for working on the code. The local k3d stack of the README does not need
+either: its Makefile runs the code from the checkout.
+
+| Extra | Adds | For |
+|---|---|---|
+| `airflow` | `apache-airflow`, `apache-airflow-providers-cncf-kubernetes` | `remediator.adapters`: the retry policy, `RemediatedSparkJob`, the cluster policy |
+| `test` | `pytest` | running the tests |
+
+Jev has no extra: the client uses the standard library only.
+
+Install the `airflow` extra with Airflow's constraints file, as Airflow asks for any
+installation; without it pip may pick versions Airflow was not released with. In an
+environment that already has Airflow, install without the extra.
+
+```sh
+.venv/bin/pip install ".[airflow]" \
+  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
+```
+
+To build a wheel and install that elsewhere: `pip install build`, `python -m build`,
+then `pip install dist/job_remediator-0.1.0-py3-none-any.whl`.
+
+## Creating a ledger
+
+The ledger is a Postgres database. `db-init` creates its tables, runs every migration
+and loads the error types and rules:
+
+```sh
+export REMEDIATOR_DB_DSN="postgresql://user:password@host:5432/ops"
+remediator db-init --create-db
+```
+
+```
+database created: ops on host:5432
+ops on host:5432: schema created, 6 migration(s) run, 37 error types, 42 rules
+```
+
+- **Where.** `--dsn` (a libpq connection string or URL), else `REMEDIATOR_DB_DSN`, else
+  the separate `REMEDIATOR_DB_HOST`, `_PORT`, `_NAME`, `_USER` and `_PASSWORD`. Every
+  other command reads the same settings, so with the variable exported the ledger is
+  ready to use. A DSN on the command line is visible to other users of the machine in
+  the process list; prefer the variable when it holds a password.
+- **`--create-db`** creates the database when the server does not have it, through the
+  server's `postgres` database with the same credentials. Leave it out when the database
+  exists or the role may not create one.
+- **Where the tables go.** The first schema of the role's `search_path`, normally
+  `public`. The role needs `CREATE` on it.
+- **Running it again** is safe, and is also how a ledger is upgraded after the package
+  is: the schema is created only when `error_types` is not there, the migrations add
+  only what is missing, and the seed inserts only the error types and rules that are
+  absent. A rule changed with an `UPDATE` keeps the change, and no stored failure or
+  decision is touched.
+- **One transaction.** A run that fails leaves the database as it was. Two runs at the
+  same time take turns (an advisory lock).
+
+`make ops-db` does the same for the local stack with `psql` inside the Postgres pod, so
+that `make up` needs no Python environment. Both run the files of
+[`infra/sql`](../infra/sql) in one order: `01-ops-schema.sql` once, every
+`NN-ops-migrate-*.sql` in name order, then `02-ops-seed.sql`. A new migration is a new
+file with the next number; neither has a list to update.
+
+## What an installed package does not have
+
+- The Airflow adapters import Airflow. Without the `airflow` extra (or an Airflow already
+  in the environment) the command works and `remediator.adapters` does not import.
+- The `kubernetes` collector calls `kubectl`, which has to be on the `PATH`.
+- The files a checkout keeps next to the code are looked for in the working directory
+  instead: `.env`, `config/job_outputs.yaml` (`REMEDIATOR_OUTPUTS_FILE`, or pass the file
+  to `remediator declare-outputs`) and `private/jev_eval.json` (`REMEDIATOR_JEV_EVAL`).
+- The reproduction jobs, the DAGs and the cluster manifests are not part of the package.

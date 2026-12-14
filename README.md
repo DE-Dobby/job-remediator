@@ -108,6 +108,18 @@ Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). The other
 reproduction jobs, including the commit conflict and the hangs:
 [docs/reproduction-jobs.md](docs/reproduction-jobs.md).
 
+### Only the package
+
+To use it against your own Postgres, without the local stack (Python 3.10+):
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install .
+export REMEDIATOR_DB_DSN="postgresql://user:password@host:5432/ops"
+.venv/bin/remediator db-init --create-db    # schema, migrations and seed; safe to run again
+```
+
+Extras, upgrades and what `db-init` does: [docs/install.md](docs/install.md).
+
 ## Attaching it to Airflow
 
 | Way | What it covers | DAG change |
@@ -179,6 +191,7 @@ Next:
 
 | Document | What is in it |
 |---|---|
+| [install.md](docs/install.md) | installing with pip, the `remediator` command, creating or upgrading a ledger |
 | [how-it-works.md](docs/how-it-works.md) | the decision flow, stop conditions, what is recorded, the core API, project structure |
 | [failure-types.md](docs/failure-types.md) | every error type, its evidence and its action |
 | [rerun-safety.md](docs/rerun-safety.md) | when a re-run is refused |

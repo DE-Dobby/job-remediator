@@ -147,8 +147,9 @@ remediator/
                   (the set itself is private: REMEDIATOR_JEV_EVAL)
   ledger.py       all SQL: identity, failures, decisions, outcomes, overrides, incidents
   config.py       settings from the environment
-  cli.py          collect / classify / reclassify / judge / declare-outputs / outcomes /
-                  observe (record only)
+  dbinit.py       db-init: the schema, migrations and seed applied to a Postgres
+  cli.py          the `remediator` command: db-init / collect / classify / reclassify /
+                  judge / declare-outputs / outcomes / observe (record only) / jev-eval
   jobtypes/       job-type boundary
     spark/          collector (Kubernetes; also reads and stops a job that is still
                     running), airflow_log (task log), classifier, patterns (failure

@@ -115,8 +115,8 @@ refused it. A refused re-run stores why (`decision.rerun_refused`: `declared_uns
 names the action the rule wanted, and its candidate is kept, marked not eligible. An
 allowed one has the sentence in its reason (`... but <what was seen>: nothing was
 written`). `make failures` shows the safety next to each failure and lists both kinds in
-a second table. An existing ledger needs `make ops-db` once more (migration 08 adds the
-first two columns, 09 the third and `job_output.write_evidence`).
+a second table. An existing ledger needs `make ops-db` or `remediator db-init` once more
+(migration 08 adds the first two columns, 09 the third and `job_output.write_evidence`).
 
 ## Why `unknown` defaults to `allow`
 

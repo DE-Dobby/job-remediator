@@ -31,6 +31,8 @@ _INCIDENT_LOCK = 4242                                    # advisory lock namespa
 
 def connect():
     """Open a connection to the ops database (see config for the settings)."""
+    if config.DB_DSN:
+        return psycopg2.connect(config.DB_DSN, connect_timeout=config.DB_CONNECT_TIMEOUT_S)
     user, password = config.db_credentials()
     return psycopg2.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
                             user=user, password=password,
