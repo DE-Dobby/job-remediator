@@ -77,8 +77,9 @@ in [docs/failure-types.md](docs/failure-types.md).
 
 Before any re-run, the job's declared outputs are checked: a job declared unsafe to run
 twice is escalated instead, unless the failed attempt shows it had not reached its write
-(it never started, or it failed before its write stage)
-([docs/rerun-safety.md](docs/rerun-safety.md)).
+(it never started, or it failed before its write stage), or, for an Iceberg table
+declared `commit_check: iceberg`, the table's catalog holds no snapshot the attempt
+committed ([docs/rerun-safety.md](docs/rerun-safety.md)).
 
 ## Quick start
 
@@ -161,7 +162,8 @@ Done:
 - [x] Hang detection: a job past its `execution_timeout` is judged from the live job
       and stopped before any re-run
 - [x] Re-run safety: declared outputs are checked before every re-run; a job declared
-      unsafe is still re-run when the attempt had not reached its write
+      unsafe is still re-run when the attempt had not reached its write, or when the
+      built-in Iceberg `commit_check` finds no snapshot of the attempt in the catalog
 - [x] Cluster policy: attach to Airflow tasks with no DAG changes (`observe` or `act`)
 - [x] First version of the knowledge graph ([docs/ontology.md](docs/ontology.md),
       section 8) as ledger tables: identity, one decision per failure with its outcome,
@@ -175,8 +177,8 @@ Next:
       `REMEDIATOR_HANG_IDLE_S` and the rules from it; a deadline that does not end the
       task (an SLA or deadline alert); a lever for a stuck task (speculation) where the
       output allows it; a job left running by a worker that died
-- [ ] Re-run safety: ship a `commit_check` for Iceberg tables and run it against a real
-      table
+- [ ] Re-run safety: run the Iceberg `commit_check` against a REST catalog (Polaris) and
+      through a whole judgment on the cluster
 - [ ] Graph: run against the live Jev API, collect outcomes and human labels, set
       thresholds from them and open `suggest` mode for one error type. Later: lineage
       read from the jobs, upstream and infrastructure incidents, `auto` mode

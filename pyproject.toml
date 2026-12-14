@@ -22,6 +22,10 @@ airflow = [
     "apache-airflow>=3.3",
     "apache-airflow-providers-cncf-kubernetes>=10.22",
 ]
+# The built-in commit check for Iceberg tables (remediator/iceberg_check.py). A REST
+# catalog needs nothing more; a SQL catalog also needs PyIceberg's own extras, e.g.
+# "pyiceberg[sql-postgres,pyarrow]" (docs/rerun-safety.md).
+iceberg = ["pyiceberg>=0.12"]
 # Jev needs nothing beyond the standard library, so it has no extra.
 test = ["pytest>=9"]
 

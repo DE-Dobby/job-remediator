@@ -26,6 +26,14 @@ production logs, two are written from a job's exit codes, one did not fail) and 
 are for plain tasks (`plain/`), in the wording Python, requests and the Airflow task SDK
 print.
 
+## With PyIceberg
+
+`tests/test_iceberg_check.py` tests the Iceberg commit check on hand-written snapshots
+and a fake catalog. One test needs `pyiceberg[sql-sqlite,pyarrow]` and is skipped
+without it: it writes snapshots to a PyIceberg SQL catalog in a temporary directory and
+reads them back through the check's own process. `requirements-test.txt` does not list
+PyIceberg, so CI skips that test.
+
 ## With a database
 
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only

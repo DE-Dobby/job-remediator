@@ -11,8 +11,11 @@
 #   write_mode    append | overwrite_partition | merge | unknown
 #   rerun_safe    yes | no | unknown        (quote them: YAML reads a bare yes as true)
 #   commit_check  the name of a check that says whether a failed attempt committed to
-#                 this output, or leave out. Its command is REMEDIATOR_COMMIT_CHECK_<NAME>
-#                 in the environment of the process that judges (docs/rerun-safety.md)
+#                 this output, or leave out. `iceberg` is built in, for an iceberg_table:
+#                 it looks in the table's catalog for a snapshot the attempt committed
+#                 (needs the `iceberg` extra and the catalog in PyIceberg's settings).
+#                 Any other name is a command, REMEDIATOR_COMMIT_CHECK_<NAME>, in the
+#                 environment of the process that judges (docs/rerun-safety.md)
 #   write_evidence  "on" (default) | "off". Say "off" for a job that writes outside
 #                 Spark's writers (its own client in a UDF, a database driver, an API):
 #                 what Spark ran then does not show whether it wrote
@@ -40,6 +43,16 @@
 #         identifier: lake.sales.orders
 #         write_mode: merge
 #         rerun_safe: "yes"
+#   - scheduler: airflow:local
+#     workflow_id: spark_events_hourly
+#     task_id: run
+#     job: events_hourly
+#     outputs:
+#       - kind: iceberg_table
+#         identifier: lake.sales.events
+#         write_mode: append
+#         rerun_safe: "no"
+#         commit_check: iceberg
 
 # Nine of the failure-reproduction jobs (faults/jobs.yaml) are deliberately not listed:
 # they write no table and no path. Seven end in faults/jobs/_common.run(), whose sink
