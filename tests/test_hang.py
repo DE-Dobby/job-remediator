@@ -204,6 +204,20 @@ def test_a_timed_out_job_is_recorded_as_a_failed_attempt_that_was_still_running(
     assert live["idle_s"] == 3097.0
 
 
+def test_a_stage_with_no_finished_task_is_described_without_a_median(cluster, monkeypatch):
+    """Seen on k3d: every task of the only stage hung, and the evidence read "a median
+    Nones"."""
+    monkeypatch.setattr(config, "HANG_IDLE_S", 60)
+    cluster("hang_stuck_stage")
+    ev = collector.collect(APP, signal="timeout")
+    ev["live"]["active_stages"][0].update(tasks_complete=0, tasks_active=200,
+                                          median_done_s=None)
+    out = classify(ev)
+    assert out["error_code"] == "hang_stuck_stage"
+    text = " ".join(out["evidence"])
+    assert "0 of 200 tasks done" in text and "None" not in text and "median" not in text
+
+
 def test_without_a_signal_a_running_job_is_collected_as_it_is(cluster):
     cluster("hang_stuck_stage")
     ev = collector.collect(APP)

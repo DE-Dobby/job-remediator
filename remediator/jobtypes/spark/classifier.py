@@ -176,10 +176,11 @@ def _timed_out(ev: dict, why: list[str]) -> tuple[str, str]:
     if busy and idle is not None:
         s = max(stages, key=lambda x: x.get("tasks_active") or 0)
         total, done = s.get("num_tasks") or 0, s.get("tasks_complete") or 0
+        median = s.get("median_done_s")
         shape = (f"stage {s.get('stage_id')}.{s.get('attempt_id')}: {done} of {total} tasks "
                  f"done, {s.get('tasks_active')} running, the longest for "
-                 f"{s.get('longest_task_s')}s (finished ones took a median "
-                 f"{s.get('median_done_s')}s)")
+                 f"{s.get('longest_task_s')}s"
+                 + (f" (finished ones took a median {median}s)" if median is not None else ""))
         if idle >= limit:
             why.append(f"{shape}; no task finished for {idle:.0f}s (limit {limit}s)")
             # Nearly done and held by a few tasks (skew, or one task stuck on a node or
