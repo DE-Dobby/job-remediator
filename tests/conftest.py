@@ -89,7 +89,7 @@ def ruleset():
 
 import datetime  # noqa: E402
 
-from remediator import core, jev, jobtypes, ledger, rules  # noqa: E402
+from remediator import config, core, jev, jobtypes, ledger, rules  # noqa: E402
 from remediator.jobtypes.spark import JOB_TYPE as SPARK  # noqa: E402
 
 
@@ -98,6 +98,8 @@ def no_live_jev(monkeypatch):
     """No test may reach Jev: the key is removed, and a client can only be a fake that
     a test passes in."""
     monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.delenv("REMEDIATOR_ADVICE_API_KEY", raising=False)
+    monkeypatch.setattr(config, "ADVICE", "off")         # whatever .env says
     monkeypatch.setattr(jev.urllib.request, "urlopen",
                         lambda *a, **k: pytest.fail("a test tried to call Jev over the network"))
 
@@ -382,7 +384,8 @@ class FakeLedger:
         return {"decision_id": d["decision_id"], "action": d["action"], "reason": d["reason"],
                 "error_code": d["error_code"], "decided_by": d["decided_by"], "mode": d["mode"],
                 "target_path": c.get("target_path"), "to_value": c.get("to_value"),
-                "delay_s": c.get("delay_s"), "incident_id": max(member, default=None)}
+                "delay_s": c.get("delay_s"), "incident_id": max(member, default=None),
+                "advice": d.get("advice")}
 
     def decide(self, conn, failure_id, d):
         if any(x["failure_id"] == failure_id for x in self.decisions):
@@ -394,7 +397,7 @@ class FakeLedger:
                "candidate_id": d.get("candidate_id"), "suggestion_id": d.get("suggestion_id"),
                **{k: d.get(k) for k in ("action", "reason", "error_code", "failure_mode",
                                         "classifier_ver", "env", "rerun_safe",
-                                        "rerun_refused", "rerun_evidence")},
+                                        "rerun_refused", "rerun_evidence", "advice")},
                "original_value": d.get("original")}
         self.decisions.append(row)
         self.outcomes[row["decision_id"]] = "not_run" if d["action"] == "escalate" else "pending"

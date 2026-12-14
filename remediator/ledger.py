@@ -859,7 +859,7 @@ def get_decision(conn, failure_id: int) -> dict | None:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT d.decision_id, d.action, d.reason, d.error_code, d.decided_by, d.mode,
-                   c.target_path, c.to_value, c.delay_s,
+                   d.advice, c.target_path, c.to_value, c.delay_s,
                    (SELECT max(m.incident_id) FROM incident_member m
                     WHERE m.failure_id = d.failure_id) AS incident_id
             FROM decision d LEFT JOIN candidate c ON c.candidate_id = d.candidate_id
@@ -882,6 +882,7 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             error_code, failure_mode, classifier_ver; rerun_safe (the job's declared
             re-run safety as the decision saw it), rerun_refused (why a re-run was
             refused for it: 'declared_unsafe', 'not_declared_safe', or None) and
+            advice ({model, text, sent} from advice.py, or None);
             rerun_evidence (what the attempt showed that allowed or refused a re-run of
             a job whose outputs are not safe); `override` as (path, value) for an
             adjust and `original`, the value that setting had before any override;
@@ -896,14 +897,15 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
         cur.execute("""
             INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
                                   reason, suggestion_id, error_code, failure_mode, classifier_ver,
-                                  rerun_safe, rerun_refused, rerun_evidence, original_value)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  rerun_safe, rerun_refused, rerun_evidence, original_value,
+                                  advice)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
                     (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
                      d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
                      d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
                      d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused"),
-                     d.get("rerun_evidence"), d.get("original")))
+                     d.get("rerun_evidence"), d.get("original"), _json(d.get("advice"))))
         row = cur.fetchone()
         if row is None:
             conn.rollback()

@@ -41,7 +41,8 @@ import datetime
 import fnmatch
 from typing import Callable
 
-from remediator import candidates, commit_check, config, jev, jobtypes, ledger, rules, shadow
+from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger, rules,
+                        shadow)
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
 
@@ -107,6 +108,8 @@ class Decision:
         incident_id: the suspected group this failure was put in, if any.
         alert: False when the failure belongs to a group that was already reported, so
             a per-failure alert would repeat it.
+        advice: a language model's cause and next step for an escalated or unknown
+            failure (advice.py), already added to `reason`; a suggestion, never acted on.
     """
 
     retry: bool
@@ -119,6 +122,7 @@ class Decision:
     decision_id: int | None = None
     incident_id: int | None = None
     alert: bool = True
+    advice: str | None = None
 
     def __post_init__(self):
         if self.retry and self.action == rules.ESCALATE:       # built without an action
@@ -161,15 +165,22 @@ def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def with_advice(reason: str, text: str | None) -> str:
+    """Return the reason a scheduler is given: the decision's, and the advice if any."""
+    return f"{reason}. Advice (a suggestion, not acted on): {text}" if text else reason
+
+
 def _from_row(row: dict, failure_id: int) -> Decision:
     """Rebuild the Decision a stored decision row stands for."""
     action = row["action"]
     applied = ({row["target_path"]: row["to_value"]}
                if action == rules.ADJUST and row.get("target_path") else None)
-    return Decision(action != rules.ESCALATE, row["reason"], row.get("error_code"), failure_id,
+    text = (row.get("advice") or {}).get("text")
+    return Decision(action != rules.ESCALATE, with_advice(row["reason"], text),
+                    row.get("error_code"), failure_id,
                     applied, action, row.get("delay_s") if action == rules.RETRY_AFTER else None,
                     row["decision_id"], row.get("incident_id"),
-                    alert=not row.get("incident_id"))
+                    alert=not row.get("incident_id"), advice=text)
 
 
 # ---------------------------------------------------------------- stop conditions
@@ -875,6 +886,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         if note:
             reason = f"{reason} ({note})"
             log(note)
+        # For whoever looks at it next; a suggestion that nothing here reads.
+        advised = (advice.advise(jt.name, ev, cls, reason, log)
+                   if stop or cls["error_code"] == "unknown" else None)
 
         row, made = ledger.decide(conn, fid, {
             "action": action, "reason": reason, "decided_by": "rule",
@@ -888,12 +902,15 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
             "rerun_evidence": write_seen,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
-            "env": config.ENV, "usage": (ev["state"], *jt.usage(ev))})
+            "env": config.ENV, "usage": (ev["state"], *jt.usage(ev)), "advice": advised})
         if not made:                       # another call decided this failure first
             return _from_row(row, fid)
-        return Decision(not stop, reason, cls["error_code"], fid, applied, action, delay_s,
-                        row["decision_id"], group["incident_id"] if group else None,
-                        alert=not (group and group["incident_id"] and not group["alert"]))
+        text = advised["text"] if advised else None
+        return Decision(not stop, with_advice(reason, text), cls["error_code"], fid, applied,
+                        action, delay_s, row["decision_id"],
+                        group["incident_id"] if group else None,
+                        alert=not (group and group["incident_id"] and not group["alert"]),
+                        advice=text)
     finally:
         conn.close()
 

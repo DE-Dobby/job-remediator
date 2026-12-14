@@ -258,6 +258,7 @@ remediator/
   candidates.py   the concrete actions a failure could be answered with
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds
   jev.py          Jev client (typesafe.ai)
+  advice.py       optional advice on escalation from an OpenAI-compatible chat endpoint
   jev_eval.py     labeled (failure, candidate) pairs from the ledger; replay and AUC
                   (the set itself is private: REMEDIATOR_JEV_EVAL)
   ledger.py       all SQL: identity, failures, decisions, outcomes, overrides and their

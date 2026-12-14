@@ -93,6 +93,12 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_SIDE_JUDGE_INTERVAL_S   how long `judge-pending --loop` sleeps when nothing
                               is due; _MAX_TRIES: how often one queued failure is tried
                               before it is given up
+    REMEDIATOR_ADVICE         'on': an escalated or unknown failure gets a short cause
+                              and next step from a chat model (remediator/advice.py),
+                              a suggestion only; default 'off'. _URL (an OpenAI-compatible
+                              base URL), _MODEL, _TIMEOUT_S, _MAX_CHARS (evidence sent).
+                              Its key, REMEDIATOR_ADVICE_API_KEY, is read from the process
+                              environment only
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
@@ -226,6 +232,12 @@ JUDGE_MODE = "async" if (get("REMEDIATOR_JUDGE_MODE", "sync") or "").strip().low
     else "sync"
 SIDE_JUDGE_INTERVAL_S = float(get("REMEDIATOR_SIDE_JUDGE_INTERVAL_S", "15"))
 SIDE_JUDGE_MAX_TRIES = int(get("REMEDIATOR_SIDE_JUDGE_MAX_TRIES", "10"))
+# Advice on escalation: only the exact word 'on' asks, so a typo sends nothing.
+ADVICE = (get("REMEDIATOR_ADVICE", "off") or "off").strip().lower()
+ADVICE_URL = get("REMEDIATOR_ADVICE_URL", "") or ""
+ADVICE_MODEL = get("REMEDIATOR_ADVICE_MODEL", "") or ""
+ADVICE_TIMEOUT_S = float(get("REMEDIATOR_ADVICE_TIMEOUT_S", "10"))
+ADVICE_MAX_CHARS = int(get("REMEDIATOR_ADVICE_MAX_CHARS", "3000"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")

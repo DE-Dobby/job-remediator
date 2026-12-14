@@ -213,6 +213,7 @@ Next:
 | [hangs.md](docs/hangs.md) | how a job that hangs is detected, read and stopped |
 | [airflow.md](docs/airflow.md) | the cluster policy, task-log collection, `observe` |
 | [jev.md](docs/jev.md) | the model scoring candidates in shadow mode, and what is sent to it |
+| [advice.md](docs/advice.md) | optional advice from a chat model on escalation, and what is sent to it |
 | [reproduction-jobs.md](docs/reproduction-jobs.md) | the jobs in `faults/` and what they did on the cluster |
 | [testing.md](docs/testing.md) | tests, fixtures and CI |
 | [limitations.md](docs/limitations.md) | what it does not do and what was never verified |

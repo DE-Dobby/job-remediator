@@ -25,7 +25,8 @@ SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
               "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
               "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
-              "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql")
+              "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
+              "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql")
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
