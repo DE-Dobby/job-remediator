@@ -10,6 +10,8 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator judge <job> <run_key> <attempt> [--scheduler S --workflow W --task T]
     remediator declare-outputs [file]                      # load declared write targets
     remediator outcomes                                    # close outcomes past their window
+    remediator overrides list [--job JOB] [--json]         # the kept settings of jobs
+    remediator overrides clear <job> [--setting PATH]      # delete one or all of a job's
     remediator [--job-type T] observe [--log-dir DIR] [--dag DAG]...
                                                            # record only; alias: replay
     remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
@@ -161,6 +163,59 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
     return jobs
 
 
+def _when(t) -> str:
+    return t.strftime("%Y-%m-%d") if t else "-"
+
+
+def overrides(args) -> int:
+    """List the kept overrides, or delete a job's.
+
+    list prints one line per job and setting: where the job's value started (original),
+    what later runs are submitted with (current), since when, how many runs in a row
+    completed with it, and when it is next re-tested. clear deletes the kept overrides
+    of one job, all of them or one setting; the job's next run starts from its own
+    configuration.
+    """
+    conn = ledger.connect()
+    try:
+        jobs = None
+        if args.job:
+            jobs = ledger.find_jobs(conn, args.job, args.scheduler, args.workflow)
+            if not jobs:
+                raise SystemExit(f"no job named {args.job} in the ledger")
+        if args.action == "list":
+            rows = ledger.kept_overrides(conn, [j["job_id"] for j in jobs] if jobs else None)
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+                return 0
+            table = [("job", "setting", "original", "current", "since", "successes",
+                      "expires", "note")]
+            for r in rows:
+                note = ", ".join(n for n in (
+                    "due for a step back" if r["expired"] else "",
+                    "held: a step back failed" if r["held"] else "",
+                    f"last step back {r['last_stepdown']}" if r["last_stepdown"] else "") if n)
+                table.append((f"{r['scheduler']}/{r['workflow_id']}/{r['task_id']}",
+                              r["target_path"], r["original_value"] or "-", r["value"],
+                              _when(r["since"]), str(r["successes"]),
+                              _when(r["expires_at"]) if r["expires_at"] else "never", note))
+            widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
+            for row in table:
+                print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+            print(f"{len(rows)} kept override(s)")
+            return 0
+        if len(jobs) > 1:
+            names = ", ".join(f"{j['scheduler']}/{j['workflow_id']}/{j['task_id']}" for j in jobs)
+            raise SystemExit(f"{args.job} names {len(jobs)} jobs ({names}): "
+                             f"say which with --scheduler and --workflow")
+        n = ledger.clear_overrides(conn, jobs[0]["job_id"], args.setting)
+        what = args.setting or "every setting"
+        print(f"{n} kept override(s) deleted for {args.job} ({what})")
+        return 0
+    finally:
+        conn.close()
+
+
 def observe(jt, dags: list[str] | None, scheduler: str, log=print,
             since: str | None = None) -> list[dict]:
     """Record a decision for every failed attempt in the Airflow task log directory.
@@ -277,6 +332,25 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("declare-outputs", help="load the declared write targets of jobs")
     p.add_argument("file", nargs="?", type=pathlib.Path, default=config.OUTPUTS_FILE)
     sub.add_parser("outcomes", help="close pending outcomes whose observation window passed")
+    p = sub.add_parser("overrides", help="list the settings kept for later runs of jobs, "
+                                         "or delete a job's")
+    osub = p.add_subparsers(dest="action", required=True)
+    for name, text in (("list", "print the kept overrides: job, setting, original, current, "
+                                "since, successes, expires"),
+                       ("clear", "delete a job's kept overrides; its next run starts from "
+                                 "its own configuration")):
+        o = osub.add_parser(name, help=text)
+        if name == "list":
+            o.add_argument("--job", help="only this job: its name or task id")
+            o.add_argument("--json", action="store_true", help="print the rows as JSON")
+        else:
+            o.add_argument("job", help="the job: its name or task id")
+            o.add_argument("--setting", help="only this setting, e.g. executor.memory "
+                                             "(default: every setting)")
+        o.add_argument("--scheduler", help="the job's scheduler deployment, e.g. "
+                                           "airflow:local, when the name is not unique")
+        o.add_argument("--workflow", help="the job's workflow id (Airflow dag_id), when "
+                                          "the name is not unique")
     p = sub.add_parser("observe", aliases=["replay"],
                        help="record what the rules would decide for failed Airflow task "
                             "attempts; nothing is returned or applied")
@@ -301,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "jev-eval":
         jev_eval.run(args)
         return 0
+    if args.cmd == "overrides":
+        return overrides(args)
     jt = jobtypes.get(args.job_type)
 
     if args.cmd == "collect":

@@ -57,3 +57,53 @@ WHERE r.error_code = v.error_code AND r.priority = v.priority
 -- unset and has no known default, or the row is older than this migration).
 ALTER TABLE job_overrides ADD COLUMN IF NOT EXISTS original_value text;
 ALTER TABLE decision      ADD COLUMN IF NOT EXISTS original_value text;
+
+-- ---------------------------------------------------------------- kept settings
+
+-- A verified override (succeeded_at filled) is applied to every later run of its job.
+-- It is re-tested instead of kept for ever: one step back toward original_value, once
+-- `successes` runs in a row completed with it, or once expires_at has passed
+-- (core.overrides_for).
+--   successes   runs in a row that completed with this value; 0 again after a failure
+--   held        a step back from this value did not complete: not tried again before
+--               expires_at
+--   expires_at  when the value is next re-tested whatever happened before. NULL: never
+--               (REMEDIATOR_OVERRIDE_TTL_DAYS=0, or verified before this migration)
+ALTER TABLE job_overrides
+  ADD COLUMN IF NOT EXISTS successes  int NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS held       boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+
+-- One row per step back that was tried: the first attempt of job_run_id was submitted
+-- with to_value instead of the kept from_value. Insert once, then only the outcome is
+-- filled in.
+--   succeeded     the run completed: to_value is the kept value now, or the override is
+--                 gone when to_value is the original
+--   failed_same   the attempt failed with the error type the override came from
+--   failed_other  it failed with another one
+--   unobserved    it ended without being judged
+-- After anything but 'succeeded' the run goes on with from_value, which stays kept and
+-- held. override_id is the kept row; it is not a foreign key, because that row is
+-- deleted once it is no longer needed and migrations 03 and 05 rebuild its key when
+-- they run again.
+CREATE TABLE IF NOT EXISTS override_stepdown (
+  stepdown_id    bigserial   PRIMARY KEY,
+  override_id    bigint,
+  job_id         bigint      NOT NULL REFERENCES job,
+  job_run_id     bigint      NOT NULL UNIQUE REFERENCES job_run,
+  try_number     int         NOT NULL,
+  target_path    text        NOT NULL,
+  from_value     text        NOT NULL,
+  to_value       text        NOT NULL,
+  original_value text        NOT NULL,
+  cause          text        NOT NULL CHECK (cause IN ('successes', 'expired')),
+  rule_id        int         REFERENCES remediation_rules,
+  error_code     text,                 -- the error type the override came from
+  started_at     timestamptz NOT NULL DEFAULT now(),
+  outcome        text        NOT NULL DEFAULT 'pending'
+    CHECK (outcome IN ('pending', 'succeeded', 'failed_same', 'failed_other', 'unobserved')),
+  ended_at       timestamptz,
+  failure_id     bigint      REFERENCES failures
+);
+CREATE INDEX IF NOT EXISTS override_stepdown_job_idx
+  ON override_stepdown (job_id, target_path, started_at DESC);

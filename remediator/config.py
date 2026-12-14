@@ -22,6 +22,10 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_MAX_TRIES      attempts per run, the first one included
     REMEDIATOR_MAX_ASIS_RETRIES   re-runs without any change (retry, retry_after) per run
     REMEDIATOR_NODE_HEADROOM_MB   node memory left to the system
+    REMEDIATOR_OVERRIDE_TTL_DAYS  days after which a kept override is re-tested with one
+                              step back toward the job's original value; 0: never
+    REMEDIATOR_STEPDOWN_AFTER_RUNS  runs in a row that must complete with a kept override
+                              before it is re-tested ahead of that; 0: never
     REMEDIATOR_ENV_FILE       path of the .env file (default: <repo>/.env)
     REMEDIATOR_SCHEDULER      name of this scheduler deployment, e.g. airflow:prod-a
     REMEDIATOR_ENV            'reproduction' or 'production'; outcomes are counted apart
@@ -121,6 +125,10 @@ MAX_ASIS_RETRIES = int(get("REMEDIATOR_MAX_ASIS_RETRIES", "2"))
 # A pod stays Pending forever if its container total exceeds what the largest node can
 # hold. This much of that node's allocatable memory is left to the system.
 NODE_HEADROOM_MB = int(get("REMEDIATOR_NODE_HEADROOM_MB", "600"))
+# A kept override is not kept for ever: it is re-tested with one step back toward the
+# job's original value (core.overrides_for). Placeholders, not measured values.
+OVERRIDE_TTL_DAYS = float(get("REMEDIATOR_OVERRIDE_TTL_DAYS", "30"))
+STEPDOWN_AFTER_RUNS = int(get("REMEDIATOR_STEPDOWN_AFTER_RUNS", "5"))
 # One scheduler deployment. Two deployments writing to one ledger must not share a name.
 SCHEDULER = get("REMEDIATOR_SCHEDULER", "airflow:local")
 # The only setup this repo knows is the local stack running reproduction jobs.

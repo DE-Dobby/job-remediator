@@ -31,7 +31,7 @@ flowchart LR
    holds.
 6. **Keep what worked.** When a run succeeds, the settings it changed are marked verified
    and later runs of that job start with them. Settings from a run that stopped are not
-   carried over.
+   carried over. A kept setting is [tried one step lower](#kept-settings) again later.
 
 Every failure, its evidence, the rule's action and the final decision are stored, so a
 change to the classifier can be replayed against past failures (`make reclassify`), and
@@ -119,6 +119,72 @@ Either way the new value is then checked against the largest node
 ([stop conditions](#stop-conditions)): a step the rule allows but no node can hold
 stops the run.
 
+## Kept settings
+
+A verified setting is an override in `job_overrides`: every later run of the job is
+submitted with it. It is not kept for ever. It is re-tested by submitting the first
+attempt of a run with the value **one step back** toward the job's original value, when
+either holds:
+
+- `REMEDIATOR_STEPDOWN_AFTER_RUNS` runs in a row (default 5) completed with it. A failed
+  attempt of any kind starts the count again;
+- it has expired: `REMEDIATOR_OVERRIDE_TTL_DAYS` days (default 30) have passed since it
+  was verified or last re-tested.
+
+One step back undoes one step of the rule: 18g goes to 12g under the memory rule, 400
+partitions to 200, a fixed-step setting to the step before. If that would pass the
+original value, the step is the original itself, and the setting is simply not
+submitted.
+
+| The attempt with the lower value | What happens |
+|---|---|
+| completes | the lower value is kept from now on and re-tested later in the same way. If it was the original value, the override is deleted: the job runs on its own configuration again |
+| fails, with any error | the decision is `adjust` back to the kept value and the run is re-run with it. The rule for that error is not asked: the attempt did not run with the settings known to work. The kept value is then *held*: no step back after completed runs, only at its next expiry |
+| ends without being judged | the next attempt uses the kept value, which is held |
+
+So an override that is still needed costs one failed attempt when it is first re-tested
+and one more per expiry period; one that is no longer needed goes away a step at a
+time. Expiry alone never removes a setting: an expired override still applies until a
+step back has completed.
+
+A step back is not tried
+
+- for a job that may not be re-run: its outputs are declared `rerun_safe: no`, or are
+  not declared and `REMEDIATOR_RERUN_UNKNOWN` is not `allow`
+  ([re-run safety](rerun-safety.md)). The attempt could fail, and the run would stop;
+- when the original value is not known (overrides kept before migration 10), or the rule
+  that set the value is gone;
+- on any attempt but a run's first, and for more than one setting in a run (the expired
+  one first).
+
+`REMEDIATOR_STEPDOWN_AFTER_RUNS=0` turns the first trigger off, and
+`REMEDIATOR_OVERRIDE_TTL_DAYS=0` the second (for overrides verified from then on).
+
+Every step back is a row in `override_stepdown`: the job and run, the setting, the kept
+and the lower value, the original, why it was tried (`successes` or `expired`) and its
+outcome (`succeeded`, `failed_same` when the attempt failed with the error type the
+override came from, `failed_other`, `unobserved`). A failed one also has its failure
+and an ordinary decision (`adjust`, with the reason).
+
+```sh
+remediator overrides list                    # every kept override
+remediator overrides list --job skew_agg     # one job's; --json for the rows
+remediator overrides clear skew_agg          # delete a job's kept overrides
+remediator overrides clear skew_agg --setting executor.memory
+```
+
+```
+job                              setting          original  current  since       successes  expires     note
+airflow:local/spark_skew_agg/run executor.memory  640m      1g       2026-12-14  3          2027-01-13
+```
+
+`list` prints, per job and setting, the original value, the value later runs get, since
+when, the runs in a row that completed with it, when it expires, and a note (held, due
+for a step back, the last step back's outcome). `clear` deletes the kept overrides of
+one job, so its next run starts from its own configuration; do it after folding the
+value into the job. A name used by several jobs needs `--workflow` (the DAG) or
+`--scheduler`.
+
 ## What is recorded around a decision
 
 The first version of [ontology.md](ontology.md) (section 8) is built. The rules still
@@ -186,7 +252,7 @@ its own rows in `error_types` and `remediation_rules`.
 ```
 remediator/
   core.py         RunIdentity, judge, overrides_for, record_attempt, stop_unit, observe,
-                  stop conditions, the re-run safety gate
+                  stop conditions, the re-run safety gate, the re-test of kept settings
   rules.py        rule engine: adjust (one lever, one step: fixed or relative), retry,
                   retry_after, escalate
   candidates.py   the concrete actions a failure could be answered with
@@ -194,11 +260,13 @@ remediator/
   jev.py          Jev client (typesafe.ai)
   jev_eval.py     labeled (failure, candidate) pairs from the ledger; replay and AUC
                   (the set itself is private: REMEDIATOR_JEV_EVAL)
-  ledger.py       all SQL: identity, failures, decisions, outcomes, overrides, incidents
+  ledger.py       all SQL: identity, failures, decisions, outcomes, overrides and their
+                  step-downs, incidents
   config.py       settings from the environment
   dbinit.py       db-init: the schema, migrations and seed applied to a Postgres
   cli.py          the `remediator` command: db-init / collect / classify / reclassify /
-                  judge / declare-outputs / outcomes / observe (record only) / jev-eval
+                  judge / declare-outputs / outcomes / overrides (list, clear) /
+                  observe (record only) / jev-eval
   jobtypes/       job-type boundary
     spark/          collector (Kubernetes; also reads and stops a job that is still
                     running), airflow_log (task log), classifier, patterns (failure

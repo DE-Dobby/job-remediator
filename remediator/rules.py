@@ -156,7 +156,8 @@ def step_up(spec: dict, cur, original=None) -> tuple[str | None, str | None]:
     factor, add = _move(spec, scale)
     c = scale.parse(cur)
     if factor is None and add is None:
-        return None, "cannot be stepped: the rule's step_by needs a factor above 1 or an add above 0"
+        return None, ("cannot be stepped: the rule's step_by needs a factor above 1 or an "
+                      "add above 0")
     if c is None:
         return None, f"current value {cur} cannot be read as a number"
     nxt = c * factor if factor is not None else c + add
@@ -218,7 +219,7 @@ def step_back(rule: dict, value, original) -> str | None:
     if v is None or o is None or v == o:
         return None
     if ((rule.get("direction") or "up") == "up") != (v > o):
-        return None                 # the kept value is not past the original in the rule's direction
+        return None                 # not past the original in the rule's direction
     between = [(n, str(s)) for s in rule.get("steps") or []
                for n in [_num(s)] if n is not None and min(v, o) < n < max(v, o)]
     if not between:

@@ -113,6 +113,7 @@ def test_init_upgrades_a_ledger_that_stopped_at_an_older_migration(schema_conn):
     # Migration 10 ran: the memory rule steps relative to the job's own value.
     assert _one(schema_conn, "SELECT steps, step_by->>'factor' FROM remediation_rules "
                              "WHERE error_code = 'heap'") == (None, "1.5")
+    assert _one(schema_conn, "SELECT to_regclass('override_stepdown') IS NOT NULL") == (True,)
 
 
 @needs_db

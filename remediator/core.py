@@ -19,6 +19,10 @@ A further call is for watching a scheduler without steering it:
 
     observe(run)                          judge and store, return nothing, change nothing
 
+A setting that worked is kept for the job's later runs, and re-tested: after enough
+runs completed with it, or once it has expired, the first attempt of the next run is
+submitted with it one step back toward the job's original value (_stepdown).
+
 The rules decide. A model (Jev) only scores the candidates in shadow mode: its answers
 are stored and the decision does not read them (docs/ontology.md).
 
@@ -248,6 +252,88 @@ def reconcile(conn, run: RunIdentity, ids, log=print) -> int:
     return picked
 
 
+# ---------------------------------------------------------------- kept settings
+
+def _may_fail_once(conn, ids, log) -> bool:
+    """Say whether a run of this job may be made to fail once on purpose.
+
+    A step back can fail the attempt that tries it, and the run then needs a re-run. A
+    job whose outputs do not allow one (rerun_gate) is never given a lower value: its
+    kept settings stay as they are.
+    """
+    safety = (_rerun_safety(conn, ids.job_id, ledger.now(conn), log) or {}).get(
+        "rerun_safe", shadow.UNKNOWN)
+    return safety == "yes" or (safety != "no" and config.RERUN_UNKNOWN == "allow")
+
+
+def _stepdown(conn, ids, run: RunIdentity, rows: list[dict], log) -> dict | None:
+    """Return the step back this attempt is submitted with, starting one if it is due.
+
+    A kept override is re-tested with one step back toward the job's original value
+    (rules.step_back) when
+
+        it has expired (REMEDIATOR_OVERRIDE_TTL_DAYS after it was last shown to be
+        needed), or
+        REMEDIATOR_STEPDOWN_AFTER_RUNS runs in a row completed with it and no step back
+        from this value has failed since it was kept.
+
+    Only the first attempt of a run tries one, and only one setting per run, so a
+    failure can be put down to it. What follows is decided where the attempt ends:
+    record_attempt() keeps the lower value after a success, judge() goes back to the
+    kept value after any failure. An attempt that was never judged leaves the step-down
+    open; the next attempt of the run closes it here as 'unobserved' and runs with the
+    kept value.
+
+    Not tried when the original value is not known (an override older than migration
+    10), when the rule that set the value is gone, or for a job that may not be re-run
+    (_may_fail_once).
+    """
+    sd = ledger.stepdown_of(conn, ids)
+    if sd:
+        if sd["outcome"] != "pending":
+            return None
+        if sd["try_number"] == run.attempt:
+            return sd                              # asked again for the same attempt
+        ledger.end_stepdown(conn, sd["stepdown_id"], "unobserved")
+        log(f"step-down of {sd['target_path']} to {sd['to_value']} was never judged: "
+            f"back to {sd['from_value']}, kept")
+        return None
+    if run.attempt != 1 or any(o["own"] for o in rows):
+        return None
+    due = [(o, "expired" if o["expired"] else "successes") for o in rows
+           if o.get("rule") and o.get("original_value")
+           and (o["expired"] or (0 < config.STEPDOWN_AFTER_RUNS <= o["successes"]
+                                 and not o["held"]))]
+    if not due or not _may_fail_once(conn, ids, log):
+        return None
+    for o, cause in sorted(due, key=lambda x: (x[1] != "expired", x[0]["target_path"])):
+        lower = rules.step_back(o["rule"], o["value"], o["original_value"])
+        if lower is None:
+            continue
+        sd = ledger.begin_stepdown(conn, ids, run, o, lower, cause)
+        log(f"step-down: trying {o['target_path']}={lower} instead of the kept {o['value']} "
+            f"(original {o['original_value']}; "
+            + ("it expired" if cause == "expired"
+               else f"{o['successes']} runs completed with it") + ")")
+        return sd
+    return None
+
+
+def _back_up(sd: dict, cls: dict) -> tuple[dict, str]:
+    """Build the answer to a failed step-down: re-run with the kept value.
+
+    Whatever the attempt failed with, it did not run with the settings that were known
+    to work, so the rule for that error is not asked. Returns the suggestion and the
+    step-down's outcome ('failed_same' when the error type is the one the override came
+    from).
+    """
+    outcome = "failed_same" if cls["error_code"] == sd["error_code"] else "failed_other"
+    return ({"action": rules.ADJUST, "rule_id": sd["rule_id"],
+             "suggest_path": sd["target_path"], "suggest_from": sd["to_value"],
+             "suggest_to": sd["from_value"], "direction": "up",
+             "original": sd["original_value"]}, outcome)
+
+
 # ---------------------------------------------------------------- the three calls
 
 def overrides_for(run: RunIdentity, log=print) -> dict[str, str]:
@@ -255,7 +341,9 @@ def overrides_for(run: RunIdentity, log=print) -> dict[str, str]:
 
     They are the job's verified overrides (an earlier run succeeded with them) plus
     the ones this run's earlier attempts were judged to need. Before reading them,
-    earlier attempts of this run that were never judged are picked up.
+    earlier attempts of this run that were never judged are picked up. One verified
+    override may be replaced by a lower value for this attempt, to find out whether it
+    is still needed (_stepdown).
 
     This is the last call before the submit, so it also records the attempt: the full
     set of settings it is submitted with and the decision it executes.
@@ -272,10 +360,26 @@ def overrides_for(run: RunIdentity, log=print) -> dict[str, str]:
             reconcile(conn, run, ids, log)
         rows = ledger.read_overrides(conn, ids)
         settings = {o["target_path"]: o["value"] for o in rows}
+        try:
+            sd = _stepdown(conn, ids, run, rows, log)
+        except Exception as exc:           # noqa: BLE001 - the kept values still apply
+            log(f"step-down skipped - {type(exc).__name__}: {exc}")
+            try:
+                conn.rollback()
+            except Exception:              # noqa: BLE001
+                pass
+            sd = None
+        if sd:
+            if sd["to_value"] == sd["original_value"]:
+                del settings[sd["target_path"]]        # the job's own value
+            else:
+                settings[sd["target_path"]] = sd["to_value"]
         decision_id = ledger.begin_attempt(conn, ids, run, settings)
     finally:
         conn.close()
     for o in rows:
+        if o["target_path"] not in settings or settings[o["target_path"]] != o["value"]:
+            continue
         log(f"applying override {o['target_path']}={o['value']} "
             f"(failure_id={o['from_failure_id']}"
             f"{'' if o['own'] else ', verified by an earlier run'})")
@@ -290,6 +394,10 @@ def record_attempt(run: RunIdentity, settings: dict[str, str], succeeded: bool,
 
     A success also makes the outcome of the decision this attempt executed 'succeeded'.
     A failed attempt's outcome is filled in when its failure is stored, by judge().
+
+    The kept overrides the attempt ran with count it (ledger.tally_run). If it was
+    trying one of them a step lower and completed, the lower value is kept from now on,
+    or the override is deleted when that value is the job's original one.
 
     Args:
         run: the attempt.
@@ -306,6 +414,7 @@ def record_attempt(run: RunIdentity, settings: dict[str, str], succeeded: bool,
         if not succeeded:
             ledger.finish_attempt(conn, ids, run, _unit(name=name), "FAILED",
                                   settings=settings or {})
+            ledger.tally_run(conn, ids, settings or {}, False)
             return
         # These settings worked. They now apply to later runs too, until a human folds
         # them into the job. Verified, and the outcome recorded, before collecting, so a
@@ -313,6 +422,15 @@ def record_attempt(run: RunIdentity, settings: dict[str, str], succeeded: bool,
         verified = ledger.mark_overrides_succeeded(conn, ids)
         if verified:
             log(f"succeeded with {verified} new override(s); kept for later runs")
+        sd = ledger.stepdown_of(conn, ids)
+        if (sd and sd["outcome"] == "pending" and sd["try_number"] == run.attempt
+                and ledger.end_stepdown(conn, sd["stepdown_id"], "succeeded")):
+            gone = sd["to_value"] == sd["original_value"]
+            log(f"step-down succeeded: {sd['target_path']} "
+                + (f"is back at the job's own {sd['to_value']}; the override is removed"
+                   if gone else f"{sd['from_value']} → {sd['to_value']}, kept"))
+        else:
+            ledger.tally_run(conn, ids, settings or {}, True)
         ledger.finish_attempt(conn, ids, run, _unit(name=name), "COMPLETED",
                               settings=settings or {})
         ev = jt.collect(name)
@@ -600,6 +718,10 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
     Only 'adjust' writes an override. Judging the same failure twice returns the first
     decision and writes nothing.
 
+    An attempt that was trying a kept override one step lower (_stepdown) is not asked
+    what its rule would do: whatever it failed with, the answer is to go back to the
+    kept value and re-run (_back_up). The step-down is closed with the decision.
+
     Order (docs/ontology.md, write path): collect and classify with no transaction;
     store the failure and get its id; return the existing decision if there is one;
     build and check the candidates; call Jev outside any transaction; then one short
@@ -642,6 +764,12 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         ids = ledger.ensure_run(conn, run)
         sug, rule, retryable = _suggest(conn, jt, cls, ev["config"],
                                         _originals(ledger.read_overrides(conn, ids)))
+        sd = ledger.stepdown_of(conn, ids)
+        stepdown = None
+        if sd and sd["outcome"] == "pending" and sd["try_number"] == run.attempt:
+            sug, outcome = _back_up(sd, cls)
+            rule, retryable = {"rule_id": sd["rule_id"]}, True
+            stepdown = (sd["stepdown_id"], outcome)
         if sug.get("action") == rules.RETRY_AFTER and sug.get("jitter_s"):
             # This failure's own wait, fixed by its identity. Set before anything is
             # stored, so the failure, the candidate and the decision all carry it and
@@ -710,7 +838,16 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         applied = delay_s = override = None
         if stop:
             reason = stop
-            log(f"escalate: {stop}")
+            if stepdown:
+                reason = (f"{stop} (the attempt was a step-down of {sug['suggest_path']} to "
+                          f"{sug['suggest_from']}; {sug['suggest_to']} stays kept)")
+            log(f"escalate: {reason}")
+        elif stepdown:
+            # No override is written: the kept one is still there and applies again.
+            applied = {sug["suggest_path"]: sug["suggest_to"]}
+            reason = (f"step-down of {sug['suggest_path']} to {sug['suggest_from']} failed "
+                      f"({cls['error_code']}): retrying with the kept {sug['suggest_to']}")
+            log(reason)
         elif action == rules.ADJUST:
             if not record_only:
                 override = (sug["suggest_path"], sug["suggest_to"])
@@ -737,6 +874,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
             "classifier_ver": jt.classifier_version, "override": override,
             "original": sug.get("original") if action == rules.ADJUST else None,
+            "stepdown": stepdown,
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
             "rerun_evidence": write_seen,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,

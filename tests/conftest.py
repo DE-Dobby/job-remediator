@@ -108,13 +108,15 @@ def _ts(text):
 
 class FakeLedger:
     """An in-memory stand-in for ledger.py with the same semantics: identity by external
-    ids, one decision per failure, outcomes, overrides, candidates, judgments, declared
-    outputs and incident grouping. The SQL itself is covered by test_ledger_db.py."""
+    ids, one decision per failure, outcomes, overrides and their step-downs, candidates,
+    judgments, declared outputs and incident grouping. The SQL itself is covered by
+    test_ledger_db.py."""
 
     Ids = ledger.Ids
     unit_of = staticmethod(ledger.unit_of)
 
-    def __init__(self, provenance=None):
+    def __init__(self, provenance=None, rules=None):
+        self.rules, self.stepdowns = {r["rule_id"]: r for r in rules or []}, []
         self.jobs, self.job_runs, self.attempts = {}, {}, {}
         self.failures, self.decisions, self.outcomes = [], [], {}
         self.overrides, self.candidates, self.judgments = [], [], []
@@ -231,7 +233,8 @@ class FakeLedger:
                    and d["action"] in ("retry", "retry_after"))
 
     # --- overrides
-    def read_overrides(self, conn, ids):
+    def _in_effect(self, ids):
+        """The override row in effect per setting: this run's, else the latest verified."""
         best = {}
         for o in self.overrides:
             own = o["job_run_id"] == ids.job_run_id
@@ -239,8 +242,25 @@ class FakeLedger:
                 continue
             rank = (own, o["succeeded_at"] or 0)
             if o["target_path"] not in best or rank > best[o["target_path"]][0]:
-                best[o["target_path"]] = (rank, {"original_value": None, **o, "own": own})
+                best[o["target_path"]] = (rank, o)
         return [o for _, o in best.values()]
+
+    def read_overrides(self, conn, ids):
+        out = []
+        for o in self._in_effect(ids):
+            f = self.failures[o["from_failure_id"] - 1]
+            rule = self.rules.get(f.get("rule_id"))
+            if rule and rule.get("target_path") != o["target_path"]:
+                rule = None
+            out.append({**o, "own": o["job_run_id"] == ids.job_run_id,
+                        "expired": bool(o["expires_at"] and o["expires_at"] <= core._now()),
+                        "error_code": f["error_code"], "rule": rule})
+        return out
+
+    @staticmethod
+    def _expiry():
+        days = core.config.OVERRIDE_TTL_DAYS
+        return core._now() + datetime.timedelta(days=days) if days > 0 else None
 
     def mark_overrides_succeeded(self, conn, ids):
         self.clock += 1
@@ -249,8 +269,56 @@ class FakeLedger:
                and not o["succeeded_at"]
                and self.decisions[o["decision_id"] - 1]["decided_by"] == "rule"]
         for o in hit:
-            o["succeeded_at"] = self.clock
+            o.update(succeeded_at=self.clock, successes=0, held=False,
+                     expires_at=self._expiry())
         return len(hit)
+
+    def tally_run(self, conn, ids, settings, succeeded):
+        for o in self._in_effect(ledger.Ids(ids.job_id, None)):
+            if o["job_run_id"] != ids.job_run_id and settings.get(o["target_path"]) == o["value"]:
+                o["successes"] = o["successes"] + 1 if succeeded else 0
+
+    def kept(self, job, path):
+        """Test helper: the kept override of a job label and setting, or None."""
+        job_ids = {d["ids"].job_id for d in self.decisions if d["run"].job == job}
+        rows = [o for o in self.overrides if o["job_id"] in job_ids
+                and o["target_path"] == path and o["succeeded_at"]]
+        return max(rows, key=lambda o: o["succeeded_at"], default=None)
+
+    def stepdown_of(self, conn, ids):
+        sd = next((s for s in self.stepdowns if s["job_run_id"] == ids.job_run_id), None)
+        return dict(sd) if sd else None
+
+    def begin_stepdown(self, conn, ids, run, o, to_value, cause):
+        if not self.stepdown_of(conn, ids):
+            self.stepdowns.append({
+                "stepdown_id": len(self.stepdowns) + 1, "override_id": o["override_id"],
+                "job_id": ids.job_id, "job_run_id": ids.job_run_id, "try_number": run.attempt,
+                "target_path": o["target_path"], "from_value": o["value"], "to_value": to_value,
+                "original_value": o["original_value"], "cause": cause,
+                "rule_id": o["rule"]["rule_id"], "error_code": o["error_code"],
+                "outcome": "pending", "failure_id": None})
+        return self.stepdown_of(conn, ids)
+
+    def end_stepdown(self, conn, stepdown_id, outcome, failure_id=None):
+        sd = self.stepdowns[stepdown_id - 1]
+        if sd["outcome"] != "pending":
+            return False
+        sd.update(outcome=outcome, failure_id=failure_id)
+        o = next((o for o in self.overrides if o["override_id"] == sd["override_id"]), None)
+        if o is None:
+            return True
+        self.clock += 1
+        if outcome != "succeeded":
+            o.update(held=True, successes=0, expires_at=self._expiry())
+        elif sd["to_value"] == sd["original_value"]:
+            self.overrides = [x for x in self.overrides
+                              if not (x["job_id"] == o["job_id"] and x["succeeded_at"]
+                                      and x["target_path"] == o["target_path"])]
+        else:
+            o.update(value=sd["to_value"], succeeded_at=self.clock, successes=0, held=False,
+                     expires_at=self._expiry())
+        return True
 
     # --- candidates, judgments, policy
     def store_candidates(self, conn, failure_id, cands):
@@ -336,11 +404,16 @@ class FakeLedger:
             self.overrides = [o for o in self.overrides
                               if (o["job_id"], o["job_run_id"], o["target_path"])
                               != (ids.job_id, ids.job_run_id, path)]
-            self.overrides.append({"job_id": ids.job_id, "job_run_id": ids.job_run_id,
+            self.override_seq = getattr(self, "override_seq", 0) + 1
+            self.overrides.append({"override_id": self.override_seq, "job_id": ids.job_id,
+                                   "job_run_id": ids.job_run_id,
                                    "target_path": path, "value": value,
                                    "from_failure_id": failure_id,
-                                   "original_value": d.get("original"),
+                                   "original_value": d.get("original"), "successes": 0,
+                                   "held": False, "expires_at": None,
                                    "decision_id": row["decision_id"], "succeeded_at": None})
+        if d.get("stepdown"):
+            self.end_stepdown(conn, d["stepdown"][0], d["stepdown"][1], failure_id)
         f.update(decision=d["action"], decision_reason=d["reason"])
         if d.get("usage"):
             a = self._attempt(f["ids"], f["run"])
@@ -546,7 +619,7 @@ class FakeJev:
 def world(monkeypatch, evidence, ruleset):
     """Wire core to a FakeLedger and a FixtureJobType; return a function that plays a run."""
     data = _load("rules")
-    fake = FakeLedger(provenance=data["provenance"])
+    fake = FakeLedger(provenance=data["provenance"], rules=data["rules"])
     monkeypatch.setattr(core, "ledger", fake)
     monkeypatch.setattr(rules, "load", lambda conn, code: ruleset(code))
     state = {"ledger": fake, "log": []}

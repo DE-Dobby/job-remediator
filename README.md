@@ -50,7 +50,8 @@ flowchart LR
    the value would fit on no node, the same failure keeps recurring, or the job's
    outputs are declared unsafe to write twice.
 6. **Keep what worked.** Settings of a run that succeeded are applied to later runs of
-   that job.
+   that job, and tried one step lower again after a while
+   (`remediator overrides list` shows them).
 
 Every failure, its evidence and the decision are stored in Postgres, so a classifier
 change can be replayed against past failures (`make reclassify`) and the failures

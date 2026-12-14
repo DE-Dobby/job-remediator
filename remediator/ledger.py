@@ -5,6 +5,7 @@
     candidate, judgment     the concrete actions for a failure and what each judge said
     decision, outcome       what was decided (insert only) and what followed
     job_overrides           the changed settings a job's next attempt reads
+    override_stepdown       each time a kept setting was tried one step lower
     dataset, job_output     declared write targets and their re-run safety
     incident                an inferred group of failures, for one alert instead of N
 
@@ -409,20 +410,34 @@ def read_overrides(conn, ids: Ids) -> list[dict]:
     A pending row from another run is never applied: that run stopped or failed, so
     its value was not shown to work. `own` says the row is this run's.
     `original_value` is what the job had before the setting was first changed.
+
+    A verified row also says what is needed to re-test it (core.overrides_for):
+    successes, held, expires_at, `expired`, the error type it came from and `rule`, the
+    rule that set it (None if that rule is gone or moves another setting now). An
+    expired row is still returned: its value applies until a step back has completed.
     """
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT DISTINCT ON (target_path)
-                   target_path, value, from_failure_id, job_run_id, succeeded_at, decision_id,
-                   original_value
-            FROM job_overrides
-            WHERE job_id = %s AND (job_run_id = %s OR succeeded_at IS NOT NULL)
-            ORDER BY target_path, (job_run_id = %s) DESC, succeeded_at DESC NULLS LAST""",
+            SELECT DISTINCT ON (o.target_path)
+                   o.target_path, o.value, o.from_failure_id, o.job_run_id, o.succeeded_at,
+                   o.decision_id, o.original_value, o.override_id, o.successes, o.held,
+                   o.expires_at, COALESCE(o.expires_at <= now(), false), f.error_code,
+                   r.rule_id, r.direction, r.steps, r.step_by
+            FROM job_overrides o
+            LEFT JOIN failures f ON f.failure_id = o.from_failure_id
+            LEFT JOIN remediation_rules r ON r.rule_id = f.rule_id
+                                         AND r.target_path = o.target_path
+            WHERE o.job_id = %s AND (o.job_run_id = %s OR o.succeeded_at IS NOT NULL)
+            ORDER BY o.target_path, (o.job_run_id = %s) DESC, o.succeeded_at DESC NULLS LAST""",
                     (ids.job_id, ids.job_run_id, ids.job_run_id))
         rows = cur.fetchall()
+    conn.commit()
     return [{"target_path": r[0], "value": r[1], "from_failure_id": r[2],
              "own": r[3] == ids.job_run_id, "succeeded_at": r[4], "decision_id": r[5],
-             "original_value": r[6]}
+             "original_value": r[6], "override_id": r[7], "successes": r[8], "held": r[9],
+             "expires_at": r[10], "expired": r[11], "error_code": r[12],
+             "rule": ({"rule_id": r[13], "direction": r[14], "steps": r[15], "step_by": r[16]}
+                      if r[13] is not None else None)}
             for r in rows]
 
 
@@ -430,7 +445,9 @@ def mark_overrides_succeeded(conn, ids: Ids) -> int:
     """Mark this run's overrides as verified: the run succeeded with them.
 
     Verified rows are kept, not deleted: removing them would make the next scheduled
-    run fail the same way. They stay until a human folds the values into the job.
+    run fail the same way. They stay until a human folds the values into the job, or
+    until a step back toward the original value has completed (end_stepdown). Each gets
+    the time it is next re-tested (expires_at, from REMEDIATOR_OVERRIDE_TTL_DAYS).
 
     A setting that came from a model's decision is not verified by a success alone: it
     stays with its own run until a person has reviewed it (reviewed_at).
@@ -440,12 +457,191 @@ def mark_overrides_succeeded(conn, ids: Ids) -> int:
     """
     with conn.cursor() as cur:
         cur.execute("""
-            UPDATE job_overrides o SET succeeded_at = now()
+            UPDATE job_overrides o
+            SET succeeded_at = now(), successes = 0, held = false,
+                expires_at = now() + make_interval(secs => %s)
             WHERE o.job_id = %s AND o.job_run_id = %s AND o.succeeded_at IS NULL
               AND (o.reviewed_at IS NOT NULL OR o.decision_id IS NULL
                    OR EXISTS (SELECT 1 FROM decision d WHERE d.decision_id = o.decision_id
                                 AND d.decided_by = 'rule'))""",
-                    (ids.job_id, ids.job_run_id))
+                    (_ttl_s(), ids.job_id, ids.job_run_id))
+        n = cur.rowcount
+    conn.commit()
+    return n
+
+
+def _ttl_s() -> float | None:
+    """Seconds until a kept override is re-tested, or None for never."""
+    return config.OVERRIDE_TTL_DAYS * 86400 if config.OVERRIDE_TTL_DAYS > 0 else None
+
+
+def tally_run(conn, ids: Ids, settings: dict, succeeded: bool) -> None:
+    """Count an ended attempt on the kept overrides it ran with.
+
+    A kept override counts the runs in a row that completed with it: one more after a
+    success, none after a failure. Only the row in effect for a setting is counted, and
+    only if the attempt was submitted with exactly its value: this run's own overrides
+    and a value being tried one step lower are not it.
+    """
+    if not settings:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE job_overrides o
+            SET successes = CASE WHEN %s THEN o.successes + 1 ELSE 0 END
+            WHERE o.override_id IN (
+                    SELECT DISTINCT ON (k.target_path) k.override_id
+                    FROM job_overrides k
+                    WHERE k.job_id = %s AND k.succeeded_at IS NOT NULL
+                    ORDER BY k.target_path, k.succeeded_at DESC)
+              AND o.job_run_id IS DISTINCT FROM %s
+              AND %s::jsonb ->> o.target_path = o.value""",
+                    (succeeded, ids.job_id, ids.job_run_id, _json(settings)))
+    conn.commit()
+
+
+_STEPDOWN = ("stepdown_id", "override_id", "try_number", "target_path", "from_value",
+             "to_value", "original_value", "cause", "rule_id", "error_code", "outcome")
+
+
+def stepdown_of(conn, ids: Ids) -> dict | None:
+    """Return the step back this run tried or is trying, or None. A run tries at most
+    one: its first attempt is submitted with to_value instead of the kept from_value."""
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {', '.join(_STEPDOWN)} FROM override_stepdown "
+                    "WHERE job_run_id = %s", (ids.job_run_id,))
+        row = cur.fetchone()
+    conn.commit()
+    return dict(zip(_STEPDOWN, row)) if row else None
+
+
+def begin_stepdown(conn, ids: Ids, run, o: dict, to_value: str, cause: str) -> dict:
+    """Record that this attempt is submitted with a kept override one step lower.
+
+    Args:
+        o: the kept override, a read_overrides() row.
+        to_value: the lower value; equal to o['original_value'] when the step goes all
+            the way back.
+        cause: 'successes' or 'expired'.
+
+    Returns:
+        The run's step-down row: this one, or the one a concurrent call wrote first.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO override_stepdown (override_id, job_id, job_run_id, try_number,
+                                           target_path, from_value, to_value, original_value,
+                                           cause, rule_id, error_code)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (job_run_id) DO NOTHING""",
+                    (o["override_id"], ids.job_id, ids.job_run_id, run.attempt,
+                     o["target_path"], o["value"], to_value, o["original_value"], cause,
+                     (o.get("rule") or {}).get("rule_id"), o.get("error_code")))
+    conn.commit()
+    return stepdown_of(conn, ids)
+
+
+def _end_stepdown(cur, stepdown_id: int, outcome: str, failure_id: int | None) -> bool:
+    """Fill in a pending step-down's outcome and apply it to the kept override."""
+    cur.execute("""
+        UPDATE override_stepdown SET outcome = %s, ended_at = now(), failure_id = %s
+        WHERE stepdown_id = %s AND outcome = 'pending'
+        RETURNING override_id, job_id, target_path, to_value, original_value""",
+                (outcome, failure_id, stepdown_id))
+    row = cur.fetchone()
+    if row is None:
+        return False
+    override_id, job_id, path, to_value, original = row
+    if outcome != "succeeded":
+        cur.execute("""UPDATE job_overrides
+                       SET held = true, successes = 0,
+                           expires_at = now() + make_interval(secs => %s)
+                       WHERE override_id = %s""", (_ttl_s(), override_id))
+    elif to_value == original:
+        # Back at what the job itself asks for: nothing is left to override.
+        cur.execute("""DELETE FROM job_overrides
+                       WHERE job_id = %s AND target_path = %s AND succeeded_at IS NOT NULL
+                         AND EXISTS (SELECT 1 FROM job_overrides k WHERE k.override_id = %s)""",
+                    (job_id, path, override_id))
+    else:
+        cur.execute("""UPDATE job_overrides
+                       SET value = %s, succeeded_at = now(), successes = 0, held = false,
+                           expires_at = now() + make_interval(secs => %s)
+                       WHERE override_id = %s""", (to_value, _ttl_s(), override_id))
+    return True
+
+
+def end_stepdown(conn, stepdown_id: int, outcome: str, failure_id: int | None = None) -> bool:
+    """Close a step-down and apply what it showed to the kept override.
+
+        succeeded   the lower value is the kept one now, re-tested later like any other;
+                    if it is the original value the override is deleted
+        otherwise   the kept value stays, is held (no step back before it expires) and
+                    gets a new expiry
+
+    Returns:
+        False if the step-down was already closed; nothing is changed then.
+    """
+    with conn.cursor() as cur:
+        done = _end_stepdown(cur, stepdown_id, outcome, failure_id)
+    conn.commit()
+    return done
+
+
+def kept_overrides(conn, job_ids: list[int] | None = None) -> list[dict]:
+    """Return the kept override in effect for every job and setting, for a human to read:
+    job_id, scheduler, workflow_id, task_id, job_name, target_path, original_value, value,
+    since, successes, expires_at, expired, held and last_stepdown (the outcome of the
+    latest step back, or None)."""
+    cols = ("job_id", "scheduler", "workflow_id", "task_id", "job_name", "target_path",
+            "original_value", "value", "since", "successes", "expires_at", "expired", "held",
+            "last_stepdown")
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT DISTINCT ON (o.job_id, o.target_path)
+                   j.job_id, j.scheduler, j.workflow_id, j.task_id, j.job_name, o.target_path,
+                   o.original_value, o.value, o.succeeded_at, o.successes, o.expires_at,
+                   COALESCE(o.expires_at <= now(), false), o.held,
+                   (SELECT s.outcome FROM override_stepdown s
+                    WHERE s.job_id = o.job_id AND s.target_path = o.target_path
+                    ORDER BY s.started_at DESC, s.stepdown_id DESC LIMIT 1)
+            FROM job_overrides o JOIN job j USING (job_id)
+            WHERE o.succeeded_at IS NOT NULL AND (%s::bigint[] IS NULL OR o.job_id = ANY(%s))
+            ORDER BY o.job_id, o.target_path, o.succeeded_at DESC""", (job_ids, job_ids))
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    conn.commit()
+    return rows
+
+
+def find_jobs(conn, name: str, scheduler: str | None = None,
+              workflow: str | None = None) -> list[dict]:
+    """Return the jobs a name means: by label or task id, narrowed by scheduler deployment
+    and workflow when given. A name is not unique across DAGs or deployments."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT job_id, scheduler, workflow_id, task_id, job_name FROM job
+                       WHERE (job_name = %s OR task_id = %s)
+                         AND (%s::text IS NULL OR scheduler = %s)
+                         AND (%s::text IS NULL OR workflow_id = %s)
+                       ORDER BY job_id""",
+                    (name, name, scheduler, scheduler, workflow, workflow))
+        rows = [dict(zip(("job_id", "scheduler", "workflow_id", "task_id", "job_name"), r))
+                for r in cur.fetchall()]
+    conn.commit()
+    return rows
+
+
+def clear_overrides(conn, job_id: int, target_path: str | None = None) -> int:
+    """Delete a job's kept overrides: every setting, or one. Later runs start from the
+    job's own configuration. Overrides of a run that has not ended are left alone.
+
+    Returns:
+        How many rows were deleted.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""DELETE FROM job_overrides
+                       WHERE job_id = %s AND succeeded_at IS NOT NULL
+                         AND (%s::text IS NULL OR target_path = %s)""",
+                    (job_id, target_path, target_path))
         n = cur.rowcount
     conn.commit()
     return n
@@ -664,7 +860,8 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             rerun_evidence (what the attempt showed that allowed or refused a re-run of
             a job whose outputs are not safe); `override` as (path, value) for an
             adjust and `original`, the value that setting had before any override;
-            delay_s; observe_window_s; env; `usage` as (state, duration_s,
+            `stepdown` as (stepdown_id, outcome) when the failed attempt was trying a
+            kept override one step lower (end_stepdown); delay_s; observe_window_s; env; `usage` as (state, duration_s,
             core_hours) of the failed attempt.
 
     Returns:
@@ -709,6 +906,8 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
                                                 job_overrides.original_value),
                       succeeded_at = NULL, reviewed_by = NULL, reviewed_at = NULL""",
                         (path, value, decision_id, d.get("original"), failure_id))
+        if d.get("stepdown"):
+            _end_stepdown(cur, d["stepdown"][0], d["stepdown"][1], failure_id)
         # The pre-ontology columns stay filled: `make failures` and the human work queue
         # (WHERE decision = 'escalate') read them.
         cur.execute("UPDATE failures SET decision = %s, decision_reason = %s WHERE failure_id = %s",

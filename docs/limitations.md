@@ -87,8 +87,24 @@ Limits of one feature are listed with it:
 - Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,
   which is also the Airflow task's `retries + 1`). A `retry_after` delay postpones an
   attempt; it does not add one.
-- A verified setting stays applied until someone folds it into the job and deletes the
-  row from `job_overrides`. There is no expiry and no command for it yet.
+- A verified setting is [re-tested one step lower](how-it-works.md#kept-settings) after
+  5 completed runs or 30 days, and removed only once a run has completed on the job's
+  original value. This was not run on a cluster; both numbers are placeholders.
+  - An override that is still needed costs a failed attempt each time it is re-tested:
+    one after the first 5 runs, then one per expiry. The failed attempt spends one of
+    the run's attempts. Folding the value into the job and running
+    `remediator overrides clear` ends that.
+  - A job that may not be re-run (outputs declared unsafe, or undeclared with
+    `REMEDIATOR_RERUN_UNKNOWN` other than `allow`) is never re-tested: its overrides stay
+    until someone clears them. So do overrides kept before migration 10, whose original
+    value is not recorded; `remediator overrides list` shows them with original `-`.
+  - A step back that fails for an unrelated reason (a throttled request, say) still
+    counts as failed: the value is held until its next expiry.
+  - The lower value is only shown to work by one completed run. If a later run fails
+    with it, the rule steps up again from there, which need not give the earlier value
+    exactly (1536m steps back to 1g, 1g steps up to 1536m; but a value rounded on the
+    way up can come back one rounding unit off).
+  - `clear` deletes the rows; that an override was cleared is not recorded.
 - The `commit_conflict` delay is sized for the reproduction writers. A real writer's
   run time is not known to the rule; a loser re-run while the other writer is still
   committing loses again and spends an attempt. With three writers the last loser needs

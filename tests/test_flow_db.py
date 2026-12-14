@@ -5,6 +5,7 @@ checks that the SQL behind it agrees. Skipped unless REMEDIATOR_TEST_DSN is set 
 test_ledger_db.py).
 """
 import dataclasses
+import json
 import os
 import pathlib
 import uuid
@@ -351,3 +352,131 @@ def test_a_hang_is_stored_like_any_failure_and_found_again_once_its_job_is_stopp
     again = core.judge(run, log=db["log"].append, jev_client=None, signal="timeout")
     assert (again.decision_id, again.action, again.delay_s) == (d.decision_id, "retry_after", 300)
     assert db["q"]("SELECT count(*) FROM decision") == [(1,)]
+
+
+# ---------------------------------------------------------------- kept settings
+
+def _kept(db):
+    return db["q"]("""SELECT target_path, value, original_value, successes, held,
+                             expires_at > now() + interval '29 days'
+                      FROM job_overrides WHERE succeeded_at IS NOT NULL ORDER BY target_path""")
+
+
+def _stepdowns(db):
+    return db["q"]("""SELECT from_value, to_value, original_value, cause, outcome,
+                             failure_id IS NOT NULL
+                      FROM override_stepdown ORDER BY stepdown_id""")
+
+
+def test_a_kept_override_is_stepped_back_after_enough_runs_and_removed_at_the_original(db):
+    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: "skew_agg", 3: None})
+    assert _kept(db) == [(PARTITIONS, "400", "8", 0, False, True)]
+    assert db["q"]("SELECT original_value FROM decision ORDER BY decision_id") == [("8",), ("8",)]
+    for n in range(5):
+        assert db["play"]("skew_agg", f"ok{n}", {1: None})[0] == [{PARTITIONS: "400"}]
+    assert _kept(db) == [(PARTITIONS, "400", "8", 5, False, True)]
+    # The sixth run tries 200 and completes: 200 is the kept value now.
+    assert db["play"]("skew_agg", "probe1", {1: None})[0] == [{PARTITIONS: "200"}]
+    assert _kept(db) == [(PARTITIONS, "200", "8", 0, False, True)]
+    assert db["q"]("SELECT settings FROM attempt ORDER BY attempt_id DESC LIMIT 1") == [
+        ({PARTITIONS: "200"},)]
+    for n in range(5):
+        db["play"]("skew_agg", f"ok2{n}", {1: None})
+    # Then the job's own 8: no setting is submitted, and the override goes.
+    assert db["play"]("skew_agg", "probe2", {1: None})[0] == [{}]
+    assert _kept(db) == []
+    assert _stepdowns(db) == [("400", "200", "8", "successes", "succeeded", False),
+                              ("200", "8", "8", "successes", "succeeded", False)]
+    assert db["play"]("skew_agg", "after", {1: None})[0] == [{}]
+
+
+def test_a_step_back_that_fails_goes_back_up_is_held_and_tried_again_when_expired(db):
+    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    for n in range(5):
+        db["play"]("skew_agg", f"ok{n}", {1: None})
+    submitted, d = db["play"]("skew_agg", "probe", {1: "skew_agg", 2: None})
+    assert submitted == [{}, {PARTITIONS: "200"}] and d is None
+    assert _stepdowns(db) == [("200", "8", "8", "successes", "failed_same", True)]
+    assert _kept(db) == [(PARTITIONS, "200", "8", 1, True, True)]
+    assert db["q"]("""SELECT d.action, d.reason, d.original_value, o.status, c.from_value,
+                             c.to_value
+                      FROM decision d JOIN outcome o USING (decision_id)
+                      JOIN candidate c USING (candidate_id)
+                      ORDER BY d.decision_id DESC LIMIT 1""") == [
+        ("adjust", f"step-down of {PARTITIONS} to 8 failed (skew_partition): retrying with "
+                   f"the kept 200", "8", "succeeded", "8", "200")]
+    assert db["q"]("SELECT count(*) FROM job_overrides") == [(1,)]
+    # Judging the failed step-down again returns the same decision and changes nothing.
+    again = core.judge(RunIdentity("skew_agg", "probe", 1, scheduler="test"),
+                       log=db["log"].append, jev_client=None)
+    assert again.applied == {PARTITIONS: "200"} and len(_stepdowns(db)) == 1
+    for n in range(6):                                           # held: not tried again
+        assert db["play"]("skew_agg", f"held{n}", {1: None})[0] == [{PARTITIONS: "200"}]
+    db["q"]("UPDATE job_overrides SET expires_at = now() - interval '1 second' RETURNING 1")
+    assert db["play"]("skew_agg", "expired", {1: None})[0] == [{}]
+    assert _stepdowns(db)[-1] == ("200", "8", "8", "expired", "succeeded", False)
+    assert _kept(db) == []
+
+
+def test_a_job_declared_unsafe_keeps_its_override_past_the_expiry(db):
+    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    run = RunIdentity("skew_agg", "monday", 1, scheduler="test")
+    ledger.sync_outputs(db["conn"], [{
+        "scheduler": run.scheduler, "workflow_id": run.workflow_id, "task_id": run.job,
+        "outputs": [{"kind": "iceberg_table", "identifier": "lake.t", "rerun_safe": "no"}]}])
+    db["q"]("UPDATE job_overrides SET expires_at = now() - interval '1 second', successes = 9 "
+            "RETURNING 1")
+    assert db["play"]("skew_agg", "later", {1: None})[0] == [{PARTITIONS: "200"}]
+    assert _stepdowns(db) == []
+
+
+def test_an_attempt_that_was_never_judged_closes_its_step_down_as_unobserved(db, monkeypatch,
+                                                                              evidence):
+    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    db["q"]("UPDATE job_overrides SET successes = 5 RETURNING 1")
+    run = RunIdentity("skew_agg", "probe", 1, scheduler="test")
+    assert core.overrides_for(run, log=db["log"].append) == {}
+    assert core.overrides_for(run, log=db["log"].append) == {}
+    assert core.overrides_for(dataclasses.replace(run, attempt=2), log=db["log"].append) == {
+        PARTITIONS: "200"}
+    assert _stepdowns(db) == [("200", "8", "8", "successes", "unobserved", False)]
+    assert _kept(db) == [(PARTITIONS, "200", "8", 0, True, True)]
+
+
+def test_the_overrides_command_lists_and_clears(db, capsys):
+    from remediator import cli
+    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None}, workflow_id="dag_a")
+    db["play"]("skew_agg", "monday", {1: "driver_broadcast", 2: None}, workflow_id="dag_b")
+    db["play"]("skew_agg", "tuesday", {1: None}, workflow_id="dag_a")
+    capsys.readouterr()
+    assert cli.main(["overrides", "list"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].split() == ["job", "setting", "original", "current", "since", "successes",
+                              "expires", "note"]
+    today = db["q"]("SELECT to_char(now(), 'YYYY-MM-DD'), "
+                    "to_char(now() + interval '30 days', 'YYYY-MM-DD')")[0]
+    assert out[1].split() == ["test/dag_a/skew_agg", PARTITIONS, "8", "200", today[0], "1",
+                              today[1]]
+    assert out[2].split() == ["test/dag_b/skew_agg", "driver.memory", "1g", "1536m", today[0],
+                              "0", today[1]]
+    assert out[3] == "2 kept override(s)"
+    assert cli.main(["overrides", "list", "--job", "skew_agg", "--workflow", "dag_b",
+                     "--json"]) == 0
+    [row] = json.loads(capsys.readouterr().out)
+    assert (row["workflow_id"], row["target_path"], row["original_value"], row["value"],
+            row["held"], row["expired"]) == ("dag_b", "driver.memory", "1g", "1536m", False, False)
+    # The name alone means two jobs: clear refuses to guess.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["overrides", "clear", "skew_agg"])
+    assert "names 2 jobs (test/dag_a/skew_agg, test/dag_b/skew_agg)" in str(exc.value)
+    with pytest.raises(SystemExit):
+        cli.main(["overrides", "clear", "no_such_job"])
+    assert cli.main(["overrides", "clear", "skew_agg", "--workflow", "dag_a",
+                     "--setting", "executor.memory"]) == 0           # not a kept setting
+    assert cli.main(["overrides", "clear", "skew_agg", "--workflow", "dag_a"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["0 kept override(s) deleted for skew_agg (executor.memory)",
+                   "1 kept override(s) deleted for skew_agg (every setting)"]
+    assert db["play"]("skew_agg", "wednesday", {1: None}, workflow_id="dag_a")[0] == [{}]
+    assert db["play"]("skew_agg", "wednesday", {1: None}, workflow_id="dag_b")[0] == [
+        {"driver.memory": "1536m"}]
