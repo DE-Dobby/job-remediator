@@ -71,9 +71,60 @@ The command is split like a shell would and run without one, with `{identifier}`
 the job has a check and every check says `not_committed`
 (`rerun_evidence = not_committed`). One `committed` refuses (`committed`). Anything else
 is no answer and the refusal stands: no check declared, no command set, another exit
-code or last line, a timeout, a placeholder with no value for this attempt. No check
-ships with the repository; for an Iceberg table it would look for a snapshot whose
-summary carries the attempt's `spark.app.id`.
+code or last line, a timeout, a placeholder with no value for this attempt.
+
+### The built-in check for Iceberg tables
+
+One check ships and needs no command: `iceberg`, for an output of kind `iceberg_table`.
+
+```yaml
+outputs:
+  - kind: iceberg_table
+    identifier: lake.sales.orders       # catalog.namespace.table
+    rerun_safe: "no"
+    commit_check: iceberg
+```
+
+It reads the table's snapshots from its catalog and looks for one the failed attempt
+committed. Spark's Iceberg writer puts the Spark application id into every snapshot's
+summary, as `spark.app.id` and as `app-id` next to `engine-name: spark`.
+
+| What the catalog shows | Answer |
+|---|---|
+| a snapshot carries the attempt's application id | `committed` |
+| none does, and every snapshot stamped while the attempt ran names another application, or an engine that is not Spark | `not_committed` |
+| a snapshot stamped while the attempt ran names no application | no answer |
+| the attempt has no application id (a Spark job read from an Airflow task log) and no snapshot was stamped while it ran | `not_committed` |
+| it has none, and a snapshot was stamped while it ran | no answer |
+| the attempt's start is not known, or the table or its catalog cannot be read (a table that does not exist included), or PyIceberg is not installed | no answer |
+
+"While the attempt ran" is from its start to its end, widened on both sides by
+`REMEDIATOR_ICEBERG_CLOCK_SKEW_S` (300): the driver's clock stamps a snapshot, the
+cluster's or the scheduler's times the attempt. Without an end time every snapshot since
+the start counts. No answer says why in the decision's reason, without naming the table.
+
+The catalog is read with PyIceberg (`pip install ".[iceberg]"`), configured by its own
+settings in the environment of the process that judges, or in `.pyiceberg.yaml`. They
+are not read from `.env` and nothing of them is stored in the ledger. The first part of
+the identifier is the catalog's name there:
+
+```sh
+# a REST catalog (Polaris) for lake.*
+export PYICEBERG_CATALOG__LAKE__URI=https://polaris.example.com/api/catalog
+export PYICEBERG_CATALOG__LAKE__WAREHOUSE=lake
+export PYICEBERG_CATALOG__LAKE__CREDENTIAL=<client-id>:<client-secret>
+export PYICEBERG_CATALOG__LAKE__SCOPE=PRINCIPAL_ROLE:ALL
+```
+
+A REST catalog returns the snapshots with the table, so nothing is read from storage. A
+SQL catalog (Iceberg's JDBC catalog, as the reproduction jobs use) holds only where the
+metadata file is: it needs `pyiceberg[sql-postgres,pyarrow]`, `__TYPE=sql`, a `__URI`
+like `postgresql+psycopg2://user:password@host:5432/ops`, and read access to the
+warehouse (`__S3__ENDPOINT`, `__S3__ACCESS_KEY_ID`, `__S3__SECRET_ACCESS_KEY`).
+
+The check runs as a process of its own (`python -m remediator.iceberg_check --help`),
+cut off by `REMEDIATOR_COMMIT_CHECK_TIMEOUT_S` like any other. A command set as
+`REMEDIATOR_COMMIT_CHECK_ICEBERG` replaces it.
 
 A re-run that goes ahead this way says so in the decision's reason. `commit_conflict`
 gets no special treatment: Iceberg's `CommitFailedException` says the commit that failed
@@ -152,6 +203,27 @@ so no duplicate row was ever at stake. Not reproduced there: the "never started"
 exceptions, an event log that was never closed, a file write, any `commit_check`, and
 the Airflow path with this change. Unit tests cover them with hand-written REST answers.
 
+### The Iceberg check, on a real table
+
+Docker on one machine, 2026-12-14: the cluster's Spark image (Spark 4.1.4, Iceberg
+1.12.0) in local mode, the commit-conflict writer of `faults/jobs/` unchanged, Iceberg's
+JDBC catalog in a throwaway Postgres, the warehouse in a local directory. Five writers
+in two rounds left 1070 snapshots in `lake.repro.orders`. Every one carries
+`spark.app.id`, `app-id`, `engine-name: spark` and `app-name`. The check, called the way
+a judgment calls it and reading through PyIceberg 0.12 (SQL catalog), answered in about
+half a second each:
+
+| Attempt | Its own log | Check |
+|---|---|---|
+| two writers that completed | 570 and 500 commits | `committed` |
+| two writers that lost their first commit (`CommitFailedException`) | no commit | `not_committed` |
+| a third that lost its first commit, asked without its application id | no commit | no answer: 1070 snapshots within five minutes of the attempt |
+| a time before the table existed, without an application id | | `not_committed` |
+
+Not run: a REST catalog (Polaris), a warehouse on S3, a writer that lost after it had
+committed, and the check inside a whole judgment on the cluster. The k3d cluster could
+not be used: its storage directory was gone.
+
 ## Limits
 
 - Every re-run is of the whole job. The rules refuse it only for a job somebody declared
@@ -176,8 +248,17 @@ the Airflow path with this change. Unit tests cover them with hand-written REST 
   A driver that was killed leaves an open log, and a job with more than 2000 queries is
   not read: both are "may have written". Nothing is read for a job that timed out, or
   under the task-log collectors.
-- `commit_check` only runs a command somebody else wrote; none ships, and none was run
-  against a real table. The command runs with the rights of the process that judges.
+- A `commit_check` behind a command runs what somebody else wrote, with the rights of the
+  process that judges; none of those was run against a real table.
+- The Iceberg check trusts the snapshot summary. It was read from Spark 4.1.4 with Iceberg
+  1.12.0 only; a writer that leaves no application id (another engine's, or a much older
+  Iceberg) gives no answer whenever one of its snapshots falls in the attempt's time. It
+  sees the snapshots the metadata still lists: one that was expired between the failure
+  and the judgment is not seen. A commit whose outcome the driver never learned
+  (`commit_state_unknown`) is found if it landed before the check ran, not if the catalog
+  applied it later. It tells applications apart, not attempts of one application: on
+  YARN, where attempts share an application id, an earlier attempt's snapshot counts as
+  this attempt's. A table branch is not told from `main`.
 - A job with no outputs cannot be declared safe (safe means every listed output says
   `yes`). Under `REMEDIATOR_RERUN_UNKNOWN=escalate` it is now re-run when the attempt
   shows no write, and escalated otherwise: the seven reproduction jobs end in Spark's

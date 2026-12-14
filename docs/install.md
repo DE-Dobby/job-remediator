@@ -20,6 +20,7 @@ either: its Makefile runs the code from the checkout.
 |---|---|---|
 | `airflow` | `apache-airflow`, `apache-airflow-providers-cncf-kubernetes` | `remediator.adapters`: the retry policy, `RemediatedSparkJob`, the cluster policy |
 | `kubernetes` | `kubernetes` (the official Python client) | the `kubernetes` collector and `remediator cleanup` ([Kubernetes access](kubernetes.md)); the `airflow` extra brings it too |
+| `iceberg` | `pyiceberg` | the built-in commit check for Iceberg tables, `commit_check: iceberg` ([rerun-safety.md](rerun-safety.md)) |
 | `test` | `pytest` | running the tests |
 
 Jev has no extra: the client uses the standard library only.
@@ -82,6 +83,8 @@ file with the next number; neither has a list to update.
 - The `kubernetes` collector needs the `kubernetes` extra, and a kubeconfig or a pod's
   service account with the rights in [`infra/rbac`](../infra/rbac/remediator.yaml)
   ([Kubernetes access](kubernetes.md)). `kubectl` is not used.
+- `commit_check: iceberg` imports PyIceberg. Without the `iceberg` extra it gives no
+  answer, and a re-run it could have cleared stays refused.
 - The files a checkout keeps next to the code are looked for in the working directory
   instead: `.env`, `config/job_outputs.yaml` (`REMEDIATOR_OUTPUTS_FILE`, or pass the file
   to `remediator declare-outputs`) and `private/jev_eval.json` (`REMEDIATOR_JEV_EVAL`).

@@ -18,6 +18,10 @@ The command answers on its last line of output, and must exit 0:
 
 Anything else is no answer: another line, another exit code, a timeout, a command that
 is not configured, a placeholder with no value for this attempt.
+
+One check ships: `iceberg`, for an output of kind iceberg_table (iceberg_check.py). It
+needs no command; it is run the same way, as a process of its own under the same
+timeout. A command set as REMEDIATOR_COMMIT_CHECK_ICEBERG replaces it.
 """
 from __future__ import annotations
 
@@ -26,10 +30,13 @@ import shlex
 import string
 import subprocess
 
-from remediator import config
+from remediator import config, iceberg_check
 
 NOT_COMMITTED, COMMITTED, UNKNOWN = "not_committed", "committed", "unknown"
 NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,40}")
+# The checks that ship: name -> (the kind of output it is for, its command line).
+BUILTIN = {"iceberg": ("iceberg_table", iceberg_check.argv_for)}
+WHY_PREFIX = "why: "
 
 
 def ask(output: dict, facts: dict, run=None) -> tuple[str, str]:
@@ -50,6 +57,8 @@ def ask(output: dict, facts: dict, run=None) -> tuple[str, str]:
     if not NAME_RE.fullmatch(name):
         return UNKNOWN, "its commit_check is not the name of a check"
     template = config.commit_check_command(name)
+    if not template and name in BUILTIN:
+        return _builtin(name, output, facts, run)
     if not template:
         return UNKNOWN, f"no command is set for commit_check '{name}'"
     values = {**facts, "identifier": output.get("identifier"), "kind": output.get("kind")}
@@ -65,19 +74,38 @@ def ask(output: dict, facts: dict, run=None) -> tuple[str, str]:
         return UNKNOWN, f"the command for '{name}' cannot be read ({type(exc).__name__})"
     if not argv:
         return UNKNOWN, f"no command is set for commit_check '{name}'"
+    answer, why, _ = _run(name, argv, run)
+    return answer, why
+
+
+def _builtin(name: str, output: dict, facts: dict, run=None) -> tuple[str, str]:
+    """Run a check that ships. Unlike a configured command it may answer `unknown` and
+    say why on the line before; that sentence is the check's own and names no output."""
+    kind, argv_for = BUILTIN[name]
+    if output.get("kind") != kind:
+        return UNKNOWN, f"commit_check '{name}' is for an output of kind {kind}"
+    answer, why, lines = _run(name, argv_for(output, facts), run)
+    if answer == UNKNOWN and lines and lines[-1] == UNKNOWN:
+        said = lines[-2][len(WHY_PREFIX):] if len(lines) > 1 and lines[-2].startswith(WHY_PREFIX) else ""
+        return UNKNOWN, said or why
+    return answer, why
+
+
+def _run(name: str, argv: list[str], run=None) -> tuple[str, str, list[str]]:
+    """Run a check's command. Returns (the answer; why there is none; its output lines)."""
     try:
         done = (run or subprocess.run)(argv, capture_output=True, text=True, timeout=config.COMMIT_CHECK_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        return UNKNOWN, f"'{name}' did not answer in {config.COMMIT_CHECK_TIMEOUT_S:g}s"
+        return UNKNOWN, f"'{name}' did not answer in {config.COMMIT_CHECK_TIMEOUT_S:g}s", []
     except OSError as exc:
-        return UNKNOWN, f"'{name}' could not be run ({type(exc).__name__})"
+        return UNKNOWN, f"'{name}' could not be run ({type(exc).__name__})", []
     if done.returncode != 0:
-        return UNKNOWN, f"'{name}' exited {done.returncode}"
+        return UNKNOWN, f"'{name}' exited {done.returncode}", []
     lines = [line.strip() for line in (done.stdout or "").splitlines() if line.strip()]
     answer = lines[-1] if lines else ""
     if answer not in (NOT_COMMITTED, COMMITTED):
-        return UNKNOWN, f"'{name}' gave no answer"
-    return answer, ""
+        return UNKNOWN, f"'{name}' gave no answer", lines
+    return answer, "", lines
 
 
 def ask_all(outputs: list[dict], facts: dict, run=None) -> tuple[str, str]:

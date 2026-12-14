@@ -35,7 +35,7 @@ import sys
 import psycopg2
 import yaml
 
-from remediator import config, core, dbinit, jev_eval, jobtypes, kube, ledger, rules
+from remediator import commit_check, config, core, dbinit, jev_eval, jobtypes, kube, ledger, rules
 from remediator.errors import JobNotFound
 from remediator.jobtypes import airflow_api
 
@@ -158,6 +158,10 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
                 raise ValueError(f"{where}: write_mode must be one of {', '.join(modes)}")
             if o.get("rerun_safe", "unknown") not in ("yes", "no", "unknown"):
                 raise ValueError(f"{where}: rerun_safe must be yes, no or unknown")
+            builtin = commit_check.BUILTIN.get(o.get("commit_check"))
+            if builtin and builtin[0] != o["kind"]:
+                raise ValueError(f"{where}: commit_check {o['commit_check']} is for an "
+                                 f"output of kind {builtin[0]}")
             if isinstance(o.get("write_evidence"), bool):       # a bare on/off, likewise
                 o["write_evidence"] = "on" if o["write_evidence"] else "off"
             if o.get("write_evidence", "on") not in ("on", "off"):

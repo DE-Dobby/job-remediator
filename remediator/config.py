@@ -73,6 +73,11 @@ for a package installed with pip it is the working directory.
                               History Server before what the job wrote counts as unknown
     REMEDIATOR_COMMIT_CHECK_<NAME>    the command behind an output's commit_check
                               `<name>` (docs/rerun-safety.md); _TIMEOUT_S for one run
+    REMEDIATOR_ICEBERG_CLOCK_SKEW_S   for the built-in commit_check `iceberg`: how far a
+                              snapshot's time may be off the attempt's start and end.
+                              Its catalogs are PyIceberg's own settings
+                              (PYICEBERG_CATALOG__<NAME>__URI, ...), read from the
+                              process environment or .pyiceberg.yaml, never from .env
     REMEDIATOR_POLICY         the Airflow cluster policy (adapters/airflow_policy.py):
                               'off' (default) attaches nothing, 'observe' records what
                               the rules would decide, 'act' follows it
@@ -187,6 +192,9 @@ NO_WRITE_ERRORS = tuple(c.strip() for c in (get("REMEDIATOR_NO_WRITE_ERRORS", ""
 WRITE_EVIDENCE = (get("REMEDIATOR_WRITE_EVIDENCE", "on") or "on").strip().lower()
 HISTORY_WAIT_S = float(get("REMEDIATOR_HISTORY_WAIT_S", "20"))
 COMMIT_CHECK_TIMEOUT_S = float(get("REMEDIATOR_COMMIT_CHECK_TIMEOUT_S", "60"))
+# A snapshot is stamped by the driver that commits it, the attempt is timed by the
+# cluster or the scheduler. A placeholder, not a measured value.
+ICEBERG_CLOCK_SKEW_S = float(get("REMEDIATOR_ICEBERG_CLOCK_SKEW_S", "300"))
 
 
 def commit_check_command(name: str) -> str | None:
