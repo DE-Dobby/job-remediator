@@ -20,7 +20,7 @@ def test_the_sql_is_found_and_every_file_has_a_place():
     directory = dbinit.sql_dir()
     names = [f.name for f in dbinit.migrations(directory)]
     assert names == sorted(names) and names[0] == "03-ops-migrate-seams.sql"
-    assert names[-1] == "09-ops-migrate-rerun-evidence.sql"     # found without a list
+    assert names[-1] == "10-ops-migrate-relative-steps.sql"     # found without a list
     assert sorted(f.name for f in directory.glob("*.sql")) == sorted(
         [dbinit.SCHEMA, dbinit.SEED, *names])
 
@@ -110,6 +110,9 @@ def test_init_upgrades_a_ledger_that_stopped_at_an_older_migration(schema_conn):
     result = dbinit.init(schema_conn)
     assert not result["schema_created"] and result["rules"] == 42
     assert _one(schema_conn, "SELECT to_regclass('decision') IS NOT NULL") == (True,)
+    # Migration 10 ran: the memory rule steps relative to the job's own value.
+    assert _one(schema_conn, "SELECT steps, step_by->>'factor' FROM remediation_rules "
+                             "WHERE error_code = 'heap'") == (None, "1.5")
 
 
 @needs_db

@@ -42,9 +42,24 @@ def delay_band(delay_s) -> str:
 def ladder(c: dict) -> dict | None:
     """Return where an adjustment stands on its rule's steps: the step it moves to
     (1 = the first), how many there are and how many are left after it. None for a
-    candidate that is not an adjustment or whose value is not one of the steps."""
-    steps = [str(s) for s in (c.get("rule_snapshot") or {}).get("steps") or []]
-    if c.get("kind") != rules.ADJUST or str(c.get("to_value")) not in steps:
+    candidate that is not an adjustment or whose value is not one of the steps.
+
+    A rule with a relative step (step_by) has no list: its steps are walked from the
+    job's original value (the candidate's original_value, else its from_value) until
+    the rule's caps end them."""
+    if c.get("kind") != rules.ADJUST:
+        return None
+    snapshot = c.get("rule_snapshot") or {}
+    if snapshot.get("step_by"):
+        origin = c.get("original_value") or c.get("from_value")
+        steps, value = [], origin
+        while value is not None and len(steps) < 64:
+            value, _ = rules.step_up(snapshot["step_by"], value, origin)
+            if value is not None:
+                steps.append(value)
+    else:
+        steps = [str(s) for s in snapshot.get("steps") or []]
+    if str(c.get("to_value")) not in steps:
         return None
     i = steps.index(str(c["to_value"]))
     return {"step": i + 1, "steps": len(steps), "steps_left_after": len(steps) - i - 1}
@@ -61,7 +76,8 @@ def generate(sug: dict, rule: dict | None, retryable: bool | None) -> list[dict]
     Returns:
         Candidates in order, without duplicates, at most MAX_CANDIDATES. Each has kind,
         target_path, from_value, to_value, delay_s, rule_id, rule_snapshot (the rule as
-        it is now), candidate_key and position (1 = the rule's answer).
+        it is now), candidate_key and position (1 = the rule's answer); an adjustment
+        also original_value, the setting's value before any override.
     """
     if sug.get("action") in (None, rules.ESCALATE) or retryable is False or rule is None:
         return []
@@ -69,6 +85,8 @@ def generate(sug: dict, rule: dict | None, retryable: bool | None) -> list[dict]
     out = [{**base, "kind": sug["action"], "target_path": sug.get("suggest_path"),
             "from_value": sug.get("suggest_from"), "to_value": sug.get("suggest_to"),
             "delay_s": sug.get("delay_s")}]
+    if sug["action"] == rules.ADJUST:
+        out[0]["original_value"] = sug.get("original")
     if sug["action"] in rules.AS_IS:
         for d in rule.get("allowed_delays") or []:
             if isinstance(d, int) and not isinstance(d, bool) and d > 0:

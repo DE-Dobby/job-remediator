@@ -67,7 +67,15 @@ Limits of one feature are listed with it:
   predates the byte measures and is still classified by task times.
 - A driver OOMKill is told from exit 137 on the driver pod. The lever is
   `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
-  on a deliberately small driver; the rule's steps are starting values.
+  on a deliberately small driver; the rule's step is a starting value.
+- The relative steps ([how a setting steps](how-it-works.md#how-a-setting-steps)) were
+  not run on a cluster. Their factors and caps are starting values, chosen so that the
+  reproduction jobs get the values that fixed them (unit tests); the 8g example is
+  arithmetic, no job that size was run. A relative step only raises a setting; the
+  settings that go down keep fixed steps.
+- `max_factor` is counted from the value the job had when its setting was first changed.
+  If the job's own configuration is raised later while an override is still kept, the
+  cap is still counted from the old value.
 - The node-capacity check asks whether a value could ever be scheduled: the container
   (executor, or driver for a `driver.*` setting) against the largest node's allocatable
   memory less `REMEDIATOR_NODE_HEADROOM_MB`. It does not look at what is free now, so a

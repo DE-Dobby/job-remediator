@@ -580,8 +580,15 @@ def default_driver_overhead(cfg: dict) -> str:
 
 def default_value(path: str, cfg: dict) -> str | None:
     """Return the value Spark applies to a rule's target_path the job did not set, if
-    this job type knows it. Only driver.memoryOverhead today."""
-    return default_driver_overhead(cfg) if path == "driver.memoryOverhead" else None
+    this job type knows it: the driver's and the executor's memoryOverhead."""
+    if path == "driver.memoryOverhead":
+        return default_driver_overhead(cfg)
+    if path == "executor.memoryOverhead":
+        from remediator.jobtypes.spark import capacity      # capacity imports this module
+        memory = capacity._spark_mib(cfg.get("executor_memory")
+                                     or (cfg.get("conf") or {}).get("spark.executor.memory"))
+        return f"{capacity.default_overhead_mb(cfg, memory or 1024)}m"
+    return None
 
 
 def current_value(path: str, cfg: dict):

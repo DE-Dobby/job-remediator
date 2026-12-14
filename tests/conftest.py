@@ -239,7 +239,7 @@ class FakeLedger:
                 continue
             rank = (own, o["succeeded_at"] or 0)
             if o["target_path"] not in best or rank > best[o["target_path"]][0]:
-                best[o["target_path"]] = (rank, {**o, "own": own})
+                best[o["target_path"]] = (rank, {"original_value": None, **o, "own": own})
         return [o for _, o in best.values()]
 
     def mark_overrides_succeeded(self, conn, ids):
@@ -326,7 +326,8 @@ class FakeLedger:
                "candidate_id": d.get("candidate_id"), "suggestion_id": d.get("suggestion_id"),
                **{k: d.get(k) for k in ("action", "reason", "error_code", "failure_mode",
                                         "classifier_ver", "env", "rerun_safe",
-                                        "rerun_refused", "rerun_evidence")}}
+                                        "rerun_refused", "rerun_evidence")},
+               "original_value": d.get("original")}
         self.decisions.append(row)
         self.outcomes[row["decision_id"]] = "not_run" if d["action"] == "escalate" else "pending"
         if d.get("override"):
@@ -338,6 +339,7 @@ class FakeLedger:
             self.overrides.append({"job_id": ids.job_id, "job_run_id": ids.job_run_id,
                                    "target_path": path, "value": value,
                                    "from_failure_id": failure_id,
+                                   "original_value": d.get("original"),
                                    "decision_id": row["decision_id"], "succeeded_at": None})
         f.update(decision=d["action"], decision_reason=d["reason"])
         if d.get("usage"):

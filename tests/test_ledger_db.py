@@ -25,7 +25,7 @@ SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
               "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
               "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
-              "09-ops-migrate-rerun-evidence.sql")
+              "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql")
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
@@ -177,6 +177,83 @@ def test_rule_shape_is_checked(conn):
             cur.execute("INSERT INTO remediation_rules "
                         f"(error_code, priority, action, delay_s, target_path) VALUES {row}")
         conn.rollback()
+
+
+def test_an_adjust_rule_has_fixed_steps_or_a_relative_step_not_both(conn):
+    import psycopg2
+    insert = ("INSERT INTO remediation_rules (error_code, priority, target_path, direction, "
+              "steps, step_by) VALUES ('heap', 9, 'executor.cores', %s, %s, %s)")
+    for direction, steps, step_by in (("up", None, None),                 # no way to move
+                                      ("up", '["1"]', '{"add": 1}'),       # two ways
+                                      ("down", None, '{"factor": 2}')):   # relative is up only
+        with conn.cursor() as cur, pytest.raises(psycopg2.errors.CheckViolation):
+            cur.execute(insert, (direction, steps, step_by))
+        conn.rollback()
+    with conn.cursor() as cur:
+        cur.execute(insert, ("up", None, '{"add": 1, "ceiling": 8}'))
+    conn.commit()
+    [rule] = [r for r in rules.load(conn, "heap")[1] if r["target_path"] == "executor.cores"]
+    assert rule["step_by"] == {"add": 1, "ceiling": 8} and rule["steps"] is None
+
+
+OLD_SEED = {   # (error_code, priority) -> the fixed steps the seed had before migration 10
+    ("heap", 1): '["512m","640m","1g","1280m","1536m"]',
+    ("driver", 1): '["1g","1536m","2g"]',
+    ("driver", 0): '["512m","768m","1g","1536m"]',
+    ("python_mem", 1): '["256m","512m","1g"]',
+    ("jvm_overhead", 1): '["384m","1g","2g"]',
+    ("skew_partition", 1): '["200","400","800"]',
+    ("disk_space", 1): '["200","400","800"]',
+}
+
+
+def test_migration_10_converts_the_seeded_steps_and_leaves_changed_rules(conn):
+    """A ledger made before migration 10 holds the old fixed steps; it must end up with
+    the rules a new ledger is seeded with, except where somebody changed them."""
+    fresh = {(r[0], r[1]): r[2:] for r in q(conn, """
+        SELECT error_code, priority, steps, step_by, step_default FROM remediation_rules""")}
+    with conn.cursor() as cur:
+        for (code, priority), steps in OLD_SEED.items():
+            cur.execute("""UPDATE remediation_rules SET steps = %s, step_by = NULL
+                           WHERE error_code = %s AND priority = %s""", (steps, code, priority))
+        cur.execute("""UPDATE remediation_rules SET step_default = NULL
+                       WHERE error_code = 'jvm_overhead'""")
+        cur.execute("""UPDATE remediation_rules SET steps = '["1g","2g","4g"]'
+                       WHERE error_code = 'heap'""")              # changed by hand
+    conn.commit()
+    _run(conn, "10-ops-migrate-relative-steps.sql", "02-ops-seed.sql")
+    now = {(r[0], r[1]): r[2:] for r in q(conn, """
+        SELECT error_code, priority, steps, step_by, step_default FROM remediation_rules""")}
+    assert now.pop(("heap", 1)) == (["1g", "2g", "4g"], None, None)
+    fresh.pop(("heap", 1))
+    assert now == fresh
+    assert sum(1 for steps, step_by, _ in now.values() if step_by) == len(OLD_SEED) - 1
+
+
+def test_the_original_value_is_kept_with_the_decision_and_the_override(conn, evidence):
+    """skew_agg runs with 8 partitions: 200, then 400 in the same run, are both steps from
+    an original of 8, and the run after next still knows it."""
+    fid, ids, cls, sug = fail(conn, evidence, run_of())
+    assert (sug["suggest_from"], sug["suggest_to"], sug["original"]) == ("8", "200", "8")
+    decide(conn, fid, cls, sug, original=sug["original"])
+    [o] = ledger.read_overrides(conn, ids)
+    assert (o["value"], o["original_value"]) == ("200", "8")
+    # The next attempt failed with 200: its step is taken with the original in hand.
+    ev = evidence("skew_agg")
+    ev["config"]["conf"]["spark.sql.shuffle.partitions"] = "200"
+    again = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
+                          SPARK.current_value, None, {PARTITIONS: o["original_value"]})
+    assert (again["suggest_from"], again["suggest_to"], again["original"]) == ("200", "400", "8")
+    fid2, _, cls2, _ = fail(conn, evidence, run_of(attempt=2))
+    decide(conn, fid2, cls2, again, original=None)       # not given again: the row keeps it
+    [o] = ledger.read_overrides(conn, ids)
+    assert (o["value"], o["original_value"]) == ("400", "8")
+    assert q(conn, "SELECT original_value FROM decision ORDER BY decision_id") == [("8",), (None,)]
+    ledger.mark_overrides_succeeded(conn, ids)
+    [kept] = ledger.read_overrides(conn, ledger.ensure_run(conn, run_of(key="r2")))
+    assert (kept["value"], kept["original_value"], kept["own"]) == ("400", "8", False)
+    [row] = [r for r in ledger.stored_failures(conn) if r["failure_id"] == fid]
+    assert (row["suggest_path"], row["original_value"]) == (PARTITIONS, "8")
 
 
 # ---------------------------------------------------------------- identity

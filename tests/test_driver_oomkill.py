@@ -42,14 +42,17 @@ def test_the_lever_is_the_drivers_overhead(healthy, ruleset):
     # Unset: Spark gave this Python driver max(384, 0.4 x 1g) = 409m; the step starts there.
     sug = suggest(ev["config"])
     assert (sug["suggest_path"], sug["suggest_from"], sug["suggest_to"]) == (
-        "driver.memoryOverhead", "409m", "512m")
-    # A large driver's default is already past the first steps: never a step down.
+        "driver.memoryOverhead", "409m", "640m")
+    # A large driver's default is stepped from where it is: never a step down.
     sug = suggest({**ev["config"], "driver_memory": "2g"})
-    assert (sug["suggest_from"], sug["suggest_to"]) == ("819m", "1g")
+    assert (sug["suggest_from"], sug["suggest_to"]) == ("819m", "1280m")
+    # A tiny one goes to the rule's at_least first, as the fixed steps did.
+    sug = suggest({**ev["config"], "driver_memory": "512m", "driver_overhead": "256m"})
+    assert (sug["suggest_from"], sug["suggest_to"]) == ("256m", "512m")
     # Set by the job, as on the commit-conflict writers.
     sug = suggest({**ev["config"], "driver_memory": "512m", "driver_overhead": "512m"})
     assert (sug["suggest_from"], sug["suggest_to"]) == ("512m", "768m")
-    sug = suggest({**ev["config"], "driver_overhead": "1536m"})
+    sug = suggest({**ev["config"], "driver_overhead": "16g"})
     assert sug["action"] == "escalate" and "ceiling" in sug["no_suggest_reason"]
     # The other driver modes keep their lever.
     sug = rules.choose("driver", *ruleset("driver"), ev["config"], "broadcast_build",
@@ -77,7 +80,7 @@ def test_the_whole_flow_raises_the_overhead_and_reruns(world):
     _, submitted, d = world["play"]("writer", "r1", {1: "ansi_error", 2: "ansi_error", 3: None},
                                     mutate=kill)
     assert d is None and submitted == [
-        {}, {"driver.memoryOverhead": "512m"}, {"driver.memoryOverhead": "768m"}]
+        {}, {"driver.memoryOverhead": "640m"}, {"driver.memoryOverhead": "1g"}]
     led = world["ledger"]
     assert [(f["error_code"], f["failure_mode"], f["decision"]) for f in led.failures] == [
         ("driver", "container_sigkill", "adjust")] * 2

@@ -34,7 +34,7 @@ def db(monkeypatch, evidence):
         for f in ("01-ops-schema.sql", "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
                   "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
                   "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
-                  "09-ops-migrate-rerun-evidence.sql",
+                  "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()

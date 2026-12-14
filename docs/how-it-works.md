@@ -46,7 +46,8 @@ A decision becomes `escalate` when:
 - the attempts are used up (`REMEDIATOR_MAX_TRIES`, default 3, which is also the Airflow
   task's `retries + 1`). Every re-run of any kind spends one; a `retry_after` delay
   postpones an attempt, it does not add one;
-- the setting reached its ceiling;
+- the setting reached its ceiling: the last of its fixed steps, or a
+  [relative step's](#how-a-setting-steps) cap;
 - the same suggestion comes back;
 - the new value would not fit on any node;
 - the run was already re-run as-is as often as allowed (`REMEDIATOR_MAX_ASIS_RETRIES`,
@@ -65,11 +66,58 @@ A decision becomes `escalate` when:
 37 error types and 42 rules in total, in the ledger and not in code:
 
 ```sql
-UPDATE remediation_rules SET steps = '["512m","1g","2g"]' WHERE error_code = 'heap';
+UPDATE remediation_rules SET step_by = '{"factor": 2, "round": "1g", "ceiling": "128g"}'
+  WHERE error_code = 'heap';
 UPDATE remediation_rules SET delay_s = 900 WHERE error_code = 'source_missing';
 UPDATE remediation_rules SET action = 'retry_after', delay_s = 300   -- instead of escalate
   WHERE error_code = 'pod_unschedulable';
 ```
+
+### How a setting steps
+
+An `adjust` rule moves its setting in one of two ways. It has exactly one of them.
+
+**`step_by`, a relative step.** The next value is computed from the value the job ran
+with, so a job of any size has a next step. Used for memory, memory overhead and
+partition counts. Only for rules that raise a setting (`direction` `up`).
+
+| Key | Meaning |
+|---|---|
+| `factor` or `add` | multiply the current value (`1.5`), or add to it (`3`, `"512m"`); one of the two |
+| `round` | round the result up to a multiple of this (`"256m"`). Default: whole MiB for memory, whole numbers otherwise. Memory of 8g and more is rounded to whole GiB |
+| `at_least` | a step never lands below this; a value far under it goes there in one step |
+| `max_factor` | never past this many times the job's original value (or `at_least`, if the original was below it) |
+| `ceiling` | never past this value |
+
+The seeded memory rule is
+`{"factor": 1.5, "round": "256m", "max_factor": 4, "ceiling": "64g"}`. An executor
+that fails with `executor.memory=8g` is re-run with 12g, then 18g, 27g and 32g (four
+times 8g), one step per failed attempt; at 32g the rule says the setting reached its
+ceiling. The reproduction job `skew_agg` starts at 640m and gets 1g (960m rounded up),
+which is what fixed it.
+
+| Setting (error type) | `step_by` |
+|---|---|
+| `executor.memory` (`heap`), `driver.memory` (`driver`) | factor 1.5, round 256m, max_factor 4, ceiling 64g |
+| `driver.memoryOverhead` (`driver`, container killed) | factor 1.5, round 128m, at_least 512m, max_factor 4, ceiling 16g |
+| `executor.memoryOverhead` (`jvm_overhead`) | factor 2, round 128m, max_factor 8, ceiling 16g |
+| `spark.executor.pyspark.memory` (`python_mem`) | factor 2, round 128m, max_factor 4, ceiling 16g |
+| `spark.sql.shuffle.partitions` (`skew_partition`, `disk_space`) | factor 2, at_least 200, max_factor 8, ceiling 20000 |
+
+The original value is what the job had before the first change. It is stored with the
+decision and with the override (`original_value`), so the cap is counted from the same
+place on every later step, in this run and in later ones. An unset `memoryOverhead` is
+taken as the value Spark gives it.
+
+**`steps`, fixed values.** The setting moves to the next value in the list; the last one
+is the ceiling, and a value already past every step is escalated. For settings with few
+useful values or a hard limit: the Kryo buffer (`64m` to `512m`, it must stay under
+2GB), the Arrow batch size, the broadcast threshold and timeouts, the S3 connection
+pool, shuffle retries, the network timeout and `JDBC_NUM_PARTITIONS`.
+
+Either way the new value is then checked against the largest node
+([stop conditions](#stop-conditions)): a step the rule allows but no node can hold
+stops the run.
 
 ## What is recorded around a decision
 
@@ -139,7 +187,8 @@ its own rows in `error_types` and `remediation_rules`.
 remediator/
   core.py         RunIdentity, judge, overrides_for, record_attempt, stop_unit, observe,
                   stop conditions, the re-run safety gate
-  rules.py        rule engine: adjust (one lever, one step), retry, retry_after, escalate
+  rules.py        rule engine: adjust (one lever, one step: fixed or relative), retry,
+                  retry_after, escalate
   candidates.py   the concrete actions a failure could be answered with
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds
   jev.py          Jev client (typesafe.ai)

@@ -97,8 +97,12 @@ def reclassify(apply: bool) -> int:
             jt = jobtypes.get(r["job_type"])
             ev = r["raw"]
             cls = jt.classify(ev)
+            # The cap of a relative step is counted from the setting's original value;
+            # the decision kept what that was.
+            originals = ({r["suggest_path"]: r["original_value"]}
+                         if r.get("suggest_path") and r.get("original_value") else None)
             sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
-                                jt.current_value, getattr(jt, "default_value", None))
+                                jt.current_value, getattr(jt, "default_value", None), originals)
             # Evidence and the no-suggestion reason are compared too: they are what a
             # human reads, so a change in their wording has to reach the stored rows.
             same = (cls["error_code"] == r["error_code"]

@@ -1,7 +1,8 @@
--- Seed data. detect_summary mirrors the classifier's branch conditions; steps are the
--- values that actually recovered the reproduction jobs.
--- Run after 05-ops-migrate-ontology.sql: rules carry an action kind (a rule without one
--- is 'adjust'), error types a provenance and as-is rules their allowed delays.
+-- Seed data. detect_summary mirrors the classifier's branch conditions; the steps reach
+-- the values that actually recovered the reproduction jobs.
+-- Run after every migration (10-ops-migrate-relative-steps.sql is the last one it
+-- needs): rules carry an action kind (a rule without one is 'adjust') and a fixed or a
+-- relative step, error types a provenance and as-is rules their allowed delays.
 
 INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
   ('heap',           'JVM heap exhausted',
@@ -31,53 +32,72 @@ INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
 ON CONFLICT (error_code) DO NOTHING;
 
 -- One rule per lever. Conditions are evaluated from the lowest priority up.
--- The last value in steps is the ceiling; past the node's capacity a pod would stay
--- Pending forever.
+-- A lever moves in one of two ways (rules.py):
+--   steps    fixed values; the last one is the ceiling. For a setting whose useful
+--            values are few and known.
+--   step_by  a step relative to the value the job runs with, so a job of any size has a
+--            next step: {"factor": 1.5} or {"add": N}, rounded up to `round`, never
+--            under `at_least`, and never past `max_factor` times the job's original
+--            value or the absolute `ceiling`.
+-- Either way a value past the largest node's capacity stops the retries: the pod would
+-- stay Pending forever.
 INSERT INTO remediation_rules
-  (error_code, priority, condition, target_path, direction, steps, step_default) VALUES
-  -- executor container totals: 896 / 1024 / 1433 / 1792 / 2150MiB
+  (error_code, priority, condition, target_path, direction, steps, step_by, step_default) VALUES
+  -- skew_agg: 640m failed, 1g held. 640m x 1.5 = 960m, rounded up to 1g; then 1536m.
   ('heap', 1, NULL,
-   'executor.memory', 'up', '["512m","640m","1g","1280m","1536m"]', NULL),
+   'executor.memory', 'up', NULL,
+   '{"factor": 1.5, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL),
 
-  -- driver container totals: 1433 / 2150 / 2867MiB. 3584Mi exceeds the node and stays Pending.
+  -- driver_broadcast: 1g failed, 1536m held.
   ('driver', 1, NULL,
-   'driver.memory', 'up', '["1g","1536m","2g"]', NULL),
+   'driver.memory', 'up', NULL,
+   '{"factor": 1.5, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL),
 
   -- mode container_sigkill: the kernel killed the driver's container, so the memory
   -- was outside its heap and more heap would not help. An unset memoryOverhead is taken
   -- as Spark's default (max(384m, factor x driver memory)), so the step is a real raise.
   -- Seen on the commit-conflict writers: a 512m driver with 256m or 512m of overhead
-  -- was killed, 768m held.
+  -- was killed, 768m held. at_least takes 256m to 512m first, as the fixed steps did.
   ('driver', 0, 'mode:container_sigkill',
-   'driver.memoryOverhead', 'up', '["512m","768m","1g","1536m"]', NULL),
+   'driver.memoryOverhead', 'up', NULL,
+   '{"factor": 1.5, "round": "128m", "at_least": "512m", "max_factor": 4, "ceiling": "16g"}',
+   NULL),
 
   -- mode arrow_alloc is the JVM off-heap running out, so raising pyspark.memory (a
   -- limit on the Python process) does nothing. The batch has to shrink.
   ('python_mem', 0, 'mode:arrow_alloc',
    'conf.spark.sql.execution.arrow.maxBytesPerBatch', 'down',
-   '["1g","256m","64m","16m"]', '64m'),
+   '["1g","256m","64m","16m"]', NULL, '64m'),
 
-  -- When a job declares pyspark.memory, its RLIMIT_AS bound first, so raise that
+  -- When a job declares pyspark.memory, its RLIMIT_AS bound first, so raise that.
+  -- udf_pyspark_memory: 256m failed, 512m held; doubling gives 256m, 512m, 1g.
   ('python_mem', 1, 'conf_set:spark.executor.pyspark.memory',
-   'conf.spark.executor.pyspark.memory', 'up', '["256m","512m","1g"]', NULL),
+   'conf.spark.executor.pyspark.memory', 'up', NULL,
+   '{"factor": 2, "round": "128m", "max_factor": 4, "ceiling": "16g"}', NULL),
 
   -- Otherwise shrink the Arrow batch. Lowering maxRecordsPerBatch alone has no effect:
   -- in Spark 4.1 the byte cap decides the batch size.
   ('python_mem', 2, NULL,
    'conf.spark.sql.execution.arrow.maxBytesPerBatch', 'down',
-   '["1g","256m","64m","16m"]', '64m'),
+   '["1g","256m","64m","16m"]', NULL, '64m'),
 
   -- Splitting a JDBC read is a DataFrameReader option inside the job's code, not a
   -- Spark setting, so this lever only applies when the job declares it reads
   -- JDBC_NUM_PARTITIONS. Setting it on a job that does not would do nothing.
   ('jdbc_partition', 1, 'env_set:JDBC_NUM_PARTITIONS',
-   'env.JDBC_NUM_PARTITIONS', 'up', '["1","4","8","16"]', '1'),
+   'env.JDBC_NUM_PARTITIONS', 'up', '["1","4","8","16"]', NULL, '1'),
 
+  -- An unset memoryOverhead is taken as Spark's default where the job type knows it,
+  -- else as Spark's floor of 384m. Not reproduced on a cluster; starting values.
   ('jvm_overhead', 1, NULL,
-   'executor.memoryOverhead', 'up', '["384m","1g","2g"]', NULL),
+   'executor.memoryOverhead', 'up', NULL,
+   '{"factor": 2, "round": "128m", "max_factor": 8, "ceiling": "16g"}', '384m'),
 
+  -- few_partitions: 2 failed, 200 held. A job far under Spark's default of 200 goes
+  -- there in one step; from 200 on the count doubles.
   ('skew_partition', 1, NULL,
-   'conf.spark.sql.shuffle.partitions', 'up', '["200","400","800"]', '200')
+   'conf.spark.sql.shuffle.partitions', 'up', NULL,
+   '{"factor": 2, "at_least": "200", "max_factor": 8, "ceiling": "20000"}', '200')
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 
@@ -104,32 +124,34 @@ INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
    'Executor heartbeat timed out: a GC pause or network delay', true)
 ON CONFLICT (error_code) DO NOTHING;
 
+-- These keep fixed steps, except the partition count of disk_space.
 INSERT INTO remediation_rules
-  (error_code, priority, condition, target_path, direction, steps, step_default) VALUES
+  (error_code, priority, condition, target_path, direction, steps, step_by, step_default) VALUES
   -- The Kryo buffer must stay within int range (2GB), so this stops at 512m
   ('serializer_buffer', 1, NULL,
-   'conf.spark.kryoserializer.buffer.max', 'up', '["64m","128m","256m","512m"]', '64m'),
+   'conf.spark.kryoserializer.buffer.max', 'up', '["64m","128m","256m","512m"]', NULL, '64m'),
 
   -- A broadcast that does not finish in time usually means the table is too large, so
   -- disabling the broadcast comes before waiting longer (-1 disables it).
   ('broadcast_timeout', 1, NULL,
    'conf.spark.sql.autoBroadcastJoinThreshold', 'down',
-   '["10485760","2097152","-1"]', '10485760'),
+   '["10485760","2097152","-1"]', NULL, '10485760'),
   ('broadcast_timeout', 2, NULL,
-   'conf.spark.sql.broadcastTimeout', 'up', '["300","600","1200"]', '300'),
+   'conf.spark.sql.broadcastTimeout', 'up', '["300","600","1200"]', NULL, '300'),
 
   -- Smaller shuffle and spill per task lowers local disk usage
   ('disk_space', 1, NULL,
-   'conf.spark.sql.shuffle.partitions', 'up', '["200","400","800"]', '200'),
+   'conf.spark.sql.shuffle.partitions', 'up', NULL,
+   '{"factor": 2, "at_least": "200", "max_factor": 8, "ceiling": "20000"}', '200'),
 
   ('s3_throttle', 1, NULL,
-   'conf.spark.hadoop.fs.s3a.connection.maximum', 'up', '["500","1000","2000"]', '500'),
+   'conf.spark.hadoop.fs.s3a.connection.maximum', 'up', '["500","1000","2000"]', NULL, '500'),
 
   ('shuffle_fetch', 1, NULL,
-   'conf.spark.shuffle.io.maxRetries', 'up', '["3","6","10"]', '3'),
+   'conf.spark.shuffle.io.maxRetries', 'up', '["3","6","10"]', NULL, '3'),
 
   ('executor_lost', 1, NULL,
-   'conf.spark.network.timeout', 'up', '["120s","300s","600s"]', '120s')
+   'conf.spark.network.timeout', 'up', '["120s","300s","600s"]', NULL, '120s')
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 

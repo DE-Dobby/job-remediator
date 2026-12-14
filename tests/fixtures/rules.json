@@ -45,19 +45,19 @@
       "condition": null,
       "target_path": "executor.memory",
       "direction": "up",
-      "steps": [
-        "512m",
-        "640m",
-        "1g",
-        "1280m",
-        "1536m"
-      ],
+      "steps": null,
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 1.5,
+        "round": "256m",
+        "max_factor": 4,
+        "ceiling": "64g"
+      }
     },
     {
       "rule_id": 31,
@@ -65,18 +65,20 @@
       "condition": "mode:container_sigkill",
       "target_path": "driver.memoryOverhead",
       "direction": "up",
-      "steps": [
-        "512m",
-        "768m",
-        "1g",
-        "1536m"
-      ],
+      "steps": null,
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 1.5,
+        "round": "128m",
+        "at_least": "512m",
+        "max_factor": 4,
+        "ceiling": "16g"
+      }
     },
     {
       "rule_id": 2,
@@ -84,17 +86,19 @@
       "condition": null,
       "target_path": "driver.memory",
       "direction": "up",
-      "steps": [
-        "1g",
-        "1536m",
-        "2g"
-      ],
+      "steps": null,
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 1.5,
+        "round": "256m",
+        "max_factor": 4,
+        "ceiling": "64g"
+      }
     },
     {
       "rule_id": 3,
@@ -113,7 +117,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 4,
@@ -121,17 +126,19 @@
       "condition": "conf_set:spark.executor.pyspark.memory",
       "target_path": "conf.spark.executor.pyspark.memory",
       "direction": "up",
-      "steps": [
-        "256m",
-        "512m",
-        "1g"
-      ],
+      "steps": null,
       "step_default": null,
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 2,
+        "round": "128m",
+        "max_factor": 4,
+        "ceiling": "16g"
+      }
     },
     {
       "rule_id": 5,
@@ -150,7 +157,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 6,
@@ -169,7 +177,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 7,
@@ -177,17 +186,19 @@
       "condition": null,
       "target_path": "executor.memoryOverhead",
       "direction": "up",
-      "steps": [
-        "384m",
-        "1g",
-        "2g"
-      ],
-      "step_default": null,
+      "steps": null,
+      "step_default": "384m",
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 2,
+        "round": "128m",
+        "max_factor": 8,
+        "ceiling": "16g"
+      }
     },
     {
       "rule_id": 8,
@@ -195,17 +206,19 @@
       "condition": null,
       "target_path": "conf.spark.sql.shuffle.partitions",
       "direction": "up",
-      "steps": [
-        "200",
-        "400",
-        "800"
-      ],
+      "steps": null,
       "step_default": "200",
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 2,
+        "at_least": "200",
+        "max_factor": 8,
+        "ceiling": "20000"
+      }
     },
     {
       "rule_id": 9,
@@ -224,7 +237,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 10,
@@ -242,7 +256,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 11,
@@ -260,7 +275,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 12,
@@ -268,17 +284,19 @@
       "condition": null,
       "target_path": "conf.spark.sql.shuffle.partitions",
       "direction": "up",
-      "steps": [
-        "200",
-        "400",
-        "800"
-      ],
+      "steps": null,
       "step_default": "200",
       "action": "adjust",
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": {
+        "factor": 2,
+        "at_least": "200",
+        "max_factor": 8,
+        "ceiling": "20000"
+      }
     },
     {
       "rule_id": 13,
@@ -296,7 +314,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 14,
@@ -314,7 +333,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 15,
@@ -332,7 +352,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 16,
@@ -346,7 +367,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 17,
@@ -360,7 +382,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 18,
@@ -376,7 +399,8 @@
       "allowed_delays": [
         120
       ],
-      "jitter_s": 60
+      "jitter_s": 60,
+      "step_by": null
     },
     {
       "rule_id": 19,
@@ -390,7 +414,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 20,
@@ -404,7 +429,8 @@
       "delay_s": 120,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 21,
@@ -418,7 +444,8 @@
       "delay_s": null,
       "max_retries": 1,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 22,
@@ -432,7 +459,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 23,
@@ -446,7 +474,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 24,
@@ -460,7 +489,8 @@
       "delay_s": 600,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 25,
@@ -474,7 +504,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 26,
@@ -488,7 +519,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 27,
@@ -502,7 +534,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 28,
@@ -516,7 +549,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 29,
@@ -530,7 +564,8 @@
       "delay_s": 300,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 30,
@@ -544,7 +579,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 32,
@@ -558,7 +594,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 33,
@@ -572,7 +609,8 @@
       "delay_s": 900,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 34,
@@ -586,7 +624,8 @@
       "delay_s": 600,
       "max_retries": 1,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 35,
@@ -600,7 +639,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 36,
@@ -614,7 +654,8 @@
       "delay_s": 300,
       "max_retries": 2,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 37,
@@ -628,7 +669,8 @@
       "delay_s": 120,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 38,
@@ -642,7 +684,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 39,
@@ -656,7 +699,8 @@
       "delay_s": 300,
       "max_retries": 1,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 40,
@@ -670,7 +714,8 @@
       "delay_s": null,
       "max_retries": 1,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 41,
@@ -684,7 +729,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     },
     {
       "rule_id": 42,
@@ -698,7 +744,8 @@
       "delay_s": null,
       "max_retries": null,
       "allowed_delays": null,
-      "jitter_s": null
+      "jitter_s": null,
+      "step_by": null
     }
   ],
   "provenance": {

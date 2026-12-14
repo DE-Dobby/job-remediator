@@ -2,7 +2,7 @@
 import pytest
 
 from remediator import rules
-from remediator.jobtypes.spark.classifier import classify, current_value
+from remediator.jobtypes.spark.classifier import classify, current_value, default_value
 
 
 def suggest(ruleset, error_code, cfg, mode=None):
@@ -39,7 +39,7 @@ def test_every_suggestion_names_its_action(evidence, ruleset):
     cfg = evidence("skew_agg")["config"]
     assert suggest(ruleset, "heap", cfg)["action"] == "adjust"
     assert suggest(ruleset, "unknown", cfg)["action"] == "escalate"
-    cfg["executor_memory"] = "1536m"                           # at the ceiling
+    cfg["executor_memory"] = "64g"                             # at the ceiling
     assert suggest(ruleset, "heap", cfg)["action"] == "escalate"
     assert suggest(ruleset, "jdbc_partition", cfg)["action"] == "escalate"   # unmet
     assert rules.choose("brand_new", None, [], cfg, None, current_value)["action"] == "escalate"
@@ -78,16 +78,33 @@ def test_retryable_false_overrides_a_retry_or_adjust_rule(evidence, ruleset):
 
 
 def test_each_judgment_moves_one_step_until_the_ceiling(evidence, ruleset):
-    cfg = evidence("skew_agg")["config"]
+    cfg = evidence("skew_agg")["config"]                       # executor.memory 640m
+    retryable, rows = ruleset("heap")
     seen = []
     while True:
-        sug = suggest(ruleset, "heap", cfg)
+        sug = rules.choose("heap", retryable, rows, cfg, None, current_value,
+                           originals={"executor.memory": "640m"} if seen else None)
         if "suggest_path" not in sug:
             break
+        assert sug["original"] == "640m"
         seen.append(sug["suggest_to"])
         cfg["executor_memory"] = sug["suggest_to"]
-    assert seen == ["1g", "1280m", "1536m"]
-    assert sug["no_suggest_reason"] == "executor.memory has reached its ceiling of 1536m"
+    assert seen == ["1g", "1536m", "2304m", "2560m"]
+    assert sug["no_suggest_reason"] == ("executor.memory has reached its ceiling of 2560m "
+                                        "(4 times its original 640m)")
+
+
+def test_fixed_steps_still_end_at_their_last_value(evidence, ruleset):
+    cfg = evidence("skew_agg")["config"]
+    key, seen = "spark.kryoserializer.buffer.max", []
+    while True:
+        sug = suggest(ruleset, "serializer_buffer", cfg)
+        if "suggest_path" not in sug:
+            break
+        seen.append((sug["suggest_from"], sug["suggest_to"]))
+        cfg["conf"][key] = sug["suggest_to"]
+    assert seen == [("64m", "128m"), ("128m", "256m"), ("256m", "512m")]   # stays under 2GB
+    assert sug["no_suggest_reason"] == f"conf.{key} has reached its ceiling of 512m"
 
 
 def test_down_lever_steps_down(evidence, ruleset):
@@ -99,16 +116,26 @@ def test_down_lever_steps_down(evidence, ruleset):
 
 def test_value_between_steps_moves_to_the_next_one_in_direction(evidence, ruleset):
     cfg = evidence("skew_agg")["config"]
-    cfg["executor_memory"] = "800m"
-    assert suggest(ruleset, "heap", cfg)["suggest_to"] == "1g"
+    cfg["conf"]["spark.network.timeout"] = "200s"
+    assert suggest(ruleset, "executor_lost", cfg)["suggest_to"] == "300s"
     cfg["conf"]["spark.sql.execution.arrow.maxBytesPerBatch"] = "128m"
     assert suggest(ruleset, "python_mem", cfg)["suggest_to"] == "64m"
 
 
-def test_value_past_every_step_is_refused(evidence, ruleset):
+def test_value_past_every_fixed_step_is_refused(evidence, ruleset):
     cfg = evidence("skew_agg")["config"]
-    cfg["executor_memory"] = "4g"
-    assert "outside the configured steps" in suggest(ruleset, "heap", cfg)["no_suggest_reason"]
+    cfg["conf"]["spark.network.timeout"] = "900s"
+    assert ("outside the configured steps"
+            in suggest(ruleset, "executor_lost", cfg)["no_suggest_reason"])
+
+
+def test_a_job_of_any_size_has_a_next_step(evidence, ruleset):
+    """The fixed memory steps ended at 1536m, so an 8g executor was escalated."""
+    cfg = evidence("skew_agg")["config"]
+    cfg["executor_memory"] = "8g"
+    sug = suggest(ruleset, "heap", cfg)
+    assert (sug["action"], sug["suggest_from"], sug["suggest_to"], sug["original"]) == (
+        "adjust", "8g", "12g", "8g")
 
 
 def test_unset_knob_starts_from_step_default(evidence, ruleset):
@@ -118,10 +145,25 @@ def test_unset_knob_starts_from_step_default(evidence, ruleset):
     assert (sug["suggest_from"], sug["suggest_to"]) == ("200", "400")
 
 
-def test_unset_knob_without_default_takes_the_first_step(evidence, ruleset):
-    cfg = evidence("jdbc_single_partition")["config"]          # no memoryOverhead
-    sug = suggest(ruleset, "jvm_overhead", cfg)
-    assert (sug["suggest_from"], sug["suggest_to"]) == ("unset", "384m")
+def test_unset_overhead_starts_from_what_spark_gave_it(evidence, ruleset):
+    cfg = evidence("jdbc_single_partition")["config"]          # Python, 1g, no memoryOverhead
+    sug = suggest(ruleset, "jvm_overhead", cfg)                # the rule's step_default
+    assert (sug["suggest_from"], sug["suggest_to"]) == ("384m", "768m")
+    retryable, rows = ruleset("jvm_overhead")                  # Spark's own default: 0.4 x 1g
+    sug = rules.choose("jvm_overhead", retryable, rows, cfg, None, current_value, default_value)
+    assert (sug["suggest_from"], sug["suggest_to"]) == ("409m", "896m")
+
+
+def test_unset_knob_without_any_default_takes_the_first_fixed_step(evidence):
+    cfg = evidence("skew_agg")["config"]
+    rule = {"rule_id": 1, "condition": None, "action": "adjust", "target_path": "conf.spark.x",
+            "direction": "up", "steps": ["2", "4"], "step_default": None}
+    sug = rules.choose("x", True, [rule], cfg, None, current_value)
+    assert (sug["suggest_from"], sug["suggest_to"], sug["original"]) == ("unset", "2", None)
+    sug = rules.choose("x", True, [{**rule, "steps": None, "step_by": {"factor": 2}}], cfg,
+                       None, current_value)
+    assert sug["no_suggest_reason"] == ("conf.spark.x is not set and the rule has no "
+                                        "step_default to step from")
 
 
 def test_mode_condition_picks_the_batch_lever_over_pyspark_memory(evidence, ruleset):

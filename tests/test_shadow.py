@@ -145,7 +145,7 @@ def test_an_adjustment_is_scored_with_its_own_knob(world):
     [state] = fake.states
     assert state["candidate"] == {
         "action": f"change {PARTITIONS} from 8 to 200 and re-run", "kind": "adjust",
-        "changes_a_setting": True, "ladder": {"step": 1, "steps": 3, "steps_left_after": 2}}
+        "changes_a_setting": True, "ladder": {"step": 1, "steps": 4, "steps_left_after": 3}}
     assert state["failure"]["error_type"] == "skew_partition"
     assert set(state["track_record"].values()) == {"never tried"}
 

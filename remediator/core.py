@@ -115,18 +115,28 @@ class Decision:
             object.__setattr__(self, "action", rules.ADJUST if self.applied else rules.RETRY)
 
 
-def _suggest(conn, jt, cls: dict, cfg: dict) -> tuple[dict, dict | None, bool | None]:
+def _suggest(conn, jt, cls: dict, cfg: dict,
+             originals: dict | None = None) -> tuple[dict, dict | None, bool | None]:
     """Ask the rule table what to do about the failure.
+
+    Args:
+        originals: {target_path: value before any override} of the settings this run
+            applies an override to (ledger.read_overrides).
 
     Returns:
         (the suggestion, the rule row it came from or None, error_types.retryable).
     """
     retryable, rows = rules.load(conn, cls["error_code"])
     sug = rules.choose(cls["error_code"], retryable, rows, cfg, cls["failure_mode"],
-                       jt.current_value, getattr(jt, "default_value", None))
+                       jt.current_value, getattr(jt, "default_value", None), originals)
     rule = next((r for r in rows if r.get("rule_id") == sug.get("rule_id")), None) \
         if sug.get("rule_id") is not None else None
     return sug, rule, retryable
+
+
+def _originals(rows: list[dict]) -> dict:
+    """Map each overridden setting to the value the job had before it was changed."""
+    return {o["target_path"]: o["original_value"] for o in rows if o.get("original_value")}
 
 
 def _unit(ev: dict | None = None, name: str | None = None) -> dict:
@@ -214,6 +224,7 @@ def reconcile(conn, run: RunIdentity, ids, log=print) -> int:
     """
     jt = jobtypes.get(run.job_type)
     picked = 0
+    originals = _originals(ledger.read_overrides(conn, ids))
     for t in range(1, run.attempt):
         earlier = dataclasses.replace(run, attempt=t)
         if ledger.attempt_has_failure(conn, ids, earlier):
@@ -226,7 +237,7 @@ def reconcile(conn, run: RunIdentity, ids, log=print) -> int:
             if ev["state"] != "FAILED":
                 continue
             cls = jt.classify(ev)
-            sug, _, _ = _suggest(conn, jt, cls, ev["config"])
+            sug, _, _ = _suggest(conn, jt, cls, ev["config"], originals)
             ledger.store_failure(conn, ev, cls, sug, earlier, ids, jt.store_details,
                                  signals=jt.signals(ev, cls),
                                  classifier_ver=jt.classifier_version)
@@ -629,7 +640,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
     conn = ledger.connect()
     try:
         ids = ledger.ensure_run(conn, run)
-        sug, rule, retryable = _suggest(conn, jt, cls, ev["config"])
+        sug, rule, retryable = _suggest(conn, jt, cls, ev["config"],
+                                        _originals(ledger.read_overrides(conn, ids)))
         if sug.get("action") == rules.RETRY_AFTER and sug.get("jitter_s"):
             # This failure's own wait, fixed by its identity. Set before anything is
             # stored, so the failure, the candidate and the decision all carry it and
@@ -724,6 +736,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "candidate_id": None if stop else chosen, "suggestion_id": suggestion,
             "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
             "classifier_ver": jt.classifier_version, "override": override,
+            "original": sug.get("original") if action == rules.ADJUST else None,
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
             "rerun_evidence": write_seen,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,

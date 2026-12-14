@@ -364,11 +364,14 @@ def asis_retries(conn, ids: Ids, run) -> int:
 
 
 def stored_failures(conn) -> list[dict]:
-    """Return every stored failure with its raw signals, oldest first."""
+    """Return every stored failure with its raw signals, oldest first. original_value
+    is what its decision took as the setting's original value, if it was decided."""
     with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-        cur.execute("""SELECT failure_id, app_name, job_type, error_code, failure_mode,
-                              action, suggest_to, evidence, no_suggest_reason, raw
-                       FROM failures ORDER BY failure_id""")
+        cur.execute("""SELECT f.failure_id, f.app_name, f.job_type, f.error_code,
+                              f.failure_mode, f.action, f.suggest_path, f.suggest_to,
+                              f.evidence, f.no_suggest_reason, f.raw, d.original_value
+                       FROM failures f LEFT JOIN decision d USING (failure_id)
+                       ORDER BY f.failure_id""")
         return [dict(r) for r in cur.fetchall()]
 
 
@@ -405,18 +408,21 @@ def read_overrides(conn, ids: Ids) -> list[dict]:
 
     A pending row from another run is never applied: that run stopped or failed, so
     its value was not shown to work. `own` says the row is this run's.
+    `original_value` is what the job had before the setting was first changed.
     """
     with conn.cursor() as cur:
         cur.execute("""
             SELECT DISTINCT ON (target_path)
-                   target_path, value, from_failure_id, job_run_id, succeeded_at, decision_id
+                   target_path, value, from_failure_id, job_run_id, succeeded_at, decision_id,
+                   original_value
             FROM job_overrides
             WHERE job_id = %s AND (job_run_id = %s OR succeeded_at IS NOT NULL)
             ORDER BY target_path, (job_run_id = %s) DESC, succeeded_at DESC NULLS LAST""",
                     (ids.job_id, ids.job_run_id, ids.job_run_id))
         rows = cur.fetchall()
     return [{"target_path": r[0], "value": r[1], "from_failure_id": r[2],
-             "own": r[3] == ids.job_run_id, "succeeded_at": r[4], "decision_id": r[5]}
+             "own": r[3] == ids.job_run_id, "succeeded_at": r[4], "decision_id": r[5],
+             "original_value": r[6]}
             for r in rows]
 
 
@@ -657,7 +663,8 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             refused for it: 'declared_unsafe', 'not_declared_safe', or None) and
             rerun_evidence (what the attempt showed that allowed or refused a re-run of
             a job whose outputs are not safe); `override` as (path, value) for an
-            adjust; delay_s; observe_window_s; env; `usage` as (state, duration_s,
+            adjust and `original`, the value that setting had before any override;
+            delay_s; observe_window_s; env; `usage` as (state, duration_s,
             core_hours) of the failed attempt.
 
     Returns:
@@ -667,14 +674,14 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
         cur.execute("""
             INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
                                   reason, suggestion_id, error_code, failure_mode, classifier_ver,
-                                  rerun_safe, rerun_refused, rerun_evidence)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  rerun_safe, rerun_refused, rerun_evidence, original_value)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
                     (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
                      d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
                      d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
                      d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused"),
-                     d.get("rerun_evidence")))
+                     d.get("rerun_evidence"), d.get("original")))
         row = cur.fetchone()
         if row is None:
             conn.rollback()
@@ -692,14 +699,16 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             path, value = d["override"]
             cur.execute("""
                 INSERT INTO job_overrides (job_name, run_key, job_id, job_run_id, target_path,
-                                           value, from_failure_id, decision_id)
-                SELECT f.job_name, f.run_key, f.job_id, f.job_run_id, %s, %s, f.failure_id, %s
+                                           value, from_failure_id, decision_id, original_value)
+                SELECT f.job_name, f.run_key, f.job_id, f.job_run_id, %s, %s, f.failure_id, %s, %s
                 FROM failures f WHERE f.failure_id = %s
                 ON CONFLICT (job_id, target_path, job_run_id) DO UPDATE
                   SET value = EXCLUDED.value, from_failure_id = EXCLUDED.from_failure_id,
                       decision_id = EXCLUDED.decision_id, created_at = now(),
+                      original_value = COALESCE(EXCLUDED.original_value,
+                                                job_overrides.original_value),
                       succeeded_at = NULL, reviewed_by = NULL, reviewed_at = NULL""",
-                        (path, value, decision_id, failure_id))
+                        (path, value, decision_id, d.get("original"), failure_id))
         # The pre-ontology columns stay filled: `make failures` and the human work queue
         # (WHERE decision = 'escalate') read them.
         cur.execute("UPDATE failures SET decision = %s, decision_reason = %s WHERE failure_id = %s",
