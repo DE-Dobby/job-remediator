@@ -30,9 +30,9 @@ print.
 
 `tests/test_iceberg_check.py` tests the Iceberg commit check on hand-written snapshots
 and a fake catalog. One test needs `pyiceberg[sql-sqlite,pyarrow]` and is skipped
-without it: it writes snapshots to a PyIceberg SQL catalog in a temporary directory and
-reads them back through the check's own process. `requirements-test.txt` does not list
-PyIceberg, so CI skips that test.
+without it: it writes snapshots to a PyIceberg SQL catalog (SQLite, in a temporary
+directory) and reads them back through the check's own process. `requirements-test.txt`
+lists it, so `make test` and both CI jobs run that test; no network is used.
 
 ## With a database
 

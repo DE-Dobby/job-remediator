@@ -3,3 +3,7 @@
 pytest==9.2.0
 PyYAML==6.0.3
 psycopg2-binary==2.9.13
+# The Iceberg commit check against a real catalog (tests/test_iceberg_check.py): a SQL
+# catalog on SQLite in a temporary directory. The version is the one Airflow 3.3.2's
+# constraints file pins, so both CI jobs resolve.
+pyiceberg[sql-sqlite,pyarrow]==0.12.0

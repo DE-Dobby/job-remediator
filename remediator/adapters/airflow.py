@@ -33,6 +33,7 @@ from airflow.sdk import RetryDecision, RetryPolicy
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
 from remediator import config, core
+from remediator.errors import SourceUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -112,12 +113,18 @@ class Remediate(RetryPolicy):
                            self.task_id)
         try:
             d = core.judge(run, log=log.info, signal=signal)
-        except Exception:
+        except Exception as exc:
             # Not judged: Airflow applies the task's own retry settings. The attempt's
             # job must still not be running when that retry starts.
-            why = self._stop(run)
-            if why:
+            why = self._stop(run, asked := [])
+            # A cluster that could not be asked says nothing about the job. One that
+            # failed by itself has ended, so Airflow's retry may start; one Airflow
+            # gave up waiting for (a timeout) may still run, and is not re-run.
+            if why and (asked or signal):
                 return RetryDecision.fail(reason=f"not judged, and {why}")
+            if isinstance(exc, SourceUnavailable):
+                log.warning("not judged, the task's own retry settings apply: the "
+                            "attempt's evidence could not be read (%s)", exc)
             raise
         if d.incident_id and not d.alert:
             log.info("incident %s was already reported; this failure adds no new alert",
@@ -134,13 +141,20 @@ class Remediate(RetryPolicy):
         return RetryDecision.retry(delay=delay, reason=d.reason)
 
     @staticmethod
-    def _stop(run: core.RunIdentity) -> str | None:
+    def _stop(run: core.RunIdentity, asked: list | None = None) -> str | None:
         """Stop the attempt's job if it still runs. Return None when nothing is left
-        running, or why it could not be stopped."""
+        running, or why it could not be stopped. `asked` gets an entry when the cluster
+        was reached and the job is known to be there: an empty one after a failure
+        means it is not known whether anything runs."""
         try:
             core.stop_unit(run, log=log.info)
             return None
+        except SourceUnavailable as exc:
+            log.warning("could not look for the job of try %s: %s", run.attempt, exc)
+            return f"it is not known whether the attempt's job still runs ({exc})"
         except Exception as exc:               # noqa: BLE001
+            if asked is not None:
+                asked.append(True)
             log.exception("could not stop the job of try %s", run.attempt)
             return (f"the attempt's job is still running and could not be stopped "
                     f"({type(exc).__name__}: {exc})")

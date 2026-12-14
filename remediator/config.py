@@ -136,7 +136,8 @@ KUBE_AUTH = (get("REMEDIATOR_KUBE_AUTH", "auto") or "auto").strip().lower()
 KUBE_CONFIG = get("REMEDIATOR_KUBE_CONFIG", "")
 KUBE_CONTEXT = get("REMEDIATOR_KUBE_CONTEXT", "k3d-spark-ar")
 KUBE_CLUSTER = get("REMEDIATOR_KUBE_CLUSTER") or KUBE_CONTEXT or "default"
-# A judgment runs inside the failed task: a cluster that does not answer must not hold it.
+# A judgment runs inside the failed task: a cluster that does not answer must not hold
+# it. A judgment that could not read the cluster is not made (errors.SourceUnavailable).
 KUBE_TIMEOUT_S = float(get("REMEDIATOR_KUBE_TIMEOUT_S", "10"))
 NAMESPACES = tuple(n.strip() for n in (get("REMEDIATOR_NAMESPACE", "spark") or "").split(",")
                    if n.strip()) or ("spark",)

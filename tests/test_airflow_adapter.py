@@ -13,6 +13,7 @@ from airflow.sdk import RetryAction  # noqa: E402
 from airflow.sdk.exceptions import AirflowTaskTimeout  # noqa: E402
 
 from remediator import core  # noqa: E402
+from remediator.errors import SourceUnavailable  # noqa: E402
 from remediator.adapters import airflow as adapter  # noqa: E402
 
 
@@ -134,6 +135,32 @@ def test_a_judgment_that_fails_still_stops_the_job(monkeypatch):
     policy, calls = _policy(monkeypatch, ConnectionError("ledger down"), RuntimeError("no"))
     out = policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
     assert out.action == RetryAction.FAIL and out.reason.startswith("not judged, and ")
+
+
+def test_a_cluster_that_does_not_answer_leaves_the_task_to_airflows_own_retry(monkeypatch):
+    """Nothing was judged, so nothing is decided: the policy raises and Airflow applies
+    the task's retries. The job failed by itself, so it has ended."""
+    down = SourceUnavailable("SparkApplications in spark: GET ...: no answer")
+    policy, calls = _policy(monkeypatch, down, down)
+    with pytest.raises(SourceUnavailable):
+        policy.evaluate(RuntimeError("driver failed"), 1, 2, {"run_id": "r1"})
+    assert calls == [("judge", None), ("stop",)]
+
+
+def test_a_timed_out_job_on_a_cluster_that_does_not_answer_is_not_rerun(monkeypatch):
+    """Airflow gave up waiting for it, so it may still run; nobody could look."""
+    down = SourceUnavailable("SparkApplications in spark: GET ...: no answer")
+    policy, _ = _policy(monkeypatch, down, down)
+    out = policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
+    assert out.action == RetryAction.FAIL
+    assert "not known whether the attempt's job still runs" in out.reason
+
+
+def test_a_job_known_to_run_is_not_rerun_when_judging_failed(monkeypatch):
+    policy, _ = _policy(monkeypatch, SourceUnavailable("log of pod: 403"),
+                        RuntimeError("could not delete: 403 Forbidden"))
+    out = policy.evaluate(RuntimeError("lost the watch"), 1, 2, {"run_id": "r1"})
+    assert out.action == RetryAction.FAIL and "could not be stopped" in out.reason
 
 
 def test_on_a_timeout_the_operator_leaves_the_job_for_the_policy(monkeypatch):

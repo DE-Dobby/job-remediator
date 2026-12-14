@@ -22,11 +22,25 @@ pip install ".[kubernetes]"      # the airflow extra's Kubernetes provider insta
 | `REMEDIATOR_KUBE_NAME_FALLBACK` | `on` | see [Finding an attempt](#finding-an-attempt) |
 
 A judgment runs inside the failed task, so a cluster that does not answer costs at most
-the timeout per request. What happens then is what happened when `kubectl` failed: the
-object counts as not there (an attempt whose SparkApplication is not found is not
-judged; a node size that cannot be read blocks no setting), and the reason is logged as
-a warning. Two calls do not guess: stopping a job that may still run raises, so no
-re-run starts next to it, and `cleanup` deletes nothing when it cannot list.
+the timeout per request. What happens then depends on who asked:
+
+- **A judgment does not guess.** If the attempt's SparkApplication cannot be looked
+  for, or its record, its pods or its driver log cannot be read (no answer in time, a
+  refused request, no client), `judge` raises `SourceUnavailable`: no failure is
+  stored and no decision is made, because "no answer" is neither "no such job" nor "no
+  executor was killed". The Airflow adapter logs it and the task falls back to
+  Airflow's own retry settings (`retries`, `retry_delay`). The one exception is a task
+  that ran past its `execution_timeout`: its job may still be running and nobody could
+  look, so it is failed instead of re-run next to it. A driver pod that is gone or
+  never started is an answer (an empty log), not an error; so is a History Server that
+  is down (the attempt's write then counts as unknown, see
+  [re-run safety](rerun-safety.md)).
+- **Stopping a job does not guess** either: it raises when the job could not be looked
+  for or deleted, so no re-run starts next to it. `cleanup` deletes nothing when it
+  cannot list.
+- **Everything else reads "not there"** and logs the reason as a warning: the safety net
+  that picks up an earlier attempt nobody judged, recording a finished attempt,
+  `classify --all`, and the node size (one that cannot be read blocks no setting).
 
 ### Several namespaces
 
@@ -98,10 +112,43 @@ garbage collection does not reach it.
 | `-v` | print each kept unit with the reason |
 
 The command exits 1 if a delete was refused; the other units are still gone through.
-It is not run automatically: schedule it (cron, a maintenance DAG) with the ledger and
-the cluster reachable. Once a unit is deleted its failure can still be re-classified
+Once a unit is deleted its failure can still be re-classified
 from the ledger (`reclassify`), and judging the attempt again returns the stored
 decision; the driver log beyond the stored excerpt and the pods are gone.
+
+### Scheduling it
+
+Nothing runs `cleanup` for you: it is a command, and a judgment never deletes anything.
+Run it wherever the ledger and the cluster are both reachable, with the same settings
+(`REMEDIATOR_DB_*`, `REMEDIATOR_KUBE_*`, `REMEDIATOR_NAMESPACE`) the judging side has;
+once a day is plenty for a retention counted in days. Try `--dry-run -v` by hand first.
+
+With cron:
+
+```cron
+# 04:30 every day; the environment file holds the REMEDIATOR_* settings
+30 4 * * *  . /etc/job-remediator/env && /opt/remediator/bin/remediator cleanup >> /var/log/remediator-cleanup.log 2>&1
+```
+
+Or as a maintenance DAG, where the Airflow workers already reach both:
+
+```python
+import datetime
+
+from airflow.sdk import DAG
+from airflow.providers.standard.operators.bash import BashOperator
+
+with DAG("remediator_cleanup", schedule="30 4 * * *", catchup=False,
+         start_date=datetime.datetime(2026, 1, 1), tags=["maintenance", "remediator:off"]):
+    BashOperator(task_id="cleanup", bash_command="remediator cleanup",
+                 retries=0, execution_timeout=datetime.timedelta(minutes=30))
+```
+
+The task fails (exit 1) when a delete was refused, which is what should page someone.
+The tag `remediator:off` keeps the [cluster policy](airflow.md#cluster-policy-no-dag-changes)
+from judging the cleanup task itself. The defaults are deliberate and stay as they are
+unless you pass the option: only units with a decision in the ledger go (`--classified`
+is opt-in), and only after `REMEDIATOR_UNIT_RETENTION_DAYS` (7).
 
 ## RBAC
 
@@ -163,7 +210,12 @@ examples; the last ran on the rebuilt stack with its own ledger.
   namespace. It ends when the last unlabelled one is cleaned up, or with the setting.
 - `cleanup` removes SparkApplications and their pods. Pods whose SparkApplication is
   already gone, event logs and History Server data are not its business.
-- The failures a cluster that does not answer causes are logged, not stored: an attempt
-  that could not be found then is not judged, as before.
+- An attempt that could not be judged because the cluster did not answer is not judged
+  later either: nothing is stored for it, and Airflow's retry runs without a decision.
+  If the job then fails again, that attempt's safety net stores and classifies the
+  earlier failure (no decision is made on it; `cleanup --classified` removes its unit).
+- After a failure that is not a timeout, the adapter takes the job as ended when the
+  cluster cannot be asked, and lets Airflow retry. An operator that lost its connection
+  to the API server while the job kept running is not told apart from a job that failed.
 - `faults/submit.py` and the Makefile still use `kubectl`; they are the local stack's
   tooling, not the package.

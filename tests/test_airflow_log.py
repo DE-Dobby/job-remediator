@@ -182,8 +182,8 @@ def test_observe_writes_no_override_for_an_adjust(recorded, monkeypatch, evidenc
     """What judge() would apply, observe() only records."""
     ev = evidence("skew_agg")
     ev.update(app_name="u-1", run_id="u-1", state="FAILED")
-    monkeypatch.setattr(spark.JOB_TYPE, "find", lambda run: "u-1", raising=False)
-    monkeypatch.setattr(spark.JOB_TYPE, "collect", lambda name: ev, raising=False)
+    monkeypatch.setattr(spark.JOB_TYPE, "find", lambda run, strict=False: "u-1", raising=False)
+    monkeypatch.setattr(spark.JOB_TYPE, "collect", lambda name, signal=None, strict=False: ev, raising=False)
     monkeypatch.setattr(spark.JOB_TYPE, "store_details", lambda *a: None, raising=False)
     core.observe(core.RunIdentity("skew_agg", "r1", 1, scheduler="test"), log=lambda m: None)
     [d] = recorded.decisions

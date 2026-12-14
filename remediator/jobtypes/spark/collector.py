@@ -35,7 +35,7 @@ import urllib.request
 import yaml
 
 from remediator import config, kube
-from remediator.errors import JobNotFound
+from remediator.errors import JobNotFound, SourceUnavailable
 
 _LOG = logging.getLogger(__name__)
 # Labels an attempt's SparkApplication and its pods are submitted with. RUN_LABEL and
@@ -150,13 +150,23 @@ FINAL_STATES = ("COMPLETED", "FAILED", "SUBMISSION_FAILED")
 
 # ---------------------------------------------------------------- the cluster
 
-def _read(what: str, call, default):
+def _read(what: str, call, default, strict: bool = False):
     """Answer a read of the cluster, or `default` when the API server refused it or
     did not answer in time. The reason is logged: to the caller the object is then not
-    there, as it was when a failed `kubectl` printed nothing."""
+    there, as it was when a failed `kubectl` printed nothing.
+
+    Args:
+        strict: raise SourceUnavailable instead. A judgment asks this way: "the cluster
+            did not answer" must not be read as "there is no such job" or "it had no
+            pods".
+    """
     try:
         return call()
-    except kube.KubeError as exc:
+    except (kube.KubeError, kube.KubeSetupError) as exc:
+        if strict:
+            raise SourceUnavailable(f"{what}: {exc}") from exc
+        if isinstance(exc, kube.KubeSetupError):
+            raise
         _LOG.warning("%s: %s", what, exc)
         return default
 
@@ -180,11 +190,14 @@ def locate(app_name: str, strict: bool = False) -> tuple[str, dict] | None:
 
     Args:
         strict: raise kube.KubeError when the cluster could not be asked, instead of
-            taking the unit as not there.
+            taking the unit as not there; 'source' raises SourceUnavailable for it.
     """
     ns, name = split_name(app_name)
     for n in ((ns,) if ns else config.NAMESPACES):
-        if strict:
+        if strict == "source":
+            cr = _read(f"SparkApplication {n}/{name}",
+                       lambda n=n: kube.client().get_app(n, name), None, strict=True)
+        elif strict:
             cr = kube.client().get_app(n, name)
         else:
             cr = _read(f"SparkApplication {n}/{name}",
@@ -345,14 +358,19 @@ def failing_exception(lines: list[str]) -> dict:
     return out
 
 
-def driver_log(driver_pod: str, namespace: str | None = None) -> str:
-    """Return the last LOG_TAIL lines of a driver pod's log; '' if it cannot be read."""
+def driver_log(driver_pod: str, namespace: str | None = None, strict: bool = False) -> str:
+    """Return the last LOG_TAIL lines of a driver pod's log; '' if it cannot be read.
+    With `strict`, a log that could not be asked for raises SourceUnavailable; a pod
+    that is not there, or never started, still has the empty log."""
     namespace = namespace or config.NAMESPACES[0]
     try:
         return kube.client().pod_log(namespace, driver_pod, LOG_TAIL)
     except kube.KubeError as exc:
         # 404: there is no such pod; 400: its container never started. Neither has a log.
         if exc.status not in (400, 404):
+            if strict:
+                raise SourceUnavailable(
+                    f"log of pod {namespace}/{driver_pod}: {exc}") from exc
             _LOG.warning("log of pod %s/%s: %s", namespace, driver_pod, exc)
         return ""
 
@@ -1032,7 +1050,7 @@ def stop(app_name: str) -> bool:
     return True
 
 
-def find(prefix: str, labels: dict | None = None) -> str | None:
+def find(prefix: str, labels: dict | None = None, strict: bool = False) -> str | None:
     """Return the most recent SparkApplication submitted for one attempt.
 
     It is selected by the attempt's labels (run_labels). A SparkApplication submitted
@@ -1043,17 +1061,21 @@ def find(prefix: str, labels: dict | None = None) -> str | None:
     Args:
         prefix: the attempt's name prefix (SparkJobType.unit_name).
         labels: the attempt's labels; without them only the prefix is used.
+        strict: raise SourceUnavailable when a namespace could not be listed, instead
+            of answering None as if nothing had been submitted.
     """
     k, cands = kube.client(), []
     if labels:
         pick = kube.selector({key: labels[key] for key in (RUN_LABEL, ATTEMPT_LABEL)})
         for ns in config.NAMESPACES:
             cands += [(ns, i) for i in _read(f"SparkApplications in {ns}",
-                                             lambda ns=ns: k.list_apps(ns, pick), [])]
+                                             lambda ns=ns: k.list_apps(ns, pick), [],
+                                             strict)]
     if not cands and config.KUBE_NAME_FALLBACK == "on":
         for ns in config.NAMESPACES:
             cands += [(ns, i) for i in _read(f"SparkApplications in {ns}",
-                                             lambda ns=ns: k.list_apps(ns, f"!{RUN_LABEL}"), [])
+                                             lambda ns=ns: k.list_apps(ns, f"!{RUN_LABEL}"), [],
+                                             strict)
                       if i["metadata"]["name"].startswith(prefix)]
     if not cands:
         return None
@@ -1153,7 +1175,7 @@ def _elapsed(start: str | None, end: str | None) -> float | None:
     return round((b - a).total_seconds(), 1)
 
 
-def collect(app_name: str, signal: str | None = None) -> dict:
+def collect(app_name: str, signal: str | None = None, strict: bool = False) -> dict:
     """Collect every signal for one failed SparkApplication.
 
     Args:
@@ -1162,6 +1184,8 @@ def collect(app_name: str, signal: str | None = None) -> dict:
             'timeout' when its deadline passed. A job that is then still running is
             read while it lives (live_signals) and recorded as a failed attempt: state
             'FAILED', ended now, with the state it was really in under `live`.
+        strict: raise SourceUnavailable when the SparkApplication, its pods or the
+            driver log could not be asked for, instead of collecting without them.
 
     Returns:
         Identity, state, config snapshot, executor and driver pod signals, log signals
@@ -1170,8 +1194,9 @@ def collect(app_name: str, signal: str | None = None) -> dict:
 
     Raises:
         JobNotFound: if the SparkApplication does not exist.
+        SourceUnavailable: with `strict`, if the cluster could not be asked.
     """
-    found = locate(app_name)
+    found = locate(app_name, strict="source" if strict else False)
     if not found:
         raise JobNotFound(f"SparkApplication '{app_name}' not found")
     namespace, cr = found
@@ -1190,7 +1215,7 @@ def collect(app_name: str, signal: str | None = None) -> dict:
     # whoever submitted the job.
     pods = [pod_signal(p) for p in _read(
         f"pods of {namespace}/{app_name}",
-        lambda: kube.client().list_pods(namespace, f"{APP_LABEL}={app_name}"), [])]
+        lambda: kube.client().list_pods(namespace, f"{APP_LABEL}={app_name}"), [], strict)]
     executors = [p for p in pods if p["role"] == "executor"]
 
     hist = history_signals(app_id) if app_id else {
@@ -1205,7 +1230,7 @@ def collect(app_name: str, signal: str | None = None) -> dict:
     labels = cr["metadata"].get("labels", {})
     job_name = labels.get("job-name") or stable_job_name(
         history_app_name(app_id) if app_id else None, app_name)
-    log_text = driver_log(driver_pod, namespace)
+    log_text = driver_log(driver_pod, namespace, strict)
     state = status.get("applicationState", {}).get("state")
     ended_at = status.get("terminationTime")
     live = None

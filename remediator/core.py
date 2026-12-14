@@ -42,7 +42,7 @@ import fnmatch
 from typing import Callable
 
 from remediator import candidates, commit_check, config, jev, jobtypes, ledger, rules, shadow
-from remediator.errors import JobNotFound, NoRunIdentity
+from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
 
 @dataclasses.dataclass(frozen=True)
@@ -749,11 +749,15 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
     Raises:
         NoRunIdentity: if the scheduler gave no run id. The attempt is not judged; a
             scheduler adapter falls back to its own retry behaviour.
+        SourceUnavailable: if where the attempt's evidence is (the cluster) could not
+            be asked. Nothing is stored and nothing is decided: "no answer" is neither
+            "no such job" nor "no failed executors". The adapter falls back to the
+            scheduler's own retry behaviour, as for any error here.
     """
     if not run.identified:
         raise NoRunIdentity(f"no run id for {run.job} attempt {run.attempt}: not judged")
     jt = jobtypes.get(run.job_type)
-    app = jt.find(run)
+    app = jt.find(run, strict=True)
     if not app:
         earlier = _stored_decision(run)
         if earlier:
@@ -762,7 +766,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             return earlier
         return Decision(False, f"no {jt.name} job found for {jt.unit_name(run)}")
 
-    ev = jt.collect(app, signal=signal) if signal else jt.collect(app)
+    ev = jt.collect(app, signal=signal, strict=True)
     cls = jt.classify(ev)
     signals = jt.signals(ev, cls)
     conn = ledger.connect()
@@ -913,12 +917,14 @@ def stop_unit(run: RunIdentity, log=print) -> bool:
     Raises:
         Whatever the job type raises when the unit could not be stopped. It may still be
         running: the adapter must not start a re-run.
+        SourceUnavailable: if the unit could not even be looked for. Whether it runs is
+            then not known.
     """
     if not run.identified:
         return False
     jt = jobtypes.get(run.job_type)
     stop = getattr(jt, "stop", None)
-    app = jt.find(run) if stop else None
+    app = jt.find(run, strict=True) if stop else None
     if not app or not stop(app):
         return False
     log(f"stopped {app}: it was still running; its evidence is stored")

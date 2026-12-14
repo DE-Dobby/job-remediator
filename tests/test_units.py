@@ -11,7 +11,7 @@ import yaml
 
 from remediator import cli, config, core, jobtypes, kube, ledger
 from remediator.core import RunIdentity
-from remediator.errors import JobNotFound
+from remediator.errors import JobNotFound, SourceUnavailable
 from remediator.jobtypes.spark import JOB_TYPE, collector
 from tests.kubefake import FakeKube
 
@@ -105,6 +105,32 @@ def test_a_cluster_that_does_not_answer_is_logged_and_read_as_nothing_there(clus
         with pytest.raises(JobNotFound):
             JOB_TYPE.collect("a")
     assert "SparkApplications in spark: GET ...: no answer" in caplog.text
+
+
+def test_a_judgment_does_not_take_a_cluster_that_did_not_answer_for_no_job(cluster, monkeypatch):
+    """Asked strictly, as judge() asks: no answer is an error, not "nothing there", and
+    nothing reaches the ledger."""
+    cluster.app("spark", "a", labels=JOB_TYPE.labels(RUN))
+    monkeypatch.setattr(core.ledger, "connect", lambda: pytest.fail("the ledger was opened"))
+    down = kube.KubeError("GET ...: no answer ReadTimeoutError")
+    cluster.fail["list_apps"] = down
+    with pytest.raises(SourceUnavailable, match="SparkApplications in spark: GET .* no answer"):
+        JOB_TYPE.find(RUN, strict=True)
+    with pytest.raises(SourceUnavailable):
+        core.judge(RUN, log=lambda m: None)
+    with pytest.raises(SourceUnavailable):                # whether it still runs is not known
+        core.stop_unit(RUN, log=lambda m: None)
+    # found, but its record, its pods or its log cannot be read: not judged either
+    for verb in ("get_app", "list_pods", "pod_log"):
+        cluster.fail = {verb: kube.KubeError("GET ...: 403 Forbidden", 403)}
+        with pytest.raises(SourceUnavailable):
+            core.judge(RUN, log=lambda m: None)
+    # a driver pod that is not there has no log; that is an answer
+    cluster.fail = {"pod_log": kube.KubeError("GET ...: 404 Not Found", 404)}
+    assert JOB_TYPE.collect("a", strict=True)["state"] == "FAILED"
+    cluster.fail = {"list_apps": kube.KubeSetupError("no Kubernetes configuration")}
+    with pytest.raises(SourceUnavailable, match="no Kubernetes configuration"):
+        JOB_TYPE.find(RUN, strict=True)
 
 
 # ---------------------------------------------------------------- several namespaces

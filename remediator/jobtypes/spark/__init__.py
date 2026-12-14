@@ -73,12 +73,13 @@ class SparkJobType:
         that find() selects it by label. Called by whoever submits the attempt."""
         return collector.label_manifest(manifest, self.labels(run))
 
-    def find(self, run) -> str | None:
+    def find(self, run, strict: bool = False) -> str | None:
         """Return the unit this attempt left behind: the most recent SparkApplication
-        submitted for it, or its task log."""
+        submitted for it, or its task log. With `strict`, a cluster that could not be
+        asked raises SourceUnavailable instead of answering None."""
         if source() is airflow_log:
             return airflow_log.find(run)
-        return collector.find(self.unit_name(run), self.labels(run))
+        return collector.find(self.unit_name(run), self.labels(run), strict)
 
     def units(self) -> list[dict]:
         """Describe what attempts left on the cluster; see collector.units. A task log
@@ -89,12 +90,14 @@ class SparkJobType:
         """Delete one ended SparkApplication and its pods; see collector.delete_unit."""
         return collector.delete_unit(unit, dry_run)
 
-    def collect(self, app_name: str, signal: str | None = None) -> dict:
+    def collect(self, app_name: str, signal: str | None = None,
+                strict: bool = False) -> dict:
         """Collect the unit's evidence. With a signal ('timeout') the attempt was ended
         by the scheduler; only the Kubernetes collector can then read the job while it
-        is still running. A task log is read the same either way."""
-        if signal and source() is collector:
-            return collector.collect(app_name, signal=signal)
+        is still running. A task log is read the same either way. With `strict`, a
+        cluster that could not be asked raises SourceUnavailable."""
+        if source() is collector:
+            return collector.collect(app_name, signal=signal, strict=strict)
         return source().collect(app_name)
 
     def stop(self, app_name: str) -> bool:

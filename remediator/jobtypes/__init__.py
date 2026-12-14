@@ -44,11 +44,17 @@ class JobType(Protocol):
     def unit_name(self, run: RunIdentity) -> str:
         """Return the name (or name prefix) to submit this attempt under."""
 
-    def find(self, run: RunIdentity) -> str | None:
-        """Return the app_name of the unit this attempt submitted, or None."""
+    def find(self, run: RunIdentity, strict: bool = False) -> str | None:
+        """Return the app_name of the unit this attempt submitted, or None.
 
-    def collect(self, app_name: str, signal: str | None = None) -> dict:
-        """Collect the evidence for one unit. Raises JobNotFound if it does not exist.
+        `strict` is how a judgment asks: raise errors.SourceUnavailable when the place
+        the unit would be in could not be asked, instead of answering None."""
+
+    def collect(self, app_name: str, signal: str | None = None,
+                strict: bool = False) -> dict:
+        """Collect the evidence for one unit. Raises JobNotFound if it does not exist,
+        and with `strict` errors.SourceUnavailable when it could not be read: evidence
+        nobody could look at must not be collected as evidence that is not there.
 
         `signal` is given only when the scheduler ended the attempt itself ('timeout':
         its deadline passed). The unit may then still be running: collect what it is

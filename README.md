@@ -112,7 +112,10 @@ make failures
 
 The cluster keeps its data (Postgres with the ledger, MinIO, jars) outside the checkout,
 in `~/.local/share/job-remediator/k3d-data`; `REMEDIATOR_DATA_DIR` moves it, and
-`make down` leaves it in place.
+`make down` leaves it in place. Keep the filled-in `.env` next to it, as
+`~/.local/share/job-remediator/stack.env`, and link it into each checkout
+(`ln -s ~/.local/share/job-remediator/stack.env .env`): the credentials then outlive a
+checkout the same way the data does.
 
 `make help` lists every target and `make test` runs the tests (no cluster needed). Full
 Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). The other

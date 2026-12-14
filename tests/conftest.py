@@ -552,11 +552,11 @@ class FixtureJobType:
     def submit(self, run, settings):
         self.submitted[self.unit_name(run)] = dict(settings)
 
-    def find(self, run):
+    def find(self, run, strict=False):
         name = self.unit_name(run)
         return name if name in self.submitted else None
 
-    def collect(self, app_name, signal=None):
+    def collect(self, app_name, signal=None, strict=False):
         attempt = int(app_name.rsplit("-t", 1)[1])
         fixture = self.script[attempt]
         ev = self.evidence(fixture or "ansi_error")
