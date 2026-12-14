@@ -189,7 +189,7 @@ def test_the_first_adjustment_is_the_partition_count_and_it_is_kept(world):
     assert (f["error_code"], f["failure_mode"], f["decision"]) == (
         "skew_partition", "partitions_too_few", "adjust")
     assert [led.outcomes[x["decision_id"]] for x in led.decisions] == ["succeeded"]
-    assert JOB_TYPE.classifier_version == "3"
+    assert JOB_TYPE.classifier_version == "4"
 
 
 def test_the_job_is_set_up_to_fail_for_its_partition_count():

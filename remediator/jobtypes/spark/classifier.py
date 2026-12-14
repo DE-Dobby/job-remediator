@@ -466,7 +466,10 @@ def classify(ev: dict) -> dict:
         why.append(f"{hit[0]} pod {hit[1]['pod_name']} is Pending, unschedulable: "
                    f"{hit[1]['unschedulable']}")
         return out("pod_unschedulable", f"{hit[0]}_pending")
-    found = patterns.find(log)
+    # By name, from the exception the driver died with; from every exception in the log
+    # only when the log does not show one (patterns.terminal).
+    chain = patterns.terminal(log)
+    found = patterns.find(log, chain)
     quota = next((t for t in [ev.get("error_message") or "",
                               *(e["message"] for e in log.get("exceptions") or [])]
                   if "exceeded quota" in t), None)

@@ -41,7 +41,7 @@ class SparkJobType:
     name = "spark"
     # Stored with every classification. Bump it when a classifier branch changes what
     # an existing failure would be labelled.
-    classifier_version = "3"
+    classifier_version = "4"
 
     def unit_name(self, run) -> str:
         """Build the SparkApplication name prefix for one attempt.

@@ -34,14 +34,18 @@ The rest is here.
 
 ## Classification
 
-- The error type of a failure detected by name is still chosen from every exception in
-  the driver log, not only the one that ended the job. An exception that was logged and
-  then recovered from (a commit retried internally, a class probed and not found) can
-  label a failure that had another cause; memory signals and deterministic causes are
-  tested first to limit this. The recorded `error_class` and `error_text` are the
-  exception the driver died with, where the log shows one (the Java exception under
-  py4j's wrapper, or `Exception in thread "main"`); otherwise the first exception that
-  is not a known consequence.
+- The error type of a failure detected by name is chosen from the exception the driver
+  died with and its `Caused by` lines: the Java exception under py4j's wrapper,
+  `Exception in thread "main"`, or the Python exception a traceback ends with when the
+  log ends there. An exception logged earlier and recovered from (a commit Iceberg
+  retried, a class probed and not found, a traceback a script caught) no longer labels
+  the failure. Only when the log does not show what the driver died with (an executor
+  lost, a driver killed from outside) is every exception in the log read, as before,
+  and such a recovered exception can still label it. Memory and exit-code signals are
+  read before either. A failure stored before this (classifier version 3) is read the
+  same way when re-classified: the chain is rebuilt from its stored excerpt.
+- The recorded `error_class` and `error_text` are that same exception where the log
+  shows one; otherwise the first exception that is not a known consequence.
 
 ## Skew and memory
 

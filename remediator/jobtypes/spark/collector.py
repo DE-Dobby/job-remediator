@@ -36,6 +36,7 @@ import yaml
 
 from remediator import config, kube
 from remediator.errors import JobNotFound, SourceUnavailable
+from remediator.jobtypes.spark import patterns
 
 _LOG = logging.getLogger(__name__)
 # Labels an attempt's SparkApplication and its pods are submitted with. RUN_LABEL and
@@ -443,8 +444,10 @@ def parse_log(log: str) -> dict:
         "error_text": (py_exc.get("message") if py_exc and primary.get("class", "")
                        .endswith("PythonException")
                        else primary.get("message")),
-        # What the driver process died with ({} if the log does not show it)
+        # What the driver process died with ({} if the log does not show it), and that
+        # exception with its causes: what a failure detected by name is classified from
         "failing_exception": failing,
+        "failing_chain": patterns.failing_chain(lines),
         # --- derived from the content above ---
         "python_exc": py_exc,
         # An exception name ending in MemoryError means Python ran out of memory

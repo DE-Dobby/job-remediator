@@ -78,6 +78,7 @@
   "error_class": null,
   "error_text": null,
   "failing_exception": {},
+  "failing_chain": [],
   "python_exc": {},
   "python_memory_error": false,
   "jvm_oom": false,

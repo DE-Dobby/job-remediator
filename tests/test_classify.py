@@ -208,7 +208,13 @@ def test_python_import_error_is_read_from_the_traceback():
 
 
 def _with(ev, cls, message):
-    ev["log"]["exceptions"].append({"class": cls, "message": message})
+    """Add an exception to the log; to a log that shows what the driver died with, as one
+    of its causes."""
+    e = {"class": cls, "message": message}
+    ev["log"]["exceptions"].append(e)
+    chain = patterns.terminal(ev["log"])
+    if chain:
+        ev["log"]["failing_chain"] = [*chain, e]
     return ev
 
 

@@ -9,9 +9,38 @@ often sits inside another exception's message.
 
     find(log) -> {error_code: (failure_mode, matched text)}
 
+A driver log holds many exceptions that ended nothing: a commit Iceberg retried, a class
+a library probed for, a task that was re-run. So the signatures are matched against the
+exception the driver died with and its causes (failing_chain), and against every
+exception in the log only when the log does not show one.
+
+    failing_chain(lines) -> [{class, message}, ...]    the terminal exception first
+    terminal(log)        -> that chain for a parsed log, or None if it shows none
+
 The order between error codes is the classifier's business, not this table's.
 """
 from __future__ import annotations
+
+import re
+
+# A JVM exception as it is logged: `<package.Class>: <message>`
+_EXC_RE = re.compile(r"((?:[a-z][\w]*\.)+[A-Z]\w*(?:Exception|Error|Throwable))(?:: (.*))?")
+# py4j's wrapper around the Java exception a PySpark call died with; the Java exception
+# is on the next line, as `: <class>: <message>`
+_PY4J_RE = re.compile(r"^\s{0,4}(?:[\w.]+\.)?Py4JJavaError: ")
+_PY_EXC_RE = re.compile(r"^((?:[\w.]+\.)?_?\w*(?:Error|Exception|Exit|Interrupt))(?::\s*(.*))?$")
+_MAIN = 'Exception in thread "main" '
+_CAUSED = "Caused by: "
+# Lines of a stack trace that are neither an exception nor the end of the trace
+_STACK_RE = re.compile(r"^\s+at |^\s+\.\.\. \d+ (?:more|common frames omitted)|^\s*$"
+                       r"|^Driver stacktrace:|^JVM stacktrace:|^\s+Suppressed: ")
+_CONDITION_RE = re.compile(r"\[([A-Z][A-Z0-9_.]{3,})\]|\"errorClass\":\s*\"([^\"]+)\"")
+CHAIN_MAX = 8            # exceptions kept of one chain: the terminal one and its causes
+CHAIN_TEXT = 1000        # characters kept of each message
+# A Python traceback is what the driver died with only if the log ends with it: one a
+# script caught and logged is followed by the rest of the job. A dying PySpark driver
+# logs its shutdown after the traceback, well inside this many lines.
+PY_TAIL = 80
 
 # kind 'exc': every needle occurs in one exception's "class: message"
 # kind 'err': a Spark error condition equal to the needle or nested under it
@@ -91,21 +120,116 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
 )
 
 
-def find(log: dict) -> dict[str, tuple[str, str]]:
+def _entry(line: str) -> dict | None:
+    m = _EXC_RE.search(line)
+    return {"class": m.group(1), "message": (m.group(2) or "").strip()[:CHAIN_TEXT]} if m else None
+
+
+def _last_traceback(lines: list[str]) -> tuple[int, dict] | None:
+    """Return (line index, {class, message}) of the exception the last Python traceback
+    in the log ends with, or None. A traceback quoted inside a Java exception's message
+    (a UDF that raised) counts: it is the cause of that exception."""
+    last, in_tb = None, False
+    for i, line in enumerate(lines):
+        if "Traceback (most recent call last)" in line:
+            in_tb = True
+            continue
+        if not in_tb or not line.strip() or line.startswith((" ", "\t")):
+            continue                           # 'File "..."' lines and their source lines
+        m = _PY_EXC_RE.match(line)
+        if m:
+            last = (i, {"class": m.group(1), "message": (m.group(2) or "").strip()[:CHAIN_TEXT]})
+        in_tb = False
+    return last
+
+
+def failing_chain(lines: list[str]) -> list[dict]:
+    """Return the exception that ended the driver and its causes, or [] if the log does
+    not show one.
+
+    The exception a driver process died with is, whichever comes last in the log:
+
+        PySpark   `...Py4JJavaError: An error occurred while calling ...`; the wrapper
+                  says nothing, the Java exception is on the next line (`: cls: msg`)
+        JVM       `Exception in thread "main" cls: msg`
+        Python    the exception a traceback ends with, when the log ends there (within
+                  PY_TAIL lines): an error raised in the driver script itself, or one
+                  PySpark converted (pyspark.errors.exceptions.captured.*)
+
+    Its causes are the `Caused by: cls: msg` lines of the same stack trace. A message is
+    kept whole up to CHAIN_TEXT characters, because Spark names the cause inside it
+    ("Job aborted due to stage failure: ... : <cause class>: <cause message>").
+
+    Args:
+        lines: driver log lines, or the lines of a stored excerpt (which holds no stack
+            frames and no traceback headers: the Python form is then not found).
+    """
+    start = None
+    for i, line in enumerate(lines):
+        if _PY4J_RE.match(line) and i + 1 < len(lines) and lines[i + 1].startswith(": ") \
+                and _EXC_RE.search(lines[i + 1]):
+            start = i + 1
+        elif line.startswith(_MAIN) and _EXC_RE.search(line):
+            start = i
+    tb = _last_traceback(lines)
+    if tb and tb[0] >= len(lines) - PY_TAIL and (start is None or tb[0] > start) \
+            and not _PY4J_RE.match(lines[tb[0]]):
+        return [tb[1]]
+    if start is None:
+        return []
+    chain = [_entry(lines[start])]
+    for line in lines[start + 1:]:
+        if len(chain) >= CHAIN_MAX:
+            break
+        if line.lstrip().startswith(_CAUSED):
+            e = _entry(line)
+            if e:
+                chain.append(e)
+        elif not _STACK_RE.match(line):
+            break
+    return chain
+
+
+def terminal(log: dict) -> list[dict] | None:
+    """Return the chain of the exception the driver died with for a parsed log, or None
+    when the log shows none (the signatures then go over every exception, as before).
+
+    A log parsed before the chain was collected has no `failing_chain`: it is rebuilt
+    from the stored excerpt, which keeps the py4j, `Exception in thread` and
+    `Caused by` lines.
+    """
+    chain = log.get("failing_chain")
+    if chain is None:
+        chain = failing_chain((log.get("excerpt") or "").splitlines())
+    return chain or None
+
+
+def find(log: dict, chain: list[dict] | None = None) -> dict[str, tuple[str, str]]:
     """Match the signatures against a log's error content.
 
     Args:
         log: collector.parse_log() output; `exceptions`, `error_classes` and
             `python_exc` are read.
+        chain: the exception the driver died with and its causes (terminal()). When
+            given, only they are matched: an exception that was logged earlier and
+            recovered from names nothing. The Python exception of a traceback is
+            matched with it when the chain says a Python worker raised.
 
     Returns:
         {error_code: (failure_mode, the text that matched)}, the first matching
         signature of each error code.
     """
-    texts = [f"{e['class']}: {e['message']}" for e in (log.get("exceptions") or [])]
-    conditions = log.get("error_classes") or []
     py = log.get("python_exc") or {}
-    py_class = py.get("class") or ""
+    if chain:
+        texts = [f"{e['class']}: {e['message']}" for e in chain]
+        conditions = [a or b for t in texts for a, b in _CONDITION_RE.findall(t)]
+        py_all = [(e["class"], e["message"]) for e in chain]
+        if any("PythonException" in t for t in texts) and py.get("class"):
+            py_all.append((py["class"], py.get("message") or ""))
+    else:
+        texts = [f"{e['class']}: {e['message']}" for e in (log.get("exceptions") or [])]
+        conditions = log.get("error_classes") or []
+        py_all = [(py.get("class") or "", py.get("message") or "")]
     found: dict[str, tuple[str, str]] = {}
     for code, mode, kind, needles in SIGNATURES:
         if code in found:
@@ -116,8 +240,9 @@ def find(log: dict) -> dict[str, tuple[str, str]]:
         elif kind == "err":
             hit = next((c for c in conditions
                         if c == needles[0] or c.startswith(needles[0] + ".")), None)
-        elif kind == "py" and py_class.split(".")[-1].endswith(needles[0]):
-            hit = f"{py_class}: {py.get('message') or ''}"
+        elif kind == "py":
+            hit = next((f"{c}: {m}" for c, m in py_all
+                        if c.split(".")[-1].endswith(needles[0])), None)
         if hit:
             found[code] = (mode, hit[:240])
     return found
