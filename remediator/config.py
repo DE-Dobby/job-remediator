@@ -15,6 +15,7 @@ the value the local k3d stack uses.
     REMEDIATOR_NAMESPACE      namespace the jobs run in
     REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
     REMEDIATOR_DB_HOST / _PORT / _NAME / _USER / _PASSWORD   the ops database
+    REMEDIATOR_DB_CONNECT_TIMEOUT_S   how long to wait for a connection to it
     REMEDIATOR_MAX_TRIES      attempts per run, the first one included
     REMEDIATOR_MAX_ASIS_RETRIES   re-runs without any change (retry, retry_after) per run
     REMEDIATOR_NODE_HEADROOM_MB   node memory left to the system
@@ -38,6 +39,14 @@ the value the local k3d stack uses.
     REMEDIATOR_NO_WRITE_ERRORS    error types, comma separated, that the owner states end
                               an attempt before anything is written; such a failure is
                               re-run even when the outputs are not re-run safe
+    REMEDIATOR_POLICY         the Airflow cluster policy (adapters/airflow_policy.py):
+                              'off' (default) attaches nothing, 'observe' records what
+                              the rules would decide, 'act' follows it
+    REMEDIATOR_POLICY_INCLUDE / _EXCLUDE   which tasks it covers besides the DAGs tagged
+                              'remediator': comma separated patterns of a dag_id or a
+                              dag_id.task_id ('*' is every task); an exclusion wins
+    REMEDIATOR_POLICY_LOG_WAIT_S   how long a failed task waits for its own failure to
+                              appear in its task log before it is left unjudged
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
@@ -86,6 +95,9 @@ HISTORY_URL = get("REMEDIATOR_HISTORY_URL", "http://localhost:18080/api/v1").rst
 DB_HOST = get("REMEDIATOR_DB_HOST", "localhost")
 DB_PORT = int(get("REMEDIATOR_DB_PORT", "15432"))
 DB_NAME = get("REMEDIATOR_DB_NAME", "ops")
+# A judgment runs inside the failed task. A ledger that does not answer must not hold
+# the task for the operating system's own connect timeout.
+DB_CONNECT_TIMEOUT_S = int(get("REMEDIATOR_DB_CONNECT_TIMEOUT_S", "10"))
 MAX_TRIES = int(get("REMEDIATOR_MAX_TRIES", "3"))
 # A re-run that changes nothing can only be justified a few times: after that the cause
 # is not transient. A rule's own max_retries overrides this.
@@ -114,6 +126,18 @@ HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
 RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "allow") or "allow").strip().lower()
 NO_WRITE_ERRORS = tuple(c.strip() for c in (get("REMEDIATOR_NO_WRITE_ERRORS", "") or "").split(",")
                         if c.strip())
+
+
+def _names(value: str | None) -> tuple[str, ...]:
+    return tuple(v.strip() for v in (value or "").split(",") if v.strip())
+
+
+# The Airflow cluster policy. Anything but the exact words 'observe' and 'act' is off,
+# so a typo attaches nothing.
+POLICY = (get("REMEDIATOR_POLICY", "off") or "off").strip().lower()
+POLICY_INCLUDE = _names(get("REMEDIATOR_POLICY_INCLUDE", ""))
+POLICY_EXCLUDE = _names(get("REMEDIATOR_POLICY_EXCLUDE", ""))
+POLICY_LOG_WAIT_S = float(get("REMEDIATOR_POLICY_LOG_WAIT_S", "5"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")

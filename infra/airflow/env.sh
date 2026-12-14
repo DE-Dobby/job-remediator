@@ -19,3 +19,6 @@ export AIRFLOW_API_PORT=8081
 # unable to pick up tasks, and the task fails with no log at all.
 export AIRFLOW__CORE__EXECUTION_API_SERVER_URL="http://localhost:${AIRFLOW_API_PORT}/execution/"
 export AIRFLOW__API__BASE_URL="http://localhost:${AIRFLOW_API_PORT}"
+# Cluster policy (infra/airflow/config/airflow_local_settings.py): Airflow imports it
+# from the Python path. It attaches nothing unless REMEDIATOR_POLICY is observe or act.
+export PYTHONPATH="$ROOT/infra/airflow/config${PYTHONPATH:+:$PYTHONPATH}"

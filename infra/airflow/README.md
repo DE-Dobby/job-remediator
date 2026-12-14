@@ -93,6 +93,7 @@ read only from `.env`, so that file is committed.
 | `AIRFLOW__CORE__LOAD_EXAMPLES` | `False` | the example DAGs bury the list |
 | `AIRFLOW__DATABASE__SQL_ALCHEMY_CONN` | `postgresql+psycopg2://...@localhost:5433/airflow` | |
 | `AIRFLOW_API_PORT` | `8081` | **host 8080 is already in use** |
+| `PYTHONPATH` | `infra/airflow/config` first | Airflow imports `airflow_local_settings.py` (the cluster policy) from the Python path; it attaches nothing unless `REMEDIATOR_POLICY` is `observe` or `act` |
 
 ```bash
 . infra/airflow/env.sh

@@ -499,6 +499,111 @@ This is **not** the "shadow" in "Jev in shadow mode". There the rule's decision 
 returned to the scheduler and followed, and only the model's scores are kept aside.
 Here the rule's decision itself is only recorded.
 
+## Attaching without DAG changes
+
+The DAGs in [`dags/spark_jobs.py`](dags/spark_jobs.py) name the remediator themselves:
+a `RemediatedSparkJob` with `retry_policy=Remediate(...)`. For DAGs nobody wants to
+edit there is an Airflow [cluster policy](https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/cluster-policies.html):
+Airflow calls its `task_policy(task)` for every task of every DAG it loads, and the
+policy gives the tasks it covers a `retry_policy`
+([`remediator/adapters/airflow_policy.py`](remediator/adapters/airflow_policy.py)).
+
+**Enable it.** Airflow imports a module named `airflow_local_settings` from its Python
+path. The one here is
+[`infra/airflow/config/airflow_local_settings.py`](infra/airflow/config/airflow_local_settings.py);
+`infra/airflow/env.sh` puts its directory on `PYTHONPATH`, so the local stack already
+loads it. On another deployment copy it to `$AIRFLOW_HOME/config/` and make the
+`remediator` package importable. Then set the mode where Airflow runs (the DAG
+processor and every worker) and restart it:
+
+```sh
+export REMEDIATOR_POLICY=observe      # off (default) | observe | act
+make airflow-up
+```
+
+Loading the file changes nothing: with `REMEDIATOR_POLICY` unset or `off` (or any word
+that is not a mode) no task is touched.
+
+**Which tasks.** Turning it on still covers nothing until a DAG or a setting says so:
+
+| Opt in or out | How |
+|---|---|
+| a DAG, by its owner | tag it `remediator` |
+| a DAG, held at recording only | tag it `remediator:observe`, even where the deployment acts |
+| DAGs or tasks, with no edit at all | `REMEDIATOR_POLICY_INCLUDE`: comma separated patterns of a `dag_id` or a `dag_id.task_id` (`etl_*`, `*.load`); `*` is every task |
+| out, by setting | `REMEDIATOR_POLICY_EXCLUDE`, the same patterns; wins over a tag and an inclusion |
+| out, by the DAG's owner | tag it `remediator:off`; wins over everything |
+
+A task that already has a `retry_policy` is never touched, so the DAGs that attach the
+remediator themselves run as before. The deployment's mode is the most a task gets: a
+tag cannot make a DAG act where the deployment only observes.
+
+**What it changes.** A covered task gets a `retry_policy` and nothing else: its
+operator, arguments, `retries`, `retry_delay` and callbacks stay. When an attempt
+fails, the policy judges it as job type `airflow_task`
+([A task that is not a Spark job](#a-task-that-is-not-a-spark-job)) from the attempt's
+own task log, in the worker, before Airflow decides the task's next state:
+
+| Mode | What happens after a failure |
+|---|---|
+| `observe` | the failure and the decision the rules would have made are stored (`decision.mode = 'observe'`, as [`observe`](#recording-only) stores them); Airflow's own retry settings decide |
+| `act` | the decision is followed: `escalate` fails the task without its remaining retries, `retry_after` replaces the task's `retry_delay` for that retry, `retry` re-runs it. A failure no rule knows (`unknown`) is stored and the task keeps its own retries |
+
+A task that cannot be judged keeps Airflow's own retry behaviour in either mode: no run
+id, no failure in the task log within `REMEDIATOR_POLICY_LOG_WAIT_S` (default 5), a
+ledger that does not answer within `REMEDIATOR_DB_CONNECT_TIMEOUT_S` (default 10), or
+any error in the policy. The policy itself never raises, so a DAG always loads. The
+task log is read from Airflow's own `[logging] base_log_folder` unless
+`REMEDIATOR_AIRFLOW_LOG_DIR` or the REST API source is set.
+
+**What it does not do.**
+
+- It judges every covered task as a plain task, from its task log. A Spark job gets no
+  Spark evidence this way (no pods, no stage shapes, no History Server), no setting is
+  moved, and a job left running by a timed-out task is not stopped. For that the DAG
+  still has to use `RemediatedSparkJob`: applying overrides needs the manifest rendered
+  at submit time, which a policy cannot add to someone else's operator.
+- In `act` it can only end a task's retries early or change the wait. It cannot add
+  attempts, and the remediator's own caps apply on top of the task's `retries`
+  (`REMEDIATOR_MAX_TRIES`, default 3: a task with `retries=5` is stopped after its
+  third attempt once a rule matched).
+- A failure Airflow does not ask a retry policy about is not seen: `AirflowFailException`,
+  a sensor's timeout, a task killed from outside, a worker that died.
+- The task waits for the judgment: reading its log, a few ledger queries and, in `act`
+  with `JEV_API_KEY` set, the shadow scoring. `observe` calls no model.
+- A covered task that then succeeds is not reported to the ledger (nothing calls
+  `record_attempt`). A later failure closes the earlier decision's outcome as
+  `failed_same` or `failed_other`; a success leaves it `pending` until it closes as
+  `unobserved`, so these tasks add no `succeeded` to the track record.
+- The settings are read when a process starts. Changing them needs a restart of the DAG
+  processor and the workers, and both must see the same values: a worker decides from
+  its own environment.
+
+[`dags/plain_tasks.py`](dags/plain_tasks.py) has three DAGs that do not mention the
+remediator: `plain_refused` (no tag; a refused connection), `plain_denied` (tagged
+`remediator`; an unreadable file) and `plain_opted_out` (tagged `remediator:off`; the
+same failure). Each task has `retries=2`.
+
+```sh
+export REMEDIATOR_POLICY=act REMEDIATOR_POLICY_INCLUDE=plain_refused
+make airflow-up
+. infra/airflow/env.sh
+for d in plain_refused plain_denied plain_opted_out; do .venv/bin/airflow dags trigger $d; done
+make failures
+```
+
+**Run on the cluster** (k3d on one machine, Airflow 3.3.2 on the host, 2026-12-14),
+with these DAGs. With `observe`: `plain_denied` was judged `permission_denied` in each of
+its three attempts (the rules would escalate), 0.1s after the failure was logged, and
+Airflow ran all three as it would have; `plain_refused` and `plain_opted_out` were not
+judged. With `act` and the settings above: `plain_denied` failed after its first attempt;
+`plain_refused` was judged `service_unreachable`, re-run after 300s twice (attempts at
+04:09:34, 04:14:36 and 04:19:44) and stopped at the third; `plain_opted_out` ran its
+three attempts 18s apart, unjudged; `spark_ansi_error`, which attaches the remediator
+itself, was judged from its SparkApplication and escalated as before. Not run there: a
+mapped task, the REST API as the log source, a ledger that does not answer, a failure
+no rule knows, and a success after a re-run; unit tests cover all but the last.
+
 ## Tests
 
 ```sh
@@ -538,7 +643,12 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 - [ ] More scheduler adapters, such as Dagster, Argo or Prefect (Airflow is the only one)
 - [ ] More job types: collectors and levers for other jobs (Kubernetes pods, SQL
       engines, external sources). The plugin boundary exists; Spark is the only plugin
-- [ ] Attach to every Airflow task through a cluster policy, with no DAG changes
+- [x] Attach to Airflow tasks through a cluster policy, with no DAG changes: tasks are
+      opted in by a DAG tag or a pattern and judged from their task log, recorded only
+      (`observe`) or followed (`act`)
+      ([Attaching without DAG changes](#attaching-without-dag-changes))
+- [ ] Next for the policy: Spark evidence for a Spark task it covers (find the job a
+      foreign operator submitted), and choosing the job type per task
 - [ ] Streaming jobs (Spark Structured Streaming, Flink): detect lag before failure and
       restart from the checkpoint
 - [ ] Use history further: a value that fixed a job is already kept for its later runs;
@@ -574,9 +684,10 @@ secrets and never calls Jev; the tests about the private evaluation set are skip
 ## Limitations
 
 - Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full;
-  Spark run by `spark-submit` inside an Airflow task, and plain Airflow tasks, from
-  their task logs only, and for those only by `observe` (the Airflow adapters submit
-  SparkApplications).
+  Spark run by `spark-submit` inside an Airflow task from its task log only, and only
+  by `observe`; plain Airflow tasks from their task logs only, by `observe` or live
+  through the [cluster policy](#attaching-without-dag-changes). Only
+  `RemediatedSparkJob` submits SparkApplications and applies overrides.
 - A resource incident stays inside one Airflow deployment. The recurrence cap counts
   runs of one job: ten jobs failing on one dead service each get their own three
   re-runs before each is escalated.
@@ -732,10 +843,11 @@ remediator/
                   (fixed vocabulary), capacity check; airflow_task/ = a task that is
                   not a Spark job; tasklog.py = reading Airflow task logs
                   (directory or airflow_api.py, the REST API)
-  adapters/       scheduler adapters; airflow.py, airflow_spark.py
+  adapters/       scheduler adapters; airflow.py, airflow_spark.py, airflow_policy.py
+                  (the cluster policy: attaches to tasks with no DAG change)
 config/         declared write targets of jobs
 docs/           ontology.md: the design; its first version is what is built
-dags/           Airflow DAGs — one per job
+dags/           Airflow DAGs — one per job; plain_tasks.py for the cluster policy
 tests/          unit tests and fixtures
 infra/          cluster, manifests, SQL schema, migrations and seed, Airflow setup
 images/spark/   Spark image

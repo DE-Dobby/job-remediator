@@ -33,7 +33,8 @@ def connect():
     """Open a connection to the ops database (see config for the settings)."""
     user, password = config.db_credentials()
     return psycopg2.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
-                            user=user, password=password)
+                            user=user, password=password,
+                            connect_timeout=config.DB_CONNECT_TIMEOUT_S)
 
 
 def now(conn) -> datetime.datetime:
