@@ -195,11 +195,12 @@ A job is re-run safe only if its outputs are declared and every one is `yes`.
   outputs are undeclared, `unknown` or `no`, the failure goes to a human with the
   suggestion attached.
 - **The rule path checks it for jobs declared `no`.** A rule's re-run of such a job
-  becomes `escalate`, unless the failed attempt never started and so cannot have
-  written ([rerun-safety.md](rerun-safety.md)). `unknown` is a setting, `REMEDIATOR_RERUN_UNKNOWN`:
+  becomes `escalate`, unless the failed attempt shows it had not reached its write
+  ([rerun-safety.md](rerun-safety.md)). `unknown` is a setting, `REMEDIATOR_RERUN_UNKNOWN`:
   `allow` (the default) re-runs as before, `escalate` treats it like `no`. Which default
   is right is the owner's call (section 9). The decision stores the safety it saw and
-  why it refused (`decision.rerun_safe`, `decision.rerun_refused`).
+  why it refused or allowed (`decision.rerun_safe`, `decision.rerun_refused`,
+  `decision.rerun_evidence`).
 - **A model's adjustment is not promoted by itself.** Today a setting that a run
   succeeded with applies to every later run. A setting that came from a model's decision
   stays with its own run until a person reviews it.

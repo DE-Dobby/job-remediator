@@ -19,6 +19,7 @@ import json
 import re
 import statistics
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -73,6 +74,55 @@ COMMIT_START = ((re.compile(r"Committing .{0,200}to table "), "table_commit"),
 COMMIT_END_RE = re.compile(r"Committed in \d+ ms|Committed snapshot |Write Job \S+ committed"
                            r"| committed\.|[Aa]borting (?:commit|job|write)| aborted\.")
 LIVE_STAGES = 5          # active stages looked at in detail
+# Did the attempt write? (write_evidence). A query's plan nodes say whether it writes
+# and how:
+#   STAGED_WRITES    Spark's V2 writes. Rows reach the target only from the tasks of the
+#                    query's last stage and the commit after it; nothing is changed on
+#                    the driver before that stage.
+#   V1_FILE_WRITE    a file write. The same holds in mode Append or ErrorIfExists only:
+#                    Overwrite deletes the old files on the driver before any stage runs.
+#   NO_WRITE_COMMANDS  commands that change no table and no path
+# Any other command, and any node whose name starts like a write, is taken as writing
+# from the moment its query starts.
+STAGED_WRITES = ("AppendData", "OverwriteByExpression", "OverwritePartitionsDynamic",
+                 "ReplaceData", "WriteDelta")
+V1_FILE_WRITE = "InsertIntoHadoopFsRelationCommand"
+V1_ARGS_RE = re.compile(r"^\(\d+\) Execute " + V1_FILE_WRITE + r"\b.*?^Arguments: ([^\n]*)",
+                        re.M | re.S)
+NO_WRITE_COMMANDS = ("CreateViewCommand", "SetCommand", "ExplainCommand", "CacheTableCommand",
+                     "UncacheTableCommand", "SetCatalogAndNamespace")
+NO_WRITE_NODES = ("WriteFiles", "AppendColumns", "AppendColumnsWithObject")
+WRITE_WORD_RE = re.compile(r"^(?:Atomic)?(?:Write|Insert|Append|Overwrite|Replace|Delete|Update|"
+                           r"Merge|Create|Drop|Alter|Truncate|Save|Call|Rename|Load|Refresh|"
+                           r"Add|Set)")
+# Stages of an action that writes by itself, outside Spark's writers (their name is the
+# call site: "foreachPartition at job.py:12", "saveAsTextFile at ...").
+SIDE_EFFECT_STAGE_RE = re.compile(r"^(?:foreach\w*|saveAs\w*) at |SparkHadoopWriter")
+COMMITTED_RE = re.compile(r"Committed in \d+ ms|Committed snapshot |Write Job \S+ committed"
+                          r"| committed\.")
+# Adaptive execution runs every stage below the last one (a shuffle, a broadcast) from
+# its own thread, and Spark names a stage after the call that submitted it. The stage
+# that writes is submitted by the action itself ("save at ...", "append at ..."). Names
+# as Spark 4.1.4 gives them on the cluster.
+MATERIALIZE_STAGE_RE = re.compile(r"withThreadLocalCaptured")
+SQL_PAGE, SQL_MAX_PAGES = 200, 10        # SQL executions read per request, and at most
+# Why a re-run was allowed or refused, by the code write_evidence() gives (the sentence
+# goes into decision.reason, the code into decision.rerun_evidence).
+WRITE_WHY = {
+    "no_write_query": "no query that writes was started",
+    "write_stage_not_started": "the query that writes failed before its write stage started",
+    "write_completed": "a query that writes completed",
+    "commit_logged": "the driver log shows a commit that finished",
+    "command_ran": "a command that may change a table or a path was started",
+    "write_stage_started": "the write stage of a query that writes had started",
+    "side_effect_stage": "a stage ran an action that writes by itself (foreach, saveAs)",
+    "output_recorded": "a stage recorded written output",
+    "commit_started": "the driver log shows a commit that was started",
+    "no_history": "the History Server has no record of what the attempt ran",
+    "event_log_incomplete": "the attempt's event log is not complete",
+    "executions_missing": "the list of the attempt's queries is not complete",
+    "jobs_missing": "a job or stage of the query that writes is not on record",
+}
 STOP_TIMEOUT_S = 120     # how long stop() waits for the job and its pods to be gone
 
 
@@ -462,6 +512,167 @@ def history_signals(app_id: str) -> dict:
     return {"failed_stages": stages, "executor_peaks": peaks, "sql_ops": sql_ops,
             "sql_has_python": any(any(p in op for p in PYTHON_OPS) for op in sql_ops)}
 
+
+# ---------------------------------------------------------------- did the attempt write?
+
+def _query_kind(execution: dict) -> str | None:
+    """Say how one SQL execution writes, from its plan: None (it does not), 'staged'
+    (only its last stage and the commit after it touch the target) or 'command' (it may
+    change something from the moment it starts)."""
+    kinds = set()
+    for n in execution.get("nodes") or []:
+        name = n.get("nodeName") or ""
+        command = name.startswith("Execute ")
+        head = (name[len("Execute "):] if command else name).split(" ")[0]
+        if head in NO_WRITE_COMMANDS or head in NO_WRITE_NODES:
+            continue
+        if head in STAGED_WRITES and not command:
+            kinds.add("staged")
+        elif head == V1_FILE_WRITE:
+            m = V1_ARGS_RE.search(execution.get("planDescription") or "")
+            args = [a.strip() for a in m.group(1).split(",")] if m else []
+            appends = ("Append" in args or "ErrorIfExists" in args) and "Overwrite" not in args
+            kinds.add("staged" if appends else "command")
+        elif command or WRITE_WORD_RE.match(head):
+            kinds.add("command")
+    return "command" if "command" in kinds else "staged" if kinds else None
+
+
+def _started(stage: dict) -> bool:
+    """True if a task of this stage attempt was ever launched."""
+    return bool(stage.get("firstTaskLaunchedTime")) or stage.get("status") == "COMPLETE" or any(
+        (stage.get(k) or 0) > 0
+        for k in ("numActiveTasks", "numCompleteTasks", "numFailedTasks", "numKilledTasks"))
+
+
+def _write_stage(execution: dict, jobs: dict, stages: dict) -> str:
+    """Say whether the write stage of a 'staged' query that did not complete had started:
+    'no', 'yes' or 'unknown' (a job or stage of it is not on record).
+
+    The write stage is the last stage the query submits, so it has the highest stage id
+    of the query's jobs. If no task of that stage was launched, nothing was written. If
+    one was, the stage is the write stage unless it is known to be an earlier one: it
+    wrote shuffle output, or adaptive execution submitted it (MATERIALIZE_STAGE_RE); the
+    query then failed before its write stage was submitted. Any other stage that
+    launched a task is taken as the write stage.
+    """
+    ids: list[int] = []
+    for key in ("successJobIds", "failedJobIds", "runningJobIds"):
+        for job_id in execution.get(key) or []:
+            job = jobs.get(job_id)
+            if job is None:
+                return "unknown"
+            ids += job.get("stageIds") or []
+    if not ids:
+        return "no"                      # it failed before it ran anything
+    attempts = stages.get(max(ids))
+    if not attempts:
+        return "unknown"
+    if not any(_started(s) for s in attempts):
+        return "no"
+    if any((s.get("shuffleWriteBytes") or 0) > 0 or (s.get("shuffleWriteRecords") or 0) > 0
+           or MATERIALIZE_STAGE_RE.search(s.get("name") or "") for s in attempts):
+        return "no"
+    return "yes"
+
+
+def write_evidence(app: dict | None, executions: list | None, jobs: list | None,
+                   stages: list | None, log: str) -> dict:
+    """Say from what an ended attempt left behind whether it had reached its write.
+
+    Looked at, strongest first:
+        a write that finished   a query that writes completed, or the driver log shows a
+                                finished commit
+        a write that started    a command ran; the write stage of a query that writes
+                                launched a task; a stage ran foreach or saveAs, or
+                                recorded written output; the log shows a commit started
+        nothing to go by        the History Server did not answer, the event log is not
+                                complete (the driver was killed), or queries, jobs or
+                                stages are missing from it
+        no write                otherwise: no query that writes was started, or each one
+                                failed before its write stage started
+
+    Only a write through Spark's own writers is seen. A UDF or a driver that writes
+    with its own client leaves nothing here.
+
+    Args:
+        app: the History Server's `applications/<id>`, or None.
+        executions: its `sql` list (every execution, with nodes and plan description),
+            or None if it could not be read whole.
+        jobs, stages: its `jobs` and `stages` lists (every status), or None.
+        log: the driver log's text.
+
+    Returns:
+        {state: 'none' | 'started' | 'finished' | 'unknown', code: a key of WRITE_WHY,
+        queries, write_queries: how many SQL executions there were and how many write}.
+        Nothing a job wrote is kept: no plan text, no table, no path.
+    """
+    out = {"state": "unknown", "code": "no_history", "queries": None, "write_queries": None}
+
+    def result(state: str, code: str) -> dict:
+        return {**out, "state": state, "code": code}
+
+    committed = bool(COMMITTED_RE.search(log))
+    commit_started = any(rx.search(log) for rx, _ in COMMIT_START)
+    if executions is None or jobs is None or stages is None or not app:
+        return result("finished", "commit_logged") if committed else \
+            result("started", "commit_started") if commit_started else out
+    kinds = [(x, _query_kind(x)) for x in executions]
+    out.update(queries=len(executions), write_queries=sum(1 for _, k in kinds if k))
+    if committed or any(k and x.get("status") == "COMPLETED" for x, k in kinds):
+        return result("finished", "commit_logged" if committed else "write_completed")
+    if any(k == "command" for _, k in kinds):
+        return result("started", "command_ran")
+    if commit_started:
+        return result("started", "commit_started")
+    if any(SIDE_EFFECT_STAGE_RE.search(s.get("name") or "") for s in stages):
+        return result("started", "side_effect_stage")
+    if any((s.get("outputBytes") or 0) > 0 or (s.get("outputRecords") or 0) > 0 for s in stages):
+        return result("started", "output_recorded")
+    by_job = {j.get("jobId"): j for j in jobs}
+    by_stage: dict = {}
+    for s in stages:
+        by_stage.setdefault(s.get("stageId"), []).append(s)
+    reached = [_write_stage(x, by_job, by_stage) for x, k in kinds if k == "staged"]
+    if "yes" in reached:
+        return result("started", "write_stage_started")
+    # From here on the answer would be "no write", which needs the whole record.
+    if not all(a.get("completed") for a in app.get("attempts") or [{}]):
+        return result("unknown", "event_log_incomplete")
+    if sorted(x.get("id") for x in executions) != list(range(len(executions))):
+        return result("unknown", "executions_missing")     # the oldest were dropped
+    if "unknown" in reached:
+        return result("unknown", "jobs_missing")
+    return result("none", "write_stage_not_started" if reached else "no_write_query")
+
+
+def write_signals(app_id: str, log: str, wait_s: float | None = None) -> dict:
+    """Read what write_evidence() needs from the History Server.
+
+    The History Server reads an event log some seconds after the driver closed it. An
+    application it lists as not completed is asked again for up to wait_s seconds
+    (REMEDIATOR_HISTORY_WAIT_S); one whose driver was killed never completes.
+    """
+    wait_s = config.HISTORY_WAIT_S if wait_s is None else wait_s
+    base = f"applications/{app_id}"
+    app, deadline = history(base), time.monotonic() + wait_s
+    while app and not all(a.get("completed") for a in app.get("attempts") or [{}]) \
+            and time.monotonic() < deadline:
+        time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
+        app = history(base)
+    executions: list | None = []
+    for page in range(SQL_MAX_PAGES + 1):
+        got = history(f"{base}/sql?details=true&planDescription=true"
+                      f"&offset={page * SQL_PAGE}&length={SQL_PAGE}")
+        if got is None or page == SQL_MAX_PAGES:           # unreadable, or too many
+            executions = None
+            break
+        executions += got
+        if len(got) < SQL_PAGE:
+            break
+    return write_evidence(app, executions, history(f"{base}/jobs"), history(f"{base}/stages"),
+                          log)
+
 # ---------------------------------------------------------------- a job that is still running
 
 def driver_api(driver_pod: str, path: str, port: int = 4040):
@@ -728,8 +939,8 @@ def collect(app_name: str, signal: str | None = None) -> dict:
 
     Returns:
         Identity, state, config snapshot, executor and driver pod signals, log signals
-        and History Server signals; `signal` and `live` for an attempt the scheduler
-        ended.
+        and History Server signals; `writes` (write_evidence) for a job that has ended;
+        `signal` and `live` for an attempt the scheduler ended.
 
     Raises:
         JobNotFound: if the SparkApplication does not exist.
@@ -772,6 +983,11 @@ def collect(app_name: str, signal: str | None = None) -> dict:
     if signal and state not in ENDED_STATES:
         live = live_signals(cr, pods, log_text)
         state, ended_at = "FAILED", ended_at or live["observed_at"]
+    # What the attempt wrote is read once it has ended without completing; a job that
+    # still runs can start its write after it was looked at.
+    writes = (write_signals(app_id, log_text)
+              if app_id and live is None and state in ENDED_STATES and state != "COMPLETED"
+              else None)
     ev = {
         "app_name": app_name,
         # The name is unique only inside one namespace and can be reused; the uid cannot.
@@ -806,6 +1022,8 @@ def collect(app_name: str, signal: str | None = None) -> dict:
         "log": parse_log(log_text),
         "history": hist,
     }
+    if writes:
+        ev["writes"] = writes
     if signal:
         ev["signal"] = signal
     if live:

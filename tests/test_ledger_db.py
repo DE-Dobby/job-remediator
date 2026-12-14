@@ -24,7 +24,8 @@ PARTITIONS = "conf.spark.sql.shuffle.partitions"
 SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
               "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
-              "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql")
+              "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
+              "09-ops-migrate-rerun-evidence.sql")
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
@@ -318,14 +319,15 @@ def test_a_decision_keeps_the_rerun_safety_it_saw_and_why_it_refused(conn, evide
     import psycopg2
     fid, ids, cls, sug = fail(conn, evidence, run_of())
     decide(conn, fid, cls, sug, action="escalate", reason="re-run refused: declared no",
-           rerun_safe="no", rerun_refused="declared_unsafe")
+           rerun_safe="no", rerun_refused="declared_unsafe", rerun_evidence="write_completed")
     other, *_ = fail(conn, evidence, run_of(key="r2"))
     decide(conn, other, cls, sug)                               # a caller that says nothing
-    assert q(conn, """SELECT d.action, d.rerun_safe, d.rerun_refused, f.decision_reason
+    assert q(conn, """SELECT d.action, d.rerun_safe, d.rerun_refused, d.rerun_evidence,
+                             f.decision_reason
                       FROM decision d JOIN failures f USING (failure_id)
                       ORDER BY d.decision_id""") == [
-        ("escalate", "no", "declared_unsafe", "re-run refused: declared no"),
-        ("adjust", None, None, "test adjust")]
+        ("escalate", "no", "declared_unsafe", "write_completed", "re-run refused: declared no"),
+        ("adjust", None, None, None, "test adjust")]
     assert settings(conn, ids) == {}
     third, *_ = fail(conn, evidence, run_of(key="r3"))
     with pytest.raises(psycopg2.errors.CheckViolation):

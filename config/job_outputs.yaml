@@ -10,7 +10,9 @@
 #   identifier    catalog.namespace.table, or the path
 #   write_mode    append | overwrite_partition | merge | unknown
 #   rerun_safe    yes | no | unknown        (quote them: YAML reads a bare yes as true)
-#   commit_check  how to tell whether a failed attempt already committed, or leave out
+#   commit_check  the name of a check that says whether a failed attempt committed to
+#                 this output, or leave out. Its command is REMEDIATOR_COMMIT_CHECK_<NAME>
+#                 in the environment of the process that judges (docs/rerun-safety.md)
 #
 # A job is re-run safe only if every output it has says "yes". A job that is not listed
 # is "unknown". Two jobs that list the same target are what groups their commit
@@ -18,7 +20,7 @@
 #
 # The rules read this before re-running a job (adjust, retry, retry_after):
 #   "yes"      re-run
-#   "no"       escalate instead, unless the failed attempt never started
+#   "no"       escalate instead, unless the failed attempt had not reached its write
 #              (docs/rerun-safety.md). Say "no" for a job that appends, or that commits
 #              more than once, so that running it twice would store rows twice.
 #   "unknown"  REMEDIATOR_RERUN_UNKNOWN: allow (default) re-runs, escalate does not

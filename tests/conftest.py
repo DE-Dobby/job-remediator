@@ -118,7 +118,7 @@ class FakeLedger:
         self.jobs, self.job_runs, self.attempts = {}, {}, {}
         self.failures, self.decisions, self.outcomes = [], [], {}
         self.overrides, self.candidates, self.judgments = [], [], []
-        self.outputs, self.incidents = {}, []
+        self.outputs, self.incidents, self.checks = {}, [], {}
         self.policy = {"policy_id": 1, "mode": "shadow", "t_reject": None, "t_accept": None}
         self.provenance = provenance or {}
         self.clock = 0
@@ -326,7 +326,7 @@ class FakeLedger:
                "candidate_id": d.get("candidate_id"), "suggestion_id": d.get("suggestion_id"),
                **{k: d.get(k) for k in ("action", "reason", "error_code", "failure_mode",
                                         "classifier_ver", "env", "rerun_safe",
-                                        "rerun_refused")}}
+                                        "rerun_refused", "rerun_evidence")}}
         self.decisions.append(row)
         self.outcomes[row["decision_id"]] = "not_run" if d["action"] == "escalate" else "pending"
         if d.get("override"):
@@ -346,9 +346,16 @@ class FakeLedger:
         return self.get_decision(conn, failure_id), True
 
     # --- declared outputs and incidents
-    def declare(self, run, dataset, rerun_safe="unknown"):
+    def declare(self, run, dataset, rerun_safe="unknown", commit_check=None):
         """Test helper: declare that the job of `run` writes `dataset`."""
-        self.outputs.setdefault(self.ensure_run(self, run).job_id, {})[dataset] = rerun_safe
+        job_id = self.ensure_run(self, run).job_id
+        self.outputs.setdefault(job_id, {})[dataset] = rerun_safe
+        self.checks[(job_id, dataset)] = commit_check
+
+    def job_outputs(self, conn, job_id, at):
+        return [{"kind": "iceberg_table", "identifier": d, "rerun_safe": safe,
+                 "commit_check": self.checks.get((job_id, d))}
+                for d, safe in sorted(self.outputs.get(job_id, {}).items())]
 
     def rerun_safety(self, conn, job_id, at):
         vals = list(self.outputs.get(job_id, {}).values())
@@ -453,6 +460,8 @@ class FixtureJobType:
     signals = staticmethod(SPARK.signals)
     ranges = staticmethod(SPARK.ranges)
     nothing_written = staticmethod(SPARK.nothing_written)
+    written = staticmethod(SPARK.written)
+    commit_facts = staticmethod(SPARK.commit_facts)
 
     def __init__(self, evidence, script, blocked=None, failed_at=None, mutate=None):
         self.evidence, self.script, self.submitted = evidence, script, {}

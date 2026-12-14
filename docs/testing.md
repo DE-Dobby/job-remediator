@@ -18,6 +18,7 @@ leaves.
 | fourteen, for the types detected by name | the collector's output over hand-written pod objects and driver-log text in the cited source's message format |
 | one, the commit-conflict writer | its log is the real driver log of the Docker run, the rest is hand-built |
 | four, jobs that hung (`hang_*.json`, `timeout_*.json`) | the collector's output over a hand-written SparkApplication, pods, driver log and REST answers (`tests/test_hang.py`) |
+| what a failed attempt wrote (`tests/test_write_evidence.py`) | hand-written History Server answers in the shape Spark 4.1.4 gave on the cluster |
 | thirteen Airflow task logs (`tests/fixtures/task_logs/`) | hand-written, with made-up tables, hosts and paths |
 
 Of the task logs, five are for Spark inside a task (two follow failures read in

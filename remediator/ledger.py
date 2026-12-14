@@ -651,8 +651,10 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
     Args:
         d: action, reason, decided_by, mode, policy_id, candidate_id, suggestion_id,
             error_code, failure_mode, classifier_ver; rerun_safe (the job's declared
-            re-run safety as the decision saw it) and rerun_refused (why a re-run was
-            refused for it: 'declared_unsafe', 'not_declared_safe', or None); `override` as (path, value) for an
+            re-run safety as the decision saw it), rerun_refused (why a re-run was
+            refused for it: 'declared_unsafe', 'not_declared_safe', or None) and
+            rerun_evidence (what the attempt showed that allowed or refused a re-run of
+            a job whose outputs are not safe); `override` as (path, value) for an
             adjust; delay_s; observe_window_s; env; `usage` as (state, duration_s,
             core_hours) of the failed attempt.
 
@@ -663,13 +665,14 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
         cur.execute("""
             INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
                                   reason, suggestion_id, error_code, failure_mode, classifier_ver,
-                                  rerun_safe, rerun_refused)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  rerun_safe, rerun_refused, rerun_evidence)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
                     (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
                      d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
                      d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
-                     d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused")))
+                     d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused"),
+                     d.get("rerun_evidence")))
         row = cur.fetchone()
         if row is None:
             conn.rollback()
@@ -732,6 +735,21 @@ def rerun_safety(conn, job_id: int, at) -> dict:
     conn.commit()
     safe = "no" if no else "yes" if n and yes == n else "unknown"
     return {"declared": n > 0, "rerun_safe": safe}
+
+
+def job_outputs(conn, job_id: int, at) -> list[dict]:
+    """Return a job's declared outputs as of `at`: [{kind, identifier, rerun_safe,
+    commit_check}], in a fixed order."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT ds.kind, ds.identifier, o.rerun_safe, o.commit_check
+                       FROM job_output o JOIN dataset ds USING (dataset_id)
+                       WHERE o.job_id = %s AND o.valid_from <= %s
+                         AND (o.valid_to IS NULL OR o.valid_to > %s)
+                       ORDER BY ds.kind, ds.identifier""", (job_id, at, at))
+        rows = [{"kind": k, "identifier": i, "rerun_safe": s, "commit_check": c}
+                for k, i, s, c in cur.fetchall()]
+    conn.commit()
+    return rows
 
 
 def sync_outputs(conn, declared: list[dict]) -> dict:

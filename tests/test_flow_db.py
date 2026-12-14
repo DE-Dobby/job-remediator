@@ -34,6 +34,7 @@ def db(monkeypatch, evidence):
         for f in ("01-ops-schema.sql", "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
                   "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
                   "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
+                  "09-ops-migrate-rerun-evidence.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -41,8 +42,8 @@ def db(monkeypatch, evidence):
     monkeypatch.setattr(ledger, "connect", lambda: opened.append(connect()) or opened[-1])
     log = []
 
-    def play(job, run_key, script, jev=None, failed_at=None, **identity):
-        jt = FixtureJobType(evidence, script, failed_at=failed_at)
+    def play(job, run_key, script, jev=None, failed_at=None, mutate=None, **identity):
+        jt = FixtureJobType(evidence, script, failed_at=failed_at, mutate=mutate)
         monkeypatch.setattr(jobtypes, "get", lambda name: jt)
         submitted, decision = [], None
         for attempt in sorted(script):
@@ -215,6 +216,52 @@ def test_a_job_declared_unsafe_is_not_rerun_unless_nothing_was_written(db):
     assert db["q"]("SELECT count(*) FROM job_overrides") == [(0,)]
     assert db["q"]("""SELECT kind, eligible, ineligible_reason LIKE 're-run refused%%'
                       FROM candidate WHERE failure_id = 1""") == [("retry", False, True)]
+
+
+
+def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monkeypatch):
+    """The outputs and their commit_check through the real tables, the evidence in
+    decision.rerun_evidence."""
+    from remediator import commit_check, config
+    assert ledger.sync_outputs(db["conn"], [
+        {"scheduler": "test", "workflow_id": "", "task_id": "appender", "job": "appender",
+         "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.events",
+                      "write_mode": "append", "rerun_safe": "no", "commit_check": "snapshot"},
+                     {"kind": "path", "identifier": "s3a://lake/audit/", "rerun_safe": "yes",
+                      "commit_check": "snapshot"}]}])["opened"] == 2
+    db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
+    job_id = db["q"]("SELECT job_id FROM job WHERE task_id = 'appender'")[0][0]
+    assert ledger.job_outputs(db["conn"], job_id, ledger.now(db["conn"])) == [
+        {"kind": "iceberg_table", "identifier": "lake.sales.events", "rerun_safe": "no",
+         "commit_check": "snapshot"},
+        {"kind": "path", "identifier": "s3a://lake/audit/", "rerun_safe": "yes",
+         "commit_check": "snapshot"}]
+
+    def wrote(state, code):
+        return lambda ev: ev.update(writes={"state": state, "code": code})
+    asked, answer = [], ["committed"]
+    monkeypatch.setattr(config, "commit_check_command", lambda name: "check {identifier}")
+    monkeypatch.setattr(commit_check.subprocess, "run", lambda argv, **kw: asked.append(argv[1])
+                        or commit_check.subprocess.CompletedProcess(argv, 0, answer[0], ""))
+    _, before = db["play"]("appender", "r1", {1: "udf_oom_killed"},
+                           mutate=wrote("none", "write_stage_not_started"))
+    _, after = db["play"]("appender", "r2", {1: "udf_oom_killed"},
+                          mutate=wrote("finished", "write_completed"))
+    assert (before.action, after.action, asked) == ("adjust", "escalate", [])
+    _, committed = db["play"]("appender", "r3", {1: "udf_oom_killed"},
+                              mutate=wrote("started", "write_stage_started"))
+    answer[0] = "not_committed"
+    _, clean = db["play"]("appender", "r4", {1: "udf_oom_killed"},
+                          mutate=wrote("started", "write_stage_started"))
+    assert (committed.action, clean.action) == ("escalate", "adjust")
+    assert asked == ["lake.sales.events", "lake.sales.events", "s3a://lake/audit/"]
+    assert db["q"]("""SELECT action, rerun_safe, rerun_refused, rerun_evidence
+                      FROM decision ORDER BY decision_id""") == [
+        ("adjust", "no", None, "write_stage_not_started"),
+        ("escalate", "no", "declared_unsafe", "write_completed"),
+        ("escalate", "no", "declared_unsafe", "committed"),
+        ("adjust", "no", None, "not_committed")]
+    assert db["q"]("SELECT count(*) FROM job_overrides") == [(2,)]
 
 
 def test_jev_failing_is_recorded_and_the_rule_stands(db):

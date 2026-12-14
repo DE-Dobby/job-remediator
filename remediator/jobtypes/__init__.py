@@ -86,6 +86,16 @@ class JobType(Protocol):
         started), or None if it may have. Asked before re-running a job whose outputs
         are not declared re-run safe. A job type that leaves it out never says so."""
 
+    def written(self, ev: dict, cls: dict) -> dict:
+        """Optional, instead of nothing_written(). Return {verdict, code, why}: verdict
+        'none' (the attempt wrote nothing), 'some' (it did) or 'maybe' (it may have:
+        also when the evidence is missing); a short code for the ledger and the
+        sentence behind it."""
+
+    def commit_facts(self, ev: dict) -> dict:
+        """Optional. Return what else identifies this attempt to an output's commit
+        check (commit_check.py), e.g. {'app_id': ...}."""
+
     def usage(self, ev: dict) -> tuple[float | None, float | None]:
         """Return (duration_s, core_hours) of the attempt."""
 

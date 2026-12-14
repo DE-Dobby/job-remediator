@@ -31,7 +31,7 @@ import dataclasses
 import datetime
 from typing import Callable
 
-from remediator import candidates, config, jev, jobtypes, ledger, rules, shadow
+from remediator import candidates, commit_check, config, jev, jobtypes, ledger, rules, shadow
 from remediator.errors import JobNotFound, NoRunIdentity
 
 
@@ -333,8 +333,8 @@ def _check_candidates(cands: list[dict], run, cls, sug, stop, cfg, prev, blocked
 
 
 def rerun_gate(safety: str, action: str, cls: dict, no_write: str | None,
-               unknown: str | None = None,
-               no_write_errors: tuple | None = None) -> tuple[str | None, str | None, str | None]:
+               unknown: str | None = None, no_write_errors: tuple | None = None,
+               seen: str | None = None) -> tuple[str | None, str | None, str | None]:
     """Decide whether the rule's re-run may go ahead given the job's declared outputs.
 
     Every action but 'escalate' runs the whole job again. After a partial write that is
@@ -345,9 +345,10 @@ def rerun_gate(safety: str, action: str, cls: dict, no_write: str | None,
         unknown  (an undeclared job included) REMEDIATOR_RERUN_UNKNOWN: 'allow' re-runs
                  as before, anything else is treated like 'no'
 
-    "Cannot have written anything" is the job type's nothing_written() (the driver pod
-    never started, the task body never ran), or an error type the owner listed in
-    REMEDIATOR_NO_WRITE_ERRORS.
+    "Cannot have written anything" is the job type's reading of the attempt (the driver
+    pod never started, the task body never ran, the job failed before its write stage),
+    or an error type the owner listed in REMEDIATOR_NO_WRITE_ERRORS. judge() also asks
+    the outputs themselves (commit_check.py) before it lets a refusal stand.
 
     Args:
         safety: ledger.rerun_safety()['rerun_safe'].
@@ -355,6 +356,7 @@ def rerun_gate(safety: str, action: str, cls: dict, no_write: str | None,
         cls: the classification.
         no_write: the job type's reason why nothing was written, or None.
         unknown, no_write_errors: the two settings; read from config when None.
+        seen: why a write cannot be ruled out, for the reason of a refusal.
 
     Returns:
         (why the re-run is refused, or None; a short code for that: 'declared_unsafe' or
@@ -370,14 +372,79 @@ def rerun_gate(safety: str, action: str, cls: dict, no_write: str | None,
         no_write = f"{code} is listed in REMEDIATOR_NO_WRITE_ERRORS"
     if no_write:
         return None, None, f"re-run safety is '{safety}', but {no_write}: nothing was written"
+    tail = f"{': ' + seen if seen else ''} (the rule's action was {action})"
     if safety == "no":
         return (f"re-run refused: an output of this job is declared rerun_safe=no and "
-                f"{code} may have left a partial write (the rule's action was {action})",
-                "declared_unsafe", None)
+                f"{code} may have left a partial write{tail}", "declared_unsafe", None)
     return (f"re-run refused: this job's outputs are not declared re-run safe "
             f"(rerun_safe={safety}, REMEDIATOR_RERUN_UNKNOWN={unknown}) and {code} may "
-            f"have left a partial write (the rule's action was {action})",
-            "not_declared_safe", None)
+            f"have left a partial write{tail}", "not_declared_safe", None)
+
+
+def _written(jt, ev: dict, cls: dict) -> dict:
+    """Ask the job type whether the attempt had reached its write: {verdict: 'none',
+    'some' or 'maybe'; code; why}. A job type that cannot say gives 'maybe'."""
+    ask = getattr(jt, "written", None)
+    if ask:
+        return ask(ev, cls)
+    ask = getattr(jt, "nothing_written", None)
+    why = ask(ev, cls) if ask else None
+    if why:
+        return {"verdict": "none", "code": "not_started", "why": why}
+    return {"verdict": "maybe", "code": "no_evidence", "why": None}
+
+
+def _committed(conn, jt, ev: dict, run: RunIdentity, job_id: int, as_of, log) -> tuple[str, str]:
+    """Ask the job's declared outputs whether this attempt committed (commit_check.py).
+    Outputs that cannot be read, or a check that breaks, give no answer."""
+    try:
+        outputs = ledger.job_outputs(conn, job_id, as_of)
+        facts = {"unit": ev.get("app_name"), "job": run.job, "run_key": run.run_key,
+                 "attempt": run.attempt, "started_at": ev.get("started_at"),
+                 "failed_at": ev.get("failed_at"),
+                 **(jt.commit_facts(ev) if hasattr(jt, "commit_facts") else {})}
+        return commit_check.ask_all(outputs, facts)
+    except Exception as exc:               # noqa: BLE001
+        log(f"commit check skipped - {type(exc).__name__}: {exc}")
+        try:
+            conn.rollback()
+        except Exception:                  # noqa: BLE001
+            pass
+        return commit_check.UNKNOWN, ""
+
+
+def _rerun_check(conn, jt, ev: dict, cls: dict, run: RunIdentity, job_id: int, safety: str,
+                 action: str, as_of, log) -> tuple[str | None, str | None, str | None, str | None]:
+    """Decide whether the rule's re-run may go ahead (rerun_gate), on what the failed
+    attempt shows.
+
+    The attempt itself is read first: it never started, or it failed before its write.
+    If that does not clear it, and it is not known to have written, the outputs are
+    asked whether it committed; every one has to say no. A job that was still running
+    when it was read is not asked: it can commit after the answer.
+
+    Returns:
+        (why the re-run is refused, or None; 'declared_unsafe' or 'not_declared_safe';
+        the note of a re-run that goes ahead although the outputs are not safe; the
+        evidence that allowed or refused it, for decision.rerun_evidence. All None when
+        the outputs are safe and nothing had to be asked).
+    """
+    w = _written(jt, ev, cls)
+    no_write = w["why"] if w["verdict"] == "none" else None
+    stop, refused, note = rerun_gate(safety, action, cls, no_write,
+                                     seen=None if no_write else w["why"])
+    if not stop:
+        return None, None, note, (w["code"] if no_write else "listed_error") if note else None
+    evidence = w["code"]
+    if w["verdict"] == "maybe" and w["code"] != "still_running":
+        answer, said = _committed(conn, jt, ev, run, job_id, as_of, log)
+        if answer == commit_check.NOT_COMMITTED:
+            return None, None, rerun_gate(safety, action, cls, said)[2], "not_committed"
+        if answer == commit_check.COMMITTED:
+            evidence = "committed"
+        if said and "no output" not in said:
+            stop = f"{stop}; {said}"
+    return stop, refused, None, evidence
 
 
 def _rerun_safety(conn, job_id: int, as_of, log) -> dict | None:
@@ -494,7 +561,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
 
     The rule's action is followed unless a stop condition turns it into 'escalate'. One
     of them is re-run safety: a job whose outputs are declared unsafe to write twice is
-    not re-run unless the attempt cannot have written anything (rerun_gate).
+    not re-run unless the attempt cannot have written anything (_rerun_check).
     Only 'adjust' writes an override. Judging the same failure twice returns the first
     decision and writes nothing.
 
@@ -563,11 +630,10 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         # Re-run safety: asked only when a re-run is what would happen next.
         rerun = _rerun_safety(conn, ids.job_id, as_of, log)
         safety = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
-        refused = note = None
+        refused = note = write_seen = None
         if not stop:
-            written = getattr(jt, "nothing_written", None)
-            stop, refused, note = rerun_gate(safety, sug["action"], cls,
-                                             written(ev, cls) if written else None)
+            stop, refused, note, write_seen = _rerun_check(
+                conn, jt, ev, cls, run, ids.job_id, safety, sug["action"], as_of, log)
         recurring = False
         if not stop and sug.get("action") in rules.AS_IS:
             stop = _recurring(conn, fid, cls, ev.get("resource"), as_of)
@@ -635,6 +701,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
             "classifier_ver": jt.classifier_version, "override": override,
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
+            "rerun_evidence": write_seen,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
             "env": config.ENV, "usage": (ev["state"], *jt.usage(ev))})
         if not made:                       # another call decided this failure first

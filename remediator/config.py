@@ -39,6 +39,13 @@ the value the local k3d stack uses.
     REMEDIATOR_NO_WRITE_ERRORS    error types, comma separated, that the owner states end
                               an attempt before anything is written; such a failure is
                               re-run even when the outputs are not re-run safe
+    REMEDIATOR_WRITE_EVIDENCE     'on' (default): a job that started is read for whether it
+                              had reached its write; anything else: only a job that
+                              never started counts as having written nothing
+    REMEDIATOR_HISTORY_WAIT_S     how long a failed job's event log is waited for in the
+                              History Server before what the job wrote counts as unknown
+    REMEDIATOR_COMMIT_CHECK_<NAME>    the command behind an output's commit_check
+                              `<name>` (docs/rerun-safety.md); _TIMEOUT_S for one run
     REMEDIATOR_POLICY         the Airflow cluster policy (adapters/airflow_policy.py):
                               'off' (default) attaches nothing, 'observe' records what
                               the rules would decide, 'act' follows it
@@ -126,6 +133,20 @@ HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
 RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "allow") or "allow").strip().lower()
 NO_WRITE_ERRORS = tuple(c.strip() for c in (get("REMEDIATOR_NO_WRITE_ERRORS", "") or "").split(",")
                         if c.strip())
+
+# What a failed attempt wrote is read from the History Server, which loads an event log
+# some seconds after the driver closed it (spark.history.fs.update.interval).
+# Only the exact word 'on' reads it, so a typo is the safe side. Turn it off for jobs
+# that write outside Spark's writers (docs/rerun-safety.md, Limits).
+WRITE_EVIDENCE = (get("REMEDIATOR_WRITE_EVIDENCE", "on") or "on").strip().lower()
+HISTORY_WAIT_S = float(get("REMEDIATOR_HISTORY_WAIT_S", "20"))
+COMMIT_CHECK_TIMEOUT_S = float(get("REMEDIATOR_COMMIT_CHECK_TIMEOUT_S", "60"))
+
+
+def commit_check_command(name: str) -> str | None:
+    """Return the command configured for the commit_check `name`, or None. It comes from
+    this process's settings, never from the ledger: REMEDIATOR_COMMIT_CHECK_<NAME>."""
+    return get(f"REMEDIATOR_COMMIT_CHECK_{name.upper()}") or None
 
 
 def _names(value: str | None) -> tuple[str, ...]:

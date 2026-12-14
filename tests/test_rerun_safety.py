@@ -27,6 +27,7 @@ def defaults(monkeypatch):
     """The shipped defaults, whatever this machine's environment or .env says."""
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "allow")
     monkeypatch.setattr(config, "NO_WRITE_ERRORS", ())
+    monkeypatch.setattr(config, "WRITE_EVIDENCE", "on")
 
 
 def declare(world, job, safe, dataset=ORDERS):
@@ -292,3 +293,183 @@ def test_observe_records_the_refusal_too(world, monkeypatch, evidence):
     row = last(world)
     assert (row["action"], row["mode"], row["rerun_refused"]) == (
         "escalate", "observe", "declared_unsafe")
+
+
+# ---------------------------------------------------------------- had it reached its write?
+
+def wrote(state, code):
+    """Put what the collector read about the attempt's writes into its evidence."""
+    return lambda ev: ev.update(writes={"state": state, "code": code})
+
+
+@pytest.fixture
+def checks(monkeypatch):
+    """Commit checks by name; each is a function of the argv that gives the answer."""
+    table, calls = {}, []
+    monkeypatch.setattr(config, "commit_check_command",
+                        lambda name: f"{name} {{identifier}} {{app_id}}" if name in table else None)
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return core.commit_check.subprocess.CompletedProcess(argv, 0, table[argv[0]] + "\n", "")
+    monkeypatch.setattr(core.commit_check.subprocess, "run", run)
+    return table, calls
+
+
+@pytest.mark.parametrize("code, why", [
+    ("write_stage_not_started", "the query that writes failed before its write stage started"),
+    ("no_write_query", "no query that writes was started")])
+def test_an_unsafe_job_that_failed_before_its_write_is_rerun(world, code, why):
+    """An OOM in the read stage: the rule's adjust goes ahead and the ledger says why."""
+    declare(world, "orders", "no")
+    _, submitted, d = world["play"]("orders", "r1", {1: "udf_oom_killed", 2: None},
+                                    mutate=wrote("none", code))
+    assert d is None and len(submitted) == 2 and submitted[1]         # re-run, adjusted
+    first = world["ledger"].decisions[0]
+    assert (first["action"], first["rerun_safe"], first["rerun_refused"],
+            first["rerun_evidence"]) == ("adjust", "no", None, code)
+    assert first["reason"] == (f"retrying with the adjustment (re-run safety is 'no', but "
+                               f"{why}: nothing was written)")
+    assert world["ledger"].candidates[0]["eligible"] is True
+
+
+@pytest.mark.parametrize("state, code, why", [
+    ("started", "write_stage_started", "the write stage of a query that writes had started"),
+    ("finished", "write_completed", "a query that writes completed"),
+    ("finished", "commit_logged", "the driver log shows a commit that finished"),
+    ("unknown", "event_log_incomplete", "the attempt's event log is not complete"),
+    ("unknown", "no_history", "the History Server has no record of what the attempt ran")])
+def test_an_unsafe_job_that_may_have_written_is_escalated_and_the_ledger_says_why(
+        world, state, code, why):
+    declare(world, "orders", "no")
+    _, submitted, d = world["play"]("orders", "r1", {1: "udf_oom_killed", 2: None},
+                                    mutate=wrote(state, code))
+    assert d.action == "escalate" and len(submitted) == 1
+    assert d.reason == ("re-run refused: an output of this job is declared rerun_safe=no and "
+                        f"python_mem may have left a partial write: {why} (the rule's action "
+                        "was adjust)")
+    assert (last(world)["rerun_refused"], last(world)["rerun_evidence"]) == ("declared_unsafe", code)
+
+
+def test_evidence_that_was_not_collected_refuses_as_before(world):
+    declare(world, "orders", "no")
+    _, _, d = world["play"]("orders", "r1", {1: "executor_evicted"})
+    assert d.action == "escalate" and "what the attempt ran was not collected" in d.reason
+    assert last(world)["rerun_evidence"] == "no_evidence"
+
+
+def test_the_evidence_is_not_asked_for_a_job_that_is_safe_or_undeclared(world):
+    declare(world, "orders", "yes")
+    world["play"]("orders", "r1", {1: "udf_oom_killed"}, mutate=wrote("finished", "write_completed"))
+    world["play"]("other", "r1", {1: "udf_oom_killed"}, mutate=wrote("finished", "write_completed"))
+    assert [(d["action"], d["rerun_evidence"]) for d in world["ledger"].decisions] == [
+        ("adjust", None), ("adjust", None)]
+
+
+def test_the_strict_setting_lets_an_undeclared_job_that_wrote_nothing_run(world, monkeypatch):
+    """Under REMEDIATOR_RERUN_UNKNOWN=escalate a job that writes nothing is re-run once
+    the attempt shows it."""
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
+    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"},
+                            mutate=wrote("none", "no_write_query"))
+    assert d.action == "adjust" and last(world)["rerun_evidence"] == "no_write_query"
+    _, _, d = world["play"]("skew_agg", "r2", {1: "skew_agg"},
+                            mutate=wrote("started", "write_stage_started"))
+    assert d.action == "escalate" and last(world)["rerun_refused"] == "not_declared_safe"
+
+
+def test_a_job_that_was_still_running_is_not_cleared_and_its_outputs_are_not_asked(world, checks):
+    table, calls = checks
+    table["snapshot"] = "not_committed"
+    world["ledger"].declare(RunIdentity("orders", "r1", 1, scheduler="test"), ORDERS, "no",
+                            commit_check="snapshot")
+    _, _, d = world["play"]("orders", "r1", {1: "hang_stuck_stage"}, signals={1: "timeout"})
+    assert d.action == "escalate" and "still running when it was read" in d.reason
+    assert last(world)["rerun_evidence"] == "still_running" and not calls
+
+
+# ---------------------------------------------------------------- asking the output
+
+def checked(world, check="snapshot", dataset=ORDERS, safe="no"):
+    world["ledger"].declare(RunIdentity("orders", "r1", 1, scheduler="test"), dataset, safe,
+                            commit_check=check)
+
+
+def test_an_output_that_says_the_attempt_did_not_commit_allows_the_rerun(world, checks):
+    table, calls = checks
+    table["snapshot"] = "not_committed"
+    checked(world)
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("started", "write_stage_started"))
+    assert d.action == "adjust"
+    assert d.reason == ("retrying with the adjustment (re-run safety is 'no', but the "
+                        "commit_check of every output (1) says this attempt did not commit: "
+                        "nothing was written)")
+    assert (last(world)["rerun_refused"], last(world)["rerun_evidence"]) == (None, "not_committed")
+    [argv] = calls                                  # asked once, about this attempt
+    assert argv[:2] == ["snapshot", ORDERS] and argv[2].startswith("spark-")
+
+
+def test_an_output_that_says_it_committed_refuses(world, checks):
+    table, _ = checks
+    table["snapshot"] = "committed"
+    checked(world)
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("unknown", "event_log_incomplete"))
+    assert d.action == "escalate"
+    assert d.reason.endswith("(the rule's action was adjust); the commit_check of an output "
+                             "(iceberg_table) says this attempt committed")
+    assert (last(world)["rerun_refused"], last(world)["rerun_evidence"]) == (
+        "declared_unsafe", "committed")
+
+
+def test_one_output_without_a_check_keeps_the_refusal(world, checks):
+    table, _ = checks
+    table["snapshot"] = "not_committed"
+    checked(world)
+    checked(world, check=None, dataset="lake.sales.audit")
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("started", "write_stage_started"))
+    assert d.action == "escalate" and "gave no answer: no commit_check is declared" in d.reason
+    assert last(world)["rerun_evidence"] == "write_stage_started"
+    assert ORDERS not in d.reason and "lake.sales.audit" not in d.reason
+
+
+def test_a_write_that_finished_is_not_asked_about(world, checks):
+    """The attempt is known to have written; a check that disagrees does not clear it."""
+    table, calls = checks
+    table["snapshot"] = "not_committed"
+    checked(world)
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("finished", "write_completed"))
+    assert d.action == "escalate" and not calls
+    assert last(world)["rerun_evidence"] == "write_completed"
+
+
+def test_an_attempt_that_wrote_nothing_needs_no_check(world, checks):
+    table, calls = checks
+    table["snapshot"] = "committed"
+    checked(world)
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("none", "write_stage_not_started"))
+    assert d.action == "adjust" and not calls
+
+
+def test_a_check_that_breaks_keeps_the_refusal(world, checks, monkeypatch):
+    checked(world)
+
+    def broken(conn, job_id, at):
+        raise RuntimeError("relation job_output does not exist")
+    monkeypatch.setattr(world["ledger"], "job_outputs", broken)
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("started", "write_stage_started"))
+    assert d.action == "escalate" and last(world)["rerun_evidence"] == "write_stage_started"
+    assert any("commit check skipped" in line for line in world["log"])
+
+
+def test_the_evidence_is_stored_as_its_code_when_a_model_scores_too(world):
+    from tests.conftest import FakeJev
+    declare(world, "orders", "no")
+    world["play"]("orders", "r1", {1: "udf_oom_killed"}, jev=FakeJev(),
+                  mutate=wrote("none", "no_write_query"))
+    assert last(world)["rerun_evidence"] == "no_write_query"

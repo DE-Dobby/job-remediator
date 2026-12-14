@@ -108,31 +108,59 @@ class SparkJobType:
                     f"({capacity_mb}MiB): the pod would stay Pending forever")
         return None
 
-    def nothing_written(self, ev: dict, cls: dict) -> str | None:
-        """Say why this attempt cannot have written anything, or None if it may have.
+    def written(self, ev: dict, cls: dict) -> dict:
+        """Say whether this attempt had reached its write, from the evidence only,
+        whatever the error type.
 
-        Only what the evidence shows, whatever the error type: the driver is where a
-        Spark job starts, so a driver that never ran wrote nothing.
+        The driver is where a Spark job starts, so a driver that never ran wrote nothing:
 
             task log    the task runner never started the task body
             Kubernetes  the driver pod is still Pending (image pull, unschedulable), or
                         no driver pod and no Spark application exist at all (the submit
                         was refused, e.g. by a quota)
 
-        A driver that ran, however briefly, gives None: a failed commit, a lost executor
-        or an exception says nothing about what was written before it.
+        A driver that ran is judged by what it ran (collector.write_evidence): no query
+        that writes was started, or each one failed before its write stage. Everything
+        else is "may have written": a write that started or finished, a job that was
+        still running when it was read, a task log (it does not show what ran), or
+        evidence that is missing.
+
+        Returns:
+            {verdict: 'none' (nothing was written), 'some' (a write finished) or 'maybe';
+            code: the short reason, stored as decision.rerun_evidence; why: the sentence}.
         """
+        def answer(verdict: str, code: str, why: str) -> dict:
+            return {"verdict": verdict, "code": code, "why": why}
+
         task = ev.get("task")
         if task is not None:
-            return "the task body never ran" if task.get("not_started") else None
+            if task.get("not_started"):
+                return answer("none", "not_started", "the task body never ran")
+            return answer("maybe", "no_evidence", "a task log does not show what the job wrote")
         driver = ev.get("driver")
-        if driver is None:
-            if not ev.get("spark_app_id") and not ev.get("executors"):
-                return "no driver pod was created"
-            return None                     # the pod may only be gone by now
-        if driver.get("phase") == "Pending" and driver.get("exit_code") is None:
-            return "the driver pod never started"
-        return None
+        if driver is None and not ev.get("spark_app_id") and not ev.get("executors"):
+            return answer("none", "not_started", "no driver pod was created")
+        if driver and driver.get("phase") == "Pending" and driver.get("exit_code") is None:
+            return answer("none", "not_started", "the driver pod never started")
+        if ev.get("live"):
+            return answer("maybe", "still_running", "the job was still running when it was read")
+        if config.WRITE_EVIDENCE != "on":
+            return answer("maybe", "evidence_off", "REMEDIATOR_WRITE_EVIDENCE is not 'on'")
+        writes = ev.get("writes")
+        if not writes or writes.get("code") not in collector.WRITE_WHY:
+            return answer("maybe", "no_evidence", "what the attempt ran was not collected")
+        verdict = {"none": "none", "finished": "some"}.get(writes.get("state"), "maybe")
+        return answer(verdict, writes["code"], collector.WRITE_WHY[writes["code"]])
+
+    def nothing_written(self, ev: dict, cls: dict) -> str | None:
+        """Say why this attempt cannot have written anything, or None if it may have
+        (written())."""
+        w = self.written(ev, cls)
+        return w["why"] if w["verdict"] == "none" else None
+
+    def commit_facts(self, ev: dict) -> dict:
+        """What identifies this attempt to an output's commit check."""
+        return {"app_id": ev.get("spark_app_id") or ""}
 
     def usage(self, ev: dict) -> tuple[float | None, float | None]:
         """core_hours is executor cores times instances times the run's duration."""
