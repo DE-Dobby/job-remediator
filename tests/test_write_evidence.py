@@ -180,7 +180,19 @@ def test_an_earlier_write_that_completed_decides():
 
 
 def test_a_command_that_completed_wrote():
-    assert state([query(0, ["CreateTable"], "COMPLETED")]) == ("finished", "write_completed")
+    assert state([query(0, ["DropTable"], "COMPLETED")]) == ("finished", "write_completed")
+    assert state([query(0, ["CreateTableAsSelect"], "COMPLETED")]) == (
+        "finished", "write_completed")
+
+
+@pytest.mark.parametrize("nodes", [["CreateNamespace"], ["CreateTable"],
+                                   ["Execute CreateDataSourceTableCommand"],
+                                   ["Execute CreateDatabaseCommand"]])
+def test_creating_a_namespace_or_an_empty_table_writes_no_rows(nodes):
+    """The commit-conflict writers start with CREATE NAMESPACE / TABLE IF NOT EXISTS; on
+    the cluster a writer that lost its first commit was taken as having written."""
+    executions = [query(0, nodes, "COMPLETED"), query(1, APPEND)]
+    assert state(executions) == ("none", "write_stage_not_started")
 
 
 def test_a_commit_the_log_shows_finished_decides_even_without_the_history_server():

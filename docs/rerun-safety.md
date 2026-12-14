@@ -44,7 +44,11 @@ the tasks of the query's last stage and the commit after it. That stage is the o
 the highest id among the query's jobs. If no task of it was launched, or if it is known
 to be an earlier stage (it wrote shuffle output, or adaptive execution submitted it),
 the write stage had not started. Every other command, an overwriting file write
-included (it deletes on the driver first), counts from the moment its query starts.
+included (it deletes on the driver first), counts from the moment its query starts,
+except those that change nothing (`SET`, a view, a cache) and those that only create a
+namespace or an empty table: they write no rows, and a re-run repeats them harmlessly
+(`IF NOT EXISTS`) or fails at them before writing. A table created with its rows
+(`CREATE TABLE ... AS SELECT`) is a write.
 "No write" is only said from an event log the driver closed, with every query on record.
 
 **3. Does the output say it committed?** If question 2 leaves it open, each declared

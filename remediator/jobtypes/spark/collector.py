@@ -100,7 +100,11 @@ LIVE_STAGES = 5          # active stages looked at in detail
 #                    the driver before that stage.
 #   V1_FILE_WRITE    a file write. The same holds in mode Append or ErrorIfExists only:
 #                    Overwrite deletes the old files on the driver before any stage runs.
-#   NO_WRITE_COMMANDS  commands that change no table and no path
+#   NO_WRITE_COMMANDS  commands that change no table and no path, and those that only
+#                    create a namespace or an empty table: they write no rows, and a
+#                    re-run repeats them harmlessly (IF NOT EXISTS) or fails at them
+#                    before it writes anything. A table created with its rows (CTAS) is
+#                    a write.
 # Any other command, and any node whose name starts like a write, is taken as writing
 # from the moment its query starts.
 STAGED_WRITES = ("AppendData", "OverwriteByExpression", "OverwritePartitionsDynamic",
@@ -109,7 +113,9 @@ V1_FILE_WRITE = "InsertIntoHadoopFsRelationCommand"
 V1_ARGS_RE = re.compile(r"^\(\d+\) Execute " + V1_FILE_WRITE + r"\b.*?^Arguments: ([^\n]*)",
                         re.M | re.S)
 NO_WRITE_COMMANDS = ("CreateViewCommand", "SetCommand", "ExplainCommand", "CacheTableCommand",
-                     "UncacheTableCommand", "SetCatalogAndNamespace")
+                     "UncacheTableCommand", "SetCatalogAndNamespace",
+                     "CreateNamespace", "CreateTable", "CreateDatabaseCommand",
+                     "CreateTableCommand", "CreateDataSourceTableCommand")
 NO_WRITE_NODES = ("WriteFiles", "AppendColumns", "AppendColumnsWithObject")
 WRITE_WORD_RE = re.compile(r"^(?:Atomic)?(?:Write|Insert|Append|Overwrite|Replace|Delete|Update|"
                            r"Merge|Create|Drop|Alter|Truncate|Save|Call|Rename|Load|Refresh|"
