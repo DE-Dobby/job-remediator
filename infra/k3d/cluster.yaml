@@ -1,5 +1,6 @@
 # k3d v5.9.0 / apiVersion k3d.io/v1alpha5
-# The Makefile mounts ./.data with -v so no absolute path is baked into this file.
+# The Makefile mounts the data directory (REMEDIATOR_DATA_DIR) with -v so no absolute
+# path is baked into this file.
 apiVersion: k3d.io/v1alpha5
 kind: Simple
 metadata:
@@ -26,6 +27,11 @@ options:
   k3d:
     wait: true
     timeout: "300s"
+  kubeconfig:
+    # The context k3d-spark-ar is added to the kubeconfig, but the current context is
+    # left alone: everything here names the context explicitly.
+    updateDefaultKubeconfig: true
+    switchCurrentContext: false
   k3s:
     extraArgs:
       # Spark jobs run on the agents only.

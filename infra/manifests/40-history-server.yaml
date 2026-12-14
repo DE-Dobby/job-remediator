@@ -1,5 +1,5 @@
 # Spark History Server, running the Spark image with the two s3a jars mounted by
-# hostPath (./.data/jars on the host -> /var/lib/rancher/k3s/storage/jars on the nodes).
+# hostPath (<data directory>/jars on the host -> /var/lib/rancher/k3s/storage/jars on the nodes).
 # Credentials go through AWS_* environment variables; passing them as -D arguments
 # would expose them in the process list.
 apiVersion: apps/v1

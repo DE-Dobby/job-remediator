@@ -4,7 +4,7 @@
 # The Iceberg runtime is for the commit-conflict jobs (faults/jobs/iceberg_commit_conflict.py),
 # the only ones with a load target; every other job's sink is noop.
 # The AWS SDK v2 bundle (612 MB) is left out too, because it would be copied to every
-# node; it is mounted by hostPath from ./.data/jars instead.
+# node; it is mounted by hostPath from the data directory's jars/ instead.
 # hadoop-aws is needed for the event log's s3a (and Iceberg's files), postgresql for the
 # JDBC source reads (and Iceberg's JDBC catalog).
 # Pinned versions and their reasons are in the README.

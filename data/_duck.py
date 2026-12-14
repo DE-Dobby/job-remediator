@@ -7,7 +7,10 @@ import pathlib
 import duckdb
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DB_DIR = ROOT / ".data" / "duckdb"
+# The cluster's data directory (the Makefile exports it): the generators' DuckDB files
+# are kept next to the volumes they fill.
+DB_DIR = pathlib.Path(os.environ.get("REMEDIATOR_DATA_DIR")
+                      or pathlib.Path.home() / ".local/share/job-remediator/k3d-data") / "duckdb"
 
 # Addresses as seen from the host (the k3d load balancer forwards the NodePorts)
 MINIO_ENDPOINT = os.environ.get("MINIO_ENDPOINT", "localhost:9000")
@@ -32,7 +35,7 @@ def connect(db_name: str) -> duckdb.DuckDBPyConnection:
     """Return a connection with the extensions loaded and MinIO credentials set.
 
     Args:
-        db_name: database file name under ./.data/duckdb.
+        db_name: database file name under DB_DIR.
     """
     load_env()
     DB_DIR.mkdir(parents=True, exist_ok=True)

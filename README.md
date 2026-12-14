@@ -109,6 +109,10 @@ Trigger one of the failure-reproduction DAGs, then look at what was decided:
 make failures
 ```
 
+The cluster keeps its data (Postgres with the ledger, MinIO, jars) outside the checkout,
+in `~/.local/share/job-remediator/k3d-data`; `REMEDIATOR_DATA_DIR` moves it, and
+`make down` leaves it in place.
+
 `make help` lists every target and `make test` runs the tests (no cluster needed). Full
 Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). The other
 reproduction jobs, including the commit conflict and the hangs:

@@ -1,10 +1,17 @@
 SHELL := /bin/bash
 CLUSTER := spark-ar
 CTX := k3d-$(CLUSTER)
-DATA := $(CURDIR)/.data
+# Where the cluster keeps its state on the host: the volumes of Postgres (the ledger and
+# the source data) and MinIO, and the downloaded jars. It is outside the checkout on
+# purpose: a checkout can be a temporary worktree, and when that was removed the
+# cluster's data went with it. The directory is mounted when the cluster is created; to
+# move it, `make down`, move the directory, and `make up REMEDIATOR_DATA_DIR=<new>`.
+DATA := $(or $(REMEDIATOR_DATA_DIR),$(HOME)/.local/share/job-remediator/k3d-data)
+export REMEDIATOR_DATA_DIR := $(DATA)
 KUBECTL := kubectl --context $(CTX)
+STORAGE_MOUNT := /var/lib/rancher/k3s/storage
 
-# Jars for s3a, absent from the apache/spark image. Kept in ./.data/jars and shared by all nodes.
+# Jars for s3a, absent from the apache/spark image. Kept in $(DATA)/jars and shared by all nodes.
 HADOOP_AWS_URL := https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.4.2/hadoop-aws-3.4.2.jar
 AWS_BUNDLE_URL := https://repo1.maven.org/maven2/software/amazon/awssdk/bundle/2.29.52/bundle-2.29.52.jar
 
@@ -25,10 +32,18 @@ jars: ## download the s3a jars (skipped if present)
 	done
 	@ls -lh $(DATA)/jars
 
-cluster: ## create the k3d cluster (1 server + 2 agents, 3.5GiB each)
-	@k3d cluster list $(CLUSTER) >/dev/null 2>&1 \
-	  && echo "cluster $(CLUSTER) already exists" \
-	  || k3d cluster create --config infra/k3d/cluster.yaml -v "$(DATA):/var/lib/rancher/k3s/storage@all"
+cluster: ## create the k3d cluster (1 server + 2 agents, 3.5GiB each); its data is in REMEDIATOR_DATA_DIR
+	@mkdir -p "$(DATA)"
+	@if k3d cluster list $(CLUSTER) >/dev/null 2>&1; then \
+	  src=$$(docker inspect k3d-$(CLUSTER)-server-0 --format \
+	    '{{range .Mounts}}{{if eq .Destination "$(STORAGE_MOUNT)"}}{{.Source}}{{end}}{{end}}' 2>/dev/null); \
+	  echo "cluster $(CLUSTER) already exists; its data is in $$src"; \
+	  [ "$$src" = "$(DATA)" ] || { echo "that is not $(DATA): run make with REMEDIATOR_DATA_DIR=$$src," \
+	    "or make down and make up to start with an empty $(DATA)"; exit 1; }; \
+	  [ -d "$$src" ] || { echo "$$src is gone: the cluster's data is lost. make down, then make up"; exit 1; }; \
+	else \
+	  k3d cluster create --config infra/k3d/cluster.yaml -v "$(DATA):$(STORAGE_MOUNT)@all"; \
+	fi
 
 secrets: ## create the k8s secrets from .env
 	@test -f .env || { echo ".env is missing. cp .env.example .env"; exit 1; }
@@ -153,5 +168,5 @@ status: ## cluster and service status (finished Spark job pods excluded)
 	@$(KUBECTL) get nodes
 	@$(KUBECTL) get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed
 
-down: ## delete the cluster (./.data is kept)
+down: ## delete the cluster (its data directory, REMEDIATOR_DATA_DIR, is kept)
 	k3d cluster delete $(CLUSTER)
