@@ -163,7 +163,7 @@ Next:
       task (an SLA or deadline alert); a lever for a stuck task (speculation) where the
       output allows it; a job left running by a worker that died
 - [ ] Re-run safety: ship a `commit_check` for Iceberg tables and run it against a real
-      table; let a job declare that it writes outside Spark
+      table
 - [ ] Graph: run against the live Jev API, collect outcomes and human labels, set
       thresholds from them and open `suggest` mode for one error type. Later: lineage
       read from the jobs, upstream and infrastructure incidents, `auto` mode

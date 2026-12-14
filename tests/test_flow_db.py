@@ -228,14 +228,17 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
          "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.events",
                       "write_mode": "append", "rerun_safe": "no", "commit_check": "snapshot"},
                      {"kind": "path", "identifier": "s3a://lake/audit/", "rerun_safe": "yes",
-                      "commit_check": "snapshot"}]}])["opened"] == 2
+                      "commit_check": "snapshot"}]},
+        {"scheduler": "test", "workflow_id": "", "task_id": "loader", "job": "loader",
+         "outputs": [{"kind": "jdbc_table", "identifier": "crm.contacts", "rerun_safe": "no",
+                      "write_evidence": "off"}]}])["opened"] == 3
     db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
     job_id = db["q"]("SELECT job_id FROM job WHERE task_id = 'appender'")[0][0]
     assert ledger.job_outputs(db["conn"], job_id, ledger.now(db["conn"])) == [
         {"kind": "iceberg_table", "identifier": "lake.sales.events", "rerun_safe": "no",
-         "commit_check": "snapshot"},
+         "commit_check": "snapshot", "write_evidence": "on"},
         {"kind": "path", "identifier": "s3a://lake/audit/", "rerun_safe": "yes",
-         "commit_check": "snapshot"}]
+         "commit_check": "snapshot", "write_evidence": "on"}]
 
     def wrote(state, code):
         return lambda ev: ev.update(writes={"state": state, "code": code})
@@ -255,13 +258,23 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
                           mutate=wrote("started", "write_stage_started"))
     assert (committed.action, clean.action) == ("escalate", "adjust")
     assert asked == ["lake.sales.events", "lake.sales.events", "s3a://lake/audit/"]
+    # A job that writes outside Spark: what Spark ran does not clear it.
+    _, outside = db["play"]("loader", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("none", "no_write_query"))
+    assert outside.action == "escalate"
     assert db["q"]("""SELECT action, rerun_safe, rerun_refused, rerun_evidence
                       FROM decision ORDER BY decision_id""") == [
         ("adjust", "no", None, "write_stage_not_started"),
         ("escalate", "no", "declared_unsafe", "write_completed"),
         ("escalate", "no", "declared_unsafe", "committed"),
-        ("adjust", "no", None, "not_committed")]
+        ("adjust", "no", None, "not_committed"),
+        ("escalate", "no", "declared_unsafe", "evidence_off")]
     assert db["q"]("SELECT count(*) FROM job_overrides") == [(2,)]
+    # Turning it back on closes the declaration and opens a new one.
+    assert ledger.sync_outputs(db["conn"], [
+        {"scheduler": "test", "workflow_id": "", "task_id": "loader", "job": "loader",
+         "outputs": [{"kind": "jdbc_table", "identifier": "crm.contacts",
+                      "rerun_safe": "no"}]}]) == {"opened": 1, "closed": 3, "kept": 0}
 
 
 def test_jev_failing_is_recorded_and_the_rule_stands(db):

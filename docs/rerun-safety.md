@@ -83,6 +83,28 @@ jobs' writes are not visible to Spark at all,
 `REMEDIATOR_NO_WRITE_ERRORS=commit_conflict` (comma separated, empty by default) still
 takes the listed error types as write-free for every job.
 
+## A job that writes outside Spark
+
+Question 2 sees only writes made through Spark's own writers. A job that writes with
+its own client (a database driver or an HTTP call inside a UDF or `foreachPartition`, an
+upload from the driver) leaves nothing in the plan, so it is read as **having written
+nothing** and, declared `no`, would be re-run after it had already written. Say so on
+the job's output:
+
+```yaml
+outputs:
+  - kind: jdbc_table
+    identifier: crm.contacts
+    rerun_safe: "no"
+    write_evidence: "off"     # default "on"
+```
+
+Load it with `make outputs`. One output with `write_evidence: "off"` turns question 2
+off for that job (`rerun_evidence = evidence_off`): it is re-run only if the attempt
+never started, or if its `commit_check` says it did not commit. To turn it off for
+every job, set `REMEDIATOR_WRITE_EVIDENCE=off` (default `on`) in the environment of
+the process that judges, or in `.env`.
+
 ## What is stored
 
 Every decision stores the safety it saw (`decision.rerun_safe`). When the outputs were
@@ -94,7 +116,7 @@ names the action the rule wanted, and its candidate is kept, marked not eligible
 allowed one has the sentence in its reason (`... but <what was seen>: nothing was
 written`). `make failures` shows the safety next to each failure and lists both kinds in
 a second table. An existing ledger needs `make ops-db` once more (migration 08 adds the
-first two columns, 09 the third).
+first two columns, 09 the third and `job_output.write_evidence`).
 
 ## Why `unknown` defaults to `allow`
 
@@ -136,13 +158,10 @@ the Airflow path with this change. Unit tests cover them with hand-written REST 
   `rerun_safe: "no"`; a job that is not listed is re-run as before unless
   `REMEDIATOR_RERUN_UNKNOWN=escalate`. The declaration is written by hand and nothing
   checks it against what the job does.
-- Only a write through Spark's own writers is seen. A UDF, a `mapPartitions` function or
-  driver code that writes with its own client (a JDBC insert, an HTTP call, a file
-  upload) leaves nothing in the plan: such a job is read as having written nothing.
-  Declared `no`, it is still re-run after an early failure. If you have such jobs, set
-  `REMEDIATOR_WRITE_EVIDENCE=off`: question 2 is then skipped for every job
-  (`evidence_off`) and only an attempt that never started is cleared. It cannot be set
-  per job yet.
+- Only a write through Spark's own writers is seen. A job that writes any other way has
+  to be declared `write_evidence: "off"` ([above](#a-job-that-writes-outside-spark));
+  nothing detects it. A job that is not declared and writes that way is read as having
+  written nothing.
 - Which stage is the write stage is told from stage ids, shuffle output and the stage
   names of Spark 4.1.4 with adaptive execution, as seen on one cluster. A writer whose
   executors do something to the target before its last stage (none of Spark's or

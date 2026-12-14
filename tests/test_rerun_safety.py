@@ -464,7 +464,7 @@ def test_a_check_that_breaks_keeps_the_refusal(world, checks, monkeypatch):
     _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
                             mutate=wrote("started", "write_stage_started"))
     assert d.action == "escalate" and last(world)["rerun_evidence"] == "write_stage_started"
-    assert any("commit check skipped" in line for line in world["log"])
+    assert any("could not read the job's outputs" in line for line in world["log"])
 
 
 def test_the_evidence_is_stored_as_its_code_when_a_model_scores_too(world):
@@ -473,3 +473,64 @@ def test_the_evidence_is_stored_as_its_code_when_a_model_scores_too(world):
     world["play"]("orders", "r1", {1: "udf_oom_killed"}, jev=FakeJev(),
                   mutate=wrote("none", "no_write_query"))
     assert last(world)["rerun_evidence"] == "no_write_query"
+
+
+# ---------------------------------------------------------------- a job that writes outside Spark
+
+def outside(world, dataset=ORDERS, **more):
+    world["ledger"].declare(RunIdentity("orders", "r1", 1, scheduler="test"), dataset, "no",
+                            write_evidence="off", **more)
+
+
+def test_a_job_that_writes_outside_spark_is_not_cleared_by_what_spark_ran(world):
+    """Its own client in a UDF: the attempt's record shows no write although it wrote."""
+    outside(world)
+    _, submitted, d = world["play"]("orders", "r1", {1: "udf_oom_killed", 2: None},
+                                    mutate=wrote("none", "no_write_query"))
+    assert d.action == "escalate" and len(submitted) == 1
+    assert "an output of this job declares write_evidence off" in d.reason
+    assert (last(world)["rerun_refused"], last(world)["rerun_evidence"]) == (
+        "declared_unsafe", "evidence_off")
+
+
+def test_one_such_output_among_others_decides_for_the_job(world):
+    declare(world, "orders", "no")
+    outside(world, dataset="lake.sales.audit")
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("none", "write_stage_not_started"))
+    assert d.action == "escalate" and last(world)["rerun_evidence"] == "evidence_off"
+
+
+def test_the_switch_is_per_job(world):
+    outside(world)
+    world["ledger"].declare(RunIdentity("other", "r1", 1, scheduler="test"), "lake.b.t", "no")
+    _, _, d = world["play"]("other", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("none", "no_write_query"))
+    assert d.action == "adjust" and last(world)["rerun_evidence"] == "no_write_query"
+
+
+def test_such_a_job_is_still_rerun_when_the_attempt_never_started(world):
+    outside(world)
+    _, _, d = world["play"]("orders", "r1", {1: "quota_exceeded"})
+    assert d.action == "retry_after" and last(world)["rerun_evidence"] == "not_started"
+
+
+def test_such_a_job_can_still_be_cleared_by_its_commit_check(world, checks):
+    table, _ = checks
+    table["rows_of_run"] = "not_committed"
+    outside(world, commit_check="rows_of_run")
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("none", "no_write_query"))
+    assert d.action == "adjust" and last(world)["rerun_evidence"] == "not_committed"
+
+
+def test_outputs_that_cannot_be_read_do_not_clear_a_job(world, monkeypatch):
+    """Whether the job writes outside Spark is then not known."""
+    declare(world, "orders", "no")
+
+    def broken(conn, job_id, at):
+        raise RuntimeError("relation job_output does not exist")
+    monkeypatch.setattr(world["ledger"], "job_outputs", broken)
+    _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
+                            mutate=wrote("none", "no_write_query"))
+    assert d.action == "escalate" and "the job's outputs could not be read" in d.reason

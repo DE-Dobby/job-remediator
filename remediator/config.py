@@ -41,7 +41,8 @@ the value the local k3d stack uses.
                               re-run even when the outputs are not re-run safe
     REMEDIATOR_WRITE_EVIDENCE     'on' (default): a job that started is read for whether it
                               had reached its write; anything else: only a job that
-                              never started counts as having written nothing
+                              never started counts as having written nothing. Per job:
+                              `write_evidence: "off"` on an output (config/job_outputs.yaml)
     REMEDIATOR_HISTORY_WAIT_S     how long a failed job's event log is waited for in the
                               History Server before what the job wrote counts as unknown
     REMEDIATOR_COMMIT_CHECK_<NAME>    the command behind an output's commit_check

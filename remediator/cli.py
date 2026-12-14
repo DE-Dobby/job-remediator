@@ -146,6 +146,10 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
                 raise ValueError(f"{where}: write_mode must be one of {', '.join(modes)}")
             if o.get("rerun_safe", "unknown") not in ("yes", "no", "unknown"):
                 raise ValueError(f"{where}: rerun_safe must be yes, no or unknown")
+            if isinstance(o.get("write_evidence"), bool):       # a bare on/off, likewise
+                o["write_evidence"] = "on" if o["write_evidence"] else "off"
+            if o.get("write_evidence", "on") not in ("on", "off"):
+                raise ValueError(f"{where}: write_evidence must be on or off")
     return jobs
 
 

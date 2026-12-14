@@ -394,11 +394,26 @@ def _written(jt, ev: dict, cls: dict) -> dict:
     return {"verdict": "maybe", "code": "no_evidence", "why": None}
 
 
-def _committed(conn, jt, ev: dict, run: RunIdentity, job_id: int, as_of, log) -> tuple[str, str]:
-    """Ask the job's declared outputs whether this attempt committed (commit_check.py).
-    Outputs that cannot be read, or a check that breaks, give no answer."""
+def _outputs(conn, job_id: int, as_of, log) -> list[dict] | None:
+    """Read the job's declared outputs, or None if they cannot be read."""
     try:
-        outputs = ledger.job_outputs(conn, job_id, as_of)
+        return ledger.job_outputs(conn, job_id, as_of)
+    except Exception as exc:               # noqa: BLE001
+        log(f"could not read the job's outputs - {type(exc).__name__}: {exc}")
+        try:
+            conn.rollback()
+        except Exception:                  # noqa: BLE001
+            pass
+        return None
+
+
+def _committed(jt, ev: dict, run: RunIdentity, outputs: list[dict] | None,
+               log) -> tuple[str, str]:
+    """Ask the job's declared outputs whether this attempt committed (commit_check.py).
+    Outputs that could not be read, or a check that breaks, give no answer."""
+    if outputs is None:
+        return commit_check.UNKNOWN, ""
+    try:
         facts = {"unit": ev.get("app_name"), "job": run.job, "run_key": run.run_key,
                  "attempt": run.attempt, "started_at": ev.get("started_at"),
                  "failed_at": ev.get("failed_at"),
@@ -406,10 +421,6 @@ def _committed(conn, jt, ev: dict, run: RunIdentity, job_id: int, as_of, log) ->
         return commit_check.ask_all(outputs, facts)
     except Exception as exc:               # noqa: BLE001
         log(f"commit check skipped - {type(exc).__name__}: {exc}")
-        try:
-            conn.rollback()
-        except Exception:                  # noqa: BLE001
-            pass
         return commit_check.UNKNOWN, ""
 
 
@@ -423,6 +434,10 @@ def _rerun_check(conn, jt, ev: dict, cls: dict, run: RunIdentity, job_id: int, s
     asked whether it committed; every one has to say no. A job that was still running
     when it was read is not asked: it can commit after the answer.
 
+    An output declared `write_evidence: off` says the job writes where the attempt's
+    record does not show it. Such a job is cleared only if the attempt never started,
+    or by its commit checks; so is a job whose outputs cannot be read.
+
     Returns:
         (why the re-run is refused, or None; 'declared_unsafe' or 'not_declared_safe';
         the note of a re-run that goes ahead although the outputs are not safe; the
@@ -430,6 +445,15 @@ def _rerun_check(conn, jt, ev: dict, cls: dict, run: RunIdentity, job_id: int, s
         the outputs are safe and nothing had to be asked).
     """
     w = _written(jt, ev, cls)
+    outputs: list[dict] | None = []
+    if safety != "yes" and not (w["verdict"] == "none" and w["code"] == "not_started"):
+        outputs = _outputs(conn, job_id, as_of, log)
+        if w["verdict"] == "none" and (
+                outputs is None or any(o.get("write_evidence") == "off" for o in outputs)):
+            w = {"verdict": "maybe", "code": "evidence_off",
+                 "why": ("the job's outputs could not be read" if outputs is None else
+                         "an output of this job declares write_evidence off: what it "
+                         "writes is not in the attempt's record")}
     no_write = w["why"] if w["verdict"] == "none" else None
     stop, refused, note = rerun_gate(safety, action, cls, no_write,
                                      seen=None if no_write else w["why"])
@@ -437,7 +461,7 @@ def _rerun_check(conn, jt, ev: dict, cls: dict, run: RunIdentity, job_id: int, s
         return None, None, note, (w["code"] if no_write else "listed_error") if note else None
     evidence = w["code"]
     if w["verdict"] == "maybe" and w["code"] != "still_running":
-        answer, said = _committed(conn, jt, ev, run, job_id, as_of, log)
+        answer, said = _committed(jt, ev, run, outputs, log)
         if answer == commit_check.NOT_COMMITTED:
             return None, None, rerun_gate(safety, action, cls, said)[2], "not_committed"
         if answer == commit_check.COMMITTED:

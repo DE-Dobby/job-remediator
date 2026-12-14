@@ -346,15 +346,17 @@ class FakeLedger:
         return self.get_decision(conn, failure_id), True
 
     # --- declared outputs and incidents
-    def declare(self, run, dataset, rerun_safe="unknown", commit_check=None):
+    def declare(self, run, dataset, rerun_safe="unknown", commit_check=None,
+                write_evidence="on"):
         """Test helper: declare that the job of `run` writes `dataset`."""
         job_id = self.ensure_run(self, run).job_id
         self.outputs.setdefault(job_id, {})[dataset] = rerun_safe
-        self.checks[(job_id, dataset)] = commit_check
+        self.checks[(job_id, dataset)] = (commit_check, write_evidence)
 
     def job_outputs(self, conn, job_id, at):
         return [{"kind": "iceberg_table", "identifier": d, "rerun_safe": safe,
-                 "commit_check": self.checks.get((job_id, d))}
+                 "commit_check": self.checks.get((job_id, d), (None, "on"))[0],
+                 "write_evidence": self.checks.get((job_id, d), (None, "on"))[1]}
                 for d, safe in sorted(self.outputs.get(job_id, {}).items())]
 
     def rerun_safety(self, conn, job_id, at):

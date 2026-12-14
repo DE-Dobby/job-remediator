@@ -156,3 +156,16 @@ def test_a_wrong_declaration_is_refused_by_name(tmp_path, text, needle):
     f.write_text(text)
     with pytest.raises(ValueError, match=needle):
         cli.load_outputs(f)
+
+
+def test_write_evidence_is_read_per_output_and_a_bare_off_is_not_lost(tmp_path):
+    """YAML reads a bare off as false, like a bare no."""
+    f = tmp_path / "o.yaml"
+    out = "      - {kind: jdbc_table, identifier: db.t, rerun_safe: 'no', write_evidence: %s}\n"
+    head = "jobs:\n  - scheduler: s\n    task_id: t\n    outputs:\n"
+    for written, read in (("off", "off"), ("'off'", "off"), ("on", "on")):
+        f.write_text(head + out % written)
+        assert cli.load_outputs(f)[0]["outputs"][0]["write_evidence"] == read
+    f.write_text(head + out % "never")
+    with pytest.raises(ValueError, match="write_evidence must be on or off"):
+        cli.load_outputs(f)

@@ -13,6 +13,9 @@
 #   commit_check  the name of a check that says whether a failed attempt committed to
 #                 this output, or leave out. Its command is REMEDIATOR_COMMIT_CHECK_<NAME>
 #                 in the environment of the process that judges (docs/rerun-safety.md)
+#   write_evidence  "on" (default) | "off". Say "off" for a job that writes outside
+#                 Spark's writers (its own client in a UDF, a database driver, an API):
+#                 what Spark ran then does not show whether it wrote
 #
 # A job is re-run safe only if every output it has says "yes". A job that is not listed
 # is "unknown". Two jobs that list the same target are what groups their commit

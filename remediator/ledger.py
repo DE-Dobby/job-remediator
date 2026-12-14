@@ -739,15 +739,16 @@ def rerun_safety(conn, job_id: int, at) -> dict:
 
 def job_outputs(conn, job_id: int, at) -> list[dict]:
     """Return a job's declared outputs as of `at`: [{kind, identifier, rerun_safe,
-    commit_check}], in a fixed order."""
+    commit_check, write_evidence}], in a fixed order."""
     with conn.cursor() as cur:
-        cur.execute("""SELECT ds.kind, ds.identifier, o.rerun_safe, o.commit_check
+        cur.execute("""SELECT ds.kind, ds.identifier, o.rerun_safe, o.commit_check,
+                              o.write_evidence
                        FROM job_output o JOIN dataset ds USING (dataset_id)
                        WHERE o.job_id = %s AND o.valid_from <= %s
                          AND (o.valid_to IS NULL OR o.valid_to > %s)
                        ORDER BY ds.kind, ds.identifier""", (job_id, at, at))
-        rows = [{"kind": k, "identifier": i, "rerun_safe": s, "commit_check": c}
-                for k, i, s, c in cur.fetchall()]
+        rows = [{"kind": k, "identifier": i, "rerun_safe": s, "commit_check": c,
+                 "write_evidence": w} for k, i, s, c, w in cur.fetchall()]
     conn.commit()
     return rows
 
@@ -761,7 +762,8 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
 
     Args:
         declared: one dict per job: scheduler, workflow_id, task_id, job (the label), and
-            outputs: [{kind, identifier, write_mode, rerun_safe, commit_check}].
+            outputs: [{kind, identifier, write_mode, rerun_safe, commit_check,
+            write_evidence}].
 
     Returns:
         {"opened": n, "closed": n, "kept": n}
@@ -779,8 +781,9 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
                                RETURNING dataset_id""", (o["kind"], o["identifier"]))
                 want[(job_id, cur.fetchone()[0])] = (
                     o.get("write_mode") or "unknown", o.get("rerun_safe") or "unknown",
-                    o.get("commit_check"))
-        cur.execute("""SELECT job_id, dataset_id, valid_from, write_mode, rerun_safe, commit_check
+                    o.get("commit_check"), o.get("write_evidence") or "on")
+        cur.execute("""SELECT job_id, dataset_id, valid_from, write_mode, rerun_safe, commit_check,
+                              write_evidence
                        FROM job_output WHERE source = 'declared' AND valid_to IS NULL""")
         for job_id, dataset_id, valid_from, *props in cur.fetchall():
             if want.get((job_id, dataset_id)) == tuple(props):
@@ -791,11 +794,12 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
                            WHERE job_id = %s AND dataset_id = %s AND source = 'declared'
                              AND valid_from = %s""", (job_id, dataset_id, valid_from))
             stats["closed"] += 1
-        for (job_id, dataset_id), (mode, safe, check) in want.items():
+        for (job_id, dataset_id), (mode, safe, check, evidence) in want.items():
             cur.execute("""INSERT INTO job_output (job_id, dataset_id, valid_from, source,
-                                                   write_mode, rerun_safe, commit_check)
-                           VALUES (%s,%s, now(), 'declared', %s,%s,%s)""",
-                        (job_id, dataset_id, mode, safe, check))
+                                                   write_mode, rerun_safe, commit_check,
+                                                   write_evidence)
+                           VALUES (%s,%s, now(), 'declared', %s,%s,%s,%s)""",
+                        (job_id, dataset_id, mode, safe, check, evidence))
             stats["opened"] += 1
     conn.commit()
     return stats
