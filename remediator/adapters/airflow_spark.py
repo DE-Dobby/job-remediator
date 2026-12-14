@@ -75,7 +75,7 @@ class RemediatedSparkJob(SparkKubernetesOperator):
         After a timeout the job is the only evidence of why it hung, and the retry
         policy has not seen it yet. It is left running here and stopped by the policy
         once the failure is stored. If the policy never runs (the worker dies first),
-        the job stays; see the README's limitations.
+        the job stays; see docs/hangs.md, Limits.
         """
         if self._timed_out:
             self.log.info("execution_timeout passed: leaving %s for the retry policy to "

@@ -1,0 +1,103 @@
+# Limitations
+
+Limits of one feature are listed with it:
+[re-run safety](rerun-safety.md#limits), [hangs](hangs.md#limits),
+[Airflow task logs, the cluster policy and incidents](airflow.md#limits)
+(and [what the policy does not do](airflow.md#what-it-does-not-do)),
+[Jev](jev.md#how-well-it-scores). The rest is here.
+
+## Scope
+
+- Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full;
+  Spark run by `spark-submit` inside an Airflow task from its task log only, and only
+  by `observe`; plain Airflow tasks from their task logs only, by `observe` or live
+  through the [cluster policy](airflow.md#cluster-policy-no-dag-changes). Only
+  `RemediatedSparkJob` submits SparkApplications and applies overrides.
+- Batch only. Rows carry `job_kind` (`batch` or `streaming`), but nothing handles
+  streaming jobs yet.
+- Collection uses `kubectl` and the History Server REST API from where the scheduler
+  runs; both must be reachable from there.
+- `escalate` marks the failure in the ledger (`failures.decision`) and fails the task
+  with the reason. Notifying someone is left to the scheduler's own alerting.
+
+## What was verified
+
+- Tested end to end on the cluster only with the twelve
+  [reproduction jobs](reproduction-jobs.md). The other types
+  [detected by name](failure-types.md#detected-by-name) were never produced on a
+  cluster: the names are from source and documentation, the fixtures are hand-written,
+  and the delays and retry caps are starting values, not measured ones.
+- Two of the four hang types, `hang_stuck_commit` and `timeout_unknown`, were never
+  produced on a cluster ([hangs](hangs.md#run-on-the-cluster)).
+
+## Classification
+
+- The error type of a failure detected by name is still chosen from every exception in
+  the driver log, not only the one that ended the job. An exception that was logged and
+  then recovered from (a commit retried internally, a class probed and not found) can
+  label a failure that had another cause; memory signals and deterministic causes are
+  tested first to limit this. The recorded `error_class` and `error_text` are the
+  exception the driver died with, where the log shows one (the Java exception under
+  py4j's wrapper, or `Exception in thread "main"`); otherwise the first exception that
+  is not a known consequence.
+
+## Skew and memory
+
+- `skew_partition` means the shuffle partitions are too big for a task, and the lever is
+  more of them. `few_partitions` reproduces it: 200 even keys, 1.1GB of shuffle, two
+  partitions, a 640m heap. On the cluster it failed, was given
+  `spark.sql.shuffle.partitions=200` and completed on the second attempt, every time.
+  The evidence is the shuffle bytes the earlier stages wrote divided by the failed
+  stage's partitions (the tasks that die report nothing of their own), against a
+  quarter of the heap one task has; the quarter is a starting value. What several
+  unfinished stages are waiting for is not told apart.
+- Raising `spark.sql.shuffle.partitions` only goes as far as adaptive execution lets it:
+  small partitions are merged back up to 64MB of shuffle bytes (or to as few as the
+  cluster has cores, when the whole shuffle is small). `few_partitions` uses data that
+  does not compress so that 64MB of shuffle is about 64MB of rows; data that compresses
+  well can be merged back into partitions that are again too big.
+- A single hot key is not `skew_partition`: all its rows land in one task whatever the
+  partition count. `skew_agg` is that case (its hot key is collected into one row): it
+  failed 3 of 3 times with 200 partitions at 640m, completed 3 of 3 times with
+  `executor.memory=1g`, and is classified `heap` whichever stage dies. There is no
+  type or lever of its own for a hot key (adaptive skew-join splitting for joins,
+  salting or a two-step aggregation for aggregates); more memory only works while the
+  key's rows fit. The `skew_hot_key` mode (one partition 5x the others, rows not wider)
+  keeps the partition lever and has no reproduction job; the shipped `skew_agg` fixture
+  predates the byte measures and is still classified by task times.
+- A driver OOMKill is told from exit 137 on the driver pod. The lever is
+  `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
+  on a deliberately small driver; the rule's steps are starting values.
+- The node-capacity check asks whether a value could ever be scheduled: the container
+  (executor, or driver for a `driver.*` setting) against the largest node's allocatable
+  memory less `REMEDIATOR_NODE_HEADROOM_MB`. It does not look at what is free now, so a
+  value that fits no node at the moment is submitted and waits Pending until other
+  pods finish.
+
+## Re-runs and overrides
+
+- Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,
+  which is also the Airflow task's `retries + 1`). A `retry_after` delay postpones an
+  attempt; it does not add one.
+- A verified setting stays applied until someone folds it into the job and deletes the
+  row from `job_overrides`. There is no expiry and no command for it yet.
+- The `commit_conflict` delay is sized for the reproduction writers. A real writer's
+  run time is not known to the rule; a loser re-run while the other writer is still
+  committing loses again and spends an attempt. With three writers the last loser needs
+  all three attempts.
+
+## Incidents and outcomes
+
+- Write-target grouping is for `commit_conflict` only, between jobs whose write targets
+  were declared by hand; nothing reads lineage. The 10-minute window, the confidence
+  (1 − 1/members) and the 120s alternative delay are placeholders. The "alert" is a log
+  line; where it should go is not decided.
+- Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
+  output check, and the 6h observation window is a placeholder. Airflow try numbers are
+  assumed to keep counting after a clear (`generation` stays 0).
+
+## Ledger
+
+- Migration 05 stops writing `runs` (`attempt` replaces it) and no longer applies
+  overrides stored before it: they are keyed by job name, which does not say which job.
+- Nothing expires the stored Jev contexts, candidates, signals or raw evidence.

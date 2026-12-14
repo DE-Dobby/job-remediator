@@ -1,7 +1,8 @@
 # Ontology and knowledge graph for failure judgment
 
 Status: design draft, second revision. The first version (section 8) is implemented;
-the README says what it does and where it stops. Everything else is the target shape.
+the README and the other documents here say what it does and where it stops. Everything
+else is the target shape.
 Statements about a production setup are marked **(assumption)**; the only setup this repo
 knows is the local k3d stack.
 
@@ -35,7 +36,7 @@ before** (which action was taken, and what followed).
 - Replacing the classifier or the rules. The graph adds context; the rule for the error
   type stays the default answer.
 - Column-level lineage, data quality, cost optimisation. Hang detection is built
-  outside the graph (README, "A job that hangs"): a timed-out attempt is a Failure like
+  outside the graph ([hangs.md](hangs.md)): a timed-out attempt is a Failure like
   any other, with the signal `task.timeout`.
 
 ## 2. Classes (nodes)
@@ -195,7 +196,7 @@ A job is re-run safe only if its outputs are declared and every one is `yes`.
   suggestion attached.
 - **The rule path checks it for jobs declared `no`.** A rule's re-run of such a job
   becomes `escalate`, unless the failed attempt never started and so cannot have
-  written (README, Re-run safety). `unknown` is a setting, `REMEDIATOR_RERUN_UNKNOWN`:
+  written ([rerun-safety.md](rerun-safety.md)). `unknown` is a setting, `REMEDIATOR_RERUN_UNKNOWN`:
   `allow` (the default) re-runs as before, `escalate` treats it like `no`. Which default
   is right is the owner's call (section 9). The decision stores the safety it saw and
   why it refused (`decision.rerun_safe`, `decision.rerun_refused`).
@@ -753,7 +754,7 @@ Built first, for Airflow and spark-operator only:
 | Shadow scoring | two candidates: the rule's `retry` and one allowed `retry_after`. Jev scores both; on a validation sample a person labels them too |
 | Decisions | by the rules, exactly as today |
 
-Built since, outside that first version (README, "A task that is not a Spark job"):
+Built since, outside that first version ([airflow.md](airflow.md#a-task-that-is-not-a-spark-job)):
 incidents keyed by the resource a failure points at (`incident.resource_key`, a file
 path or `host:port`) instead of a declared write target, and a cap on as-is re-runs
 counted across the runs of one job. The second is a rule in code, not a model's

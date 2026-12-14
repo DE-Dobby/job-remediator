@@ -41,7 +41,7 @@ PARTITIONS = "conf.spark.sql.shuffle.partitions"
 # is known anyway. `when` picks the failures; `candidate` is what is asked about.
 DERIVED = [
     {"tag": "partitions_on_hot_key", "label": 0,
-     "basis": "skew_agg failed 3 of 3 times with 200 partitions (README) and once in the ledger",
+     "basis": "skew_agg failed 3 of 3 times with 200 partitions (docs/limitations.md) and once in the ledger",
      "when": lambda r: r["job"] == "skew_agg" and r["error_code"] == "heap" and r["attempt"] == 1,
      "candidate": lambda r: {"kind": "adjust", "target_path": PARTITIONS, "from_value": "8",
                              "to_value": "200", "rule": "skew_partition"}},

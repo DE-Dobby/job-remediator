@@ -18,9 +18,9 @@
 #
 # The rules read this before re-running a job (adjust, retry, retry_after):
 #   "yes"      re-run
-#   "no"       escalate instead, unless the failed attempt never started (README,
-#              Re-run safety). Say "no" for a job that appends, or that commits more
-#              than once, so that running it twice would store rows twice.
+#   "no"       escalate instead, unless the failed attempt never started
+#              (docs/rerun-safety.md). Say "no" for a job that appends, or that commits
+#              more than once, so that running it twice would store rows twice.
 #   "unknown"  REMEDIATOR_RERUN_UNKNOWN: allow (default) re-runs, escalate does not
 #
 # Example:
