@@ -60,12 +60,9 @@ ops-db: ## create the ops database and load the schema, migrations and seed data
 	  || $$psql -d postgres -c "CREATE DATABASE ops"; \
 	$$psql -d ops -tAc "SELECT to_regclass('public.error_types') IS NOT NULL" | grep -q t \
 	  || $$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/01-ops-schema.sql; \
-	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/03-ops-migrate-seams.sql > /dev/null; \
-	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/04-ops-migrate-actions.sql > /dev/null; \
-	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/05-ops-migrate-ontology.sql > /dev/null; \
-	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/06-ops-migrate-resource-incidents.sql > /dev/null; \
-	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/07-ops-migrate-recurrence.sql > /dev/null; \
-	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/08-ops-migrate-rerun-safety.sql > /dev/null; \
+	for f in infra/sql/*-ops-migrate-*.sql; do \
+	  $$psql -d ops -v ON_ERROR_STOP=1 -f - < $$f > /dev/null || exit 1; \
+	done; \
 	$$psql -d ops -v ON_ERROR_STOP=1 -f - < infra/sql/02-ops-seed.sql > /dev/null; \
 	$$psql -d ops -c "SELECT (SELECT count(*) FROM error_types) AS error_types, \
 	  (SELECT count(*) FROM remediation_rules) AS rules, \

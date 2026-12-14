@@ -1,5 +1,6 @@
 """Settings. Each one is read from the environment, then from .env, then falls back to
-the value the local k3d stack uses.
+the value the local k3d stack uses. <repo> below is the checkout the package runs from;
+for a package installed with pip it is the working directory.
 
     REMEDIATOR_SPARK_COLLECTOR   where a Spark failure's evidence is read: 'kubernetes'
                               (SparkApplication, pods, History Server) or 'airflow_log'
@@ -15,6 +16,8 @@ the value the local k3d stack uses.
     REMEDIATOR_NAMESPACE      namespace the jobs run in
     REMEDIATOR_HISTORY_URL    Spark History Server REST base URL
     REMEDIATOR_DB_HOST / _PORT / _NAME / _USER / _PASSWORD   the ops database
+    REMEDIATOR_DB_DSN         the ops database as one libpq connection string or URL;
+                              when set, the five settings above are not used
     REMEDIATOR_DB_CONNECT_TIMEOUT_S   how long to wait for a connection to it
     REMEDIATOR_MAX_TRIES      attempts per run, the first one included
     REMEDIATOR_MAX_ASIS_RETRIES   re-runs without any change (retry, retry_after) per run
@@ -59,7 +62,11 @@ from __future__ import annotations
 import os
 import pathlib
 
+# The checkout this package runs from. Installed with pip there is none, and the
+# relative defaults (.env, config/, private/) are looked for in the working directory.
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+if not (ROOT / "infra" / "sql").is_dir():
+    ROOT = pathlib.Path.cwd()
 
 
 def _dotenv() -> dict[str, str]:
@@ -95,6 +102,7 @@ HISTORY_URL = get("REMEDIATOR_HISTORY_URL", "http://localhost:18080/api/v1").rst
 DB_HOST = get("REMEDIATOR_DB_HOST", "localhost")
 DB_PORT = int(get("REMEDIATOR_DB_PORT", "15432"))
 DB_NAME = get("REMEDIATOR_DB_NAME", "ops")
+DB_DSN = get("REMEDIATOR_DB_DSN", "")
 # A judgment runs inside the failed task. A ledger that does not answer must not hold
 # the task for the operating system's own connect timeout.
 DB_CONNECT_TIMEOUT_S = int(get("REMEDIATOR_DB_CONNECT_TIMEOUT_S", "10"))

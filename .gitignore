@@ -15,6 +15,9 @@ jev_eval*.json
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 
 # Working instructions (local only)

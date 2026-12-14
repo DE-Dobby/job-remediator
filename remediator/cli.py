@@ -1,15 +1,18 @@
 """Command line. Used by hand and by the Makefile; the operating path is a scheduler
-adapter calling core.
+adapter calling core. Installed with pip the command is `remediator`; in a checkout
+`python -m remediator.cli` is the same thing.
 
-    python -m remediator.cli collect <app-name> [--timeout]  # --timeout: a job still running
-    python -m remediator.cli classify <app-name> [--no-store]
-    python -m remediator.cli classify --all                # every failed unit
-    python -m remediator.cli reclassify [--apply]          # re-classify stored raw
-    python -m remediator.cli judge <job> <run_key> <attempt> [--scheduler S --workflow W --task T]
-    python -m remediator.cli declare-outputs [file]        # load declared write targets
-    python -m remediator.cli outcomes                      # close outcomes past their window
-    python -m remediator.cli [--job-type T] observe [--log-dir DIR] [--dag DAG]...
+    remediator db-init [--dsn DSN] [--create-db]           # create or upgrade the ledger
+    remediator collect <app-name> [--timeout]              # --timeout: a job still running
+    remediator classify <app-name> [--no-store]
+    remediator classify --all                              # every failed unit
+    remediator reclassify [--apply]                        # re-classify stored raw
+    remediator judge <job> <run_key> <attempt> [--scheduler S --workflow W --task T]
+    remediator declare-outputs [file]                      # load declared write targets
+    remediator outcomes                                    # close outcomes past their window
+    remediator [--job-type T] observe [--log-dir DIR] [--dag DAG]...
                                                            # record only; alias: replay
+    remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
 
 Only `judge` decides. `classify` and `reclassify` collect and classify: they create no
 candidates, call no model and make no decision. `observe` stores the decision the rules
@@ -25,9 +28,10 @@ import json
 import pathlib
 import sys
 
+import psycopg2
 import yaml
 
-from remediator import config, core, jobtypes, ledger, rules
+from remediator import config, core, dbinit, jev_eval, jobtypes, ledger, rules
 from remediator.errors import JobNotFound
 from remediator.jobtypes import airflow_api
 
@@ -226,10 +230,21 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print,
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. See the module docstring for the usage forms."""
-    ap = argparse.ArgumentParser(prog="python -m remediator.cli")
+    ap = argparse.ArgumentParser(
+        prog="remediator",
+        description="Classify a failed job and decide what to do about it. The ledger is "
+                    "the Postgres that REMEDIATOR_DB_DSN, or the REMEDIATOR_DB_* "
+                    "settings, point at.")
     ap.add_argument("--job-type", default="spark",
                     help="spark (default) or airflow_task: a task that is not a Spark job")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("db-init", help="create the ledger in a Postgres, or upgrade it: "
+                                       "schema, migrations and seed; safe to run again")
+    p.add_argument("--dsn", help="libpq connection string or URL of the database "
+                                 "(default: REMEDIATOR_DB_DSN, then the REMEDIATOR_DB_* "
+                                 "settings)")
+    p.add_argument("--create-db", action="store_true",
+                   help="create the database first when the server does not have it")
     p = sub.add_parser("collect", help="print the collected signals of one failed unit")
     p.add_argument("app")
     p.add_argument("--timeout", action="store_true",
@@ -265,7 +280,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--since", help="only attempts started at or after this ISO time, when "
                                    "the logs are read over the API")
     p.add_argument("--json", action="store_true", help="print the rows as JSON")
+    p = sub.add_parser("jev-eval", help="build the Jev evaluation set from the ledger, "
+                                        "or replay it against Jev")
+    jev_eval.add_arguments(p)
     args = ap.parse_args(argv)
+    if args.cmd == "db-init":
+        try:
+            dbinit.run(args.dsn, args.create_db)
+        except (psycopg2.Error, RuntimeError, FileNotFoundError) as exc:
+            raise SystemExit(f"db-init: {str(exc).strip()}")
+        return 0
+    if args.cmd == "jev-eval":
+        jev_eval.run(args)
+        return 0
     jt = jobtypes.get(args.job_type)
 
     if args.cmd == "collect":

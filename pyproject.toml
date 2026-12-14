@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "job-remediator"
+version = "0.1.0"
+description = "Classify a failed job, change one setting, re-run."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "psycopg2-binary>=2.9",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+# The Airflow adapters (remediator.adapters). Install it with Airflow's constraints
+# file for your Airflow and Python versions (docs/install.md).
+airflow = [
+    "apache-airflow>=3.3",
+    "apache-airflow-providers-cncf-kubernetes>=10.22",
+]
+# Jev needs nothing beyond the standard library, so it has no extra.
+test = ["pytest>=9"]
+
+[project.scripts]
+remediator = "remediator.cli:main"
+
+[project.urls]
+Repository = "https://github.com/DE-Dobby/job-remediator"
+
+# The ledger's SQL stays in infra/sql, where the Makefile and the tests read it, and is
+# installed as remediator/sql for `remediator db-init`.
+[tool.setuptools]
+packages = [
+    "remediator",
+    "remediator.adapters",
+    "remediator.jobtypes",
+    "remediator.jobtypes.airflow_task",
+    "remediator.jobtypes.spark",
+    "remediator.sql",
+]
+
+[tool.setuptools.package-dir]
+"remediator.sql" = "infra/sql"
+
+[tool.setuptools.package-data]
+"remediator.sql" = ["*.sql"]

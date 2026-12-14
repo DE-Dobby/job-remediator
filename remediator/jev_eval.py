@@ -1,7 +1,9 @@
 """An offline evaluation set for the Jev question, and how a prompt is measured on it.
 
-    python -m remediator.jev_eval build     # ledger -> the evaluation set
-    python -m remediator.jev_eval replay    # ask Jev about every case, print the metrics
+    remediator jev-eval build     # ledger -> the evaluation set
+    remediator jev-eval replay    # ask Jev about every case, print the metrics
+
+(`python -m remediator.jev_eval build` is the same command.)
 
 The set is built from one owner's ledger and is kept privately: it is not part of the
 repository. It is read from REMEDIATOR_JEV_EVAL, by default private/jev_eval.json under
@@ -274,11 +276,20 @@ def report(cases: list[dict], answers: list[dict]) -> dict:
             for name, keep in slices.items()}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add this command's arguments; `remediator jev-eval` takes the same ones."""
     parser.add_argument("command", choices=["build", "replay"])
     parser.add_argument("--file", type=pathlib.Path, default=FILE)
-    args = parser.parse_args()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    add_arguments(parser)
+    run(parser.parse_args(argv))
+
+
+def run(args: argparse.Namespace) -> None:
+    """Build the evaluation set, or replay it against Jev and print the metrics."""
     if args.command == "build":
         conn = ledger.connect()
         try:
