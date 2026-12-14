@@ -4,7 +4,8 @@ Limits of one feature are listed with it:
 [re-run safety](rerun-safety.md#limits), [hangs](hangs.md#limits),
 [Airflow task logs, the cluster policy and incidents](airflow.md#limits)
 (and [what the policy does not do](airflow.md#what-it-does-not-do)),
-[Jev](jev.md#how-well-it-scores). The rest is here.
+[Jev](jev.md#how-well-it-scores), [Kubernetes access and cleanup](kubernetes.md#limits).
+The rest is here.
 
 ## Scope
 
@@ -15,8 +16,9 @@ Limits of one feature are listed with it:
   `RemediatedSparkJob` submits SparkApplications and applies overrides.
 - Batch only. Rows carry `job_kind` (`batch` or `streaming`), but nothing handles
   streaming jobs yet.
-- Collection uses `kubectl` and the History Server REST API from where the scheduler
-  runs; both must be reachable from there.
+- Collection uses the Kubernetes API and the History Server REST API from where the
+  scheduler runs; both must be reachable from there
+  ([Kubernetes access](kubernetes.md#limits)).
 - `escalate` marks the failure in the ledger (`failures.decision`) and fails the task
   with the reason. Notifying someone is left to the scheduler's own alerting.
 

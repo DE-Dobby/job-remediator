@@ -53,6 +53,11 @@ flowchart LR
    that job, and tried one step lower again after a while
    (`remediator overrides list` shows them).
 
+The cluster is read through the Kubernetes API (kubeconfig or in-cluster, several
+namespaces, the RBAC role in [`infra/rbac`](infra/rbac/remediator.yaml)), and
+`remediator cleanup` deletes the SparkApplications and pods of judged attempts past a
+retention: [docs/kubernetes.md](docs/kubernetes.md).
+
 Every failure, its evidence and the decision are stored in Postgres, so a classifier
 change can be replayed against past failures (`make reclassify`) and the failures
 waiting for a human are one query (`make failures`). Details:

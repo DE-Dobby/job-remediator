@@ -67,7 +67,7 @@ with hand-written pods, REST answers and log lines.
   finished for that long. It is a placeholder; a stage whose tasks each take longer
   than that is read as stuck.
 - The live picture needs the driver's REST API (`spark.ui.enabled`, the default) and
-  `get` on `pods/proxy` for whoever runs `kubectl`; otherwise the History Server is
+  `get` on `pods/proxy` ([RBAC](kubernetes.md#rbac)); otherwise the History Server is
   asked, which knows a running application only if its event log can be read in
   progress. With neither, a timeout is `timeout_unknown` unless the pods or the driver
   log already say why. At most five active stages are read in detail, each with its

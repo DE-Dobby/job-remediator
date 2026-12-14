@@ -1,0 +1,77 @@
+# What the remediator asks of a cluster (remediator/kube.py), and nothing else.
+# docs/kubernetes.md says which call needs which rule.
+#
+# The Role is for one namespace jobs run in. For every further namespace of
+# REMEDIATOR_NAMESPACE, apply the Role and the RoleBinding again with that namespace;
+# the subject stays the same service account.
+#
+# Submitting jobs is not in here: that is done by the scheduler's own operator with the
+# scheduler's own credentials.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: remediator
+  namespace: spark
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: remediator
+  namespace: spark
+rules:
+  # find and collect an attempt's SparkApplication; delete it when a hung job is
+  # stopped and when `remediator cleanup` removes it
+  - apiGroups: ["sparkoperator.k8s.io"]
+    resources: ["sparkapplications"]
+    verbs: ["get", "list", "delete"]
+  # exit codes and reasons of the driver and executor pods; delete: cleanup only
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "delete"]
+  # the driver log
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # the REST API of a driver that is still running (a job that timed out). Without it
+  # the History Server is asked instead (docs/hangs.md)
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: remediator
+  namespace: spark
+subjects:
+  - kind: ServiceAccount
+    name: remediator
+    namespace: spark
+roleRef:
+  kind: Role
+  name: remediator
+  apiGroup: rbac.authorization.k8s.io
+---
+# Optional. The size of the largest node, so that a memory setting no node could hold is
+# not tried. Without it that check is skipped and nothing else changes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: remediator-nodes
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: remediator-nodes
+subjects:
+  - kind: ServiceAccount
+    name: remediator
+    namespace: spark
+roleRef:
+  kind: ClusterRole
+  name: remediator-nodes
+  apiGroup: rbac.authorization.k8s.io

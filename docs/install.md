@@ -19,6 +19,7 @@ either: its Makefile runs the code from the checkout.
 | Extra | Adds | For |
 |---|---|---|
 | `airflow` | `apache-airflow`, `apache-airflow-providers-cncf-kubernetes` | `remediator.adapters`: the retry policy, `RemediatedSparkJob`, the cluster policy |
+| `kubernetes` | `kubernetes` (the official Python client) | the `kubernetes` collector and `remediator cleanup` ([Kubernetes access](kubernetes.md)); the `airflow` extra brings it too |
 | `test` | `pytest` | running the tests |
 
 Jev has no extra: the client uses the standard library only.
@@ -78,7 +79,9 @@ file with the next number; neither has a list to update.
 
 - The Airflow adapters import Airflow. Without the `airflow` extra (or an Airflow already
   in the environment) the command works and `remediator.adapters` does not import.
-- The `kubernetes` collector calls `kubectl`, which has to be on the `PATH`.
+- The `kubernetes` collector needs the `kubernetes` extra, and a kubeconfig or a pod's
+  service account with the rights in [`infra/rbac`](../infra/rbac/remediator.yaml)
+  ([Kubernetes access](kubernetes.md)). `kubectl` is not used.
 - The files a checkout keeps next to the code are looked for in the working directory
   instead: `.env`, `config/job_outputs.yaml` (`REMEDIATOR_OUTPUTS_FILE`, or pass the file
   to `remediator declare-outputs`) and `private/jev_eval.json` (`REMEDIATOR_JEV_EVAL`).

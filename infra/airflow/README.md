@@ -252,8 +252,10 @@ There is no `dag_id`, `task_id` or `run_id`. spark-operator does not propagate t
 KubernetesPodOperator labels to the driver pod, so the job identity has to be put into the
 SparkApplication spec by the DAG.
 
-Note that a `run-id` label in the spec is the same value on every attempt, so attempts are
-told apart by the CR name prefix instead.
+Note that a `run-id` label in the spec is the same value on every attempt. `RemediatedSparkJob`
+therefore adds its own labels at submit (`remediator/run`, `remediator/attempt`), and an
+attempt is found by them; the CR name prefix is the fallback for objects without labels
+([docs/kubernetes.md](../../docs/kubernetes.md#finding-an-attempt)).
 
 ### 4. `delete_on_termination=False` preserves the evidence
 
