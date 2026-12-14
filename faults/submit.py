@@ -152,10 +152,21 @@ def build_manifest(cfg: dict, job: str, spec: dict, name: str, env: dict) -> dic
 
 
 def sync_jobs_configmap() -> None:
-    """Recreate the spark-jobs ConfigMap from faults/jobs/."""
+    """Recreate the spark-jobs ConfigMap from faults/jobs/.
+
+    Two jobs submitted at the same moment on a cluster that has no ConfigMap yet both
+    try to create it, and the loser's apply fails with AlreadyExists (seen on k3d: the
+    task died before submitting anything). By then the ConfigMap exists, so applying
+    once more updates it.
+    """
     rendered = kubectl("-n", NAMESPACE, "create", "configmap", "spark-jobs",
                        f"--from-file={ROOT / 'faults' / 'jobs'}", "--dry-run=client", "-o", "yaml")
-    kubectl("apply", "-f", "-", stdin=rendered)
+    try:
+        kubectl("apply", "-f", "-", stdin=rendered)
+    except SystemExit as exc:
+        if "AlreadyExists" not in str(exc):
+            raise
+        kubectl("apply", "-f", "-", stdin=rendered)
 
 
 def wait(name: str, timeout_s: int) -> tuple[str, dict]:
