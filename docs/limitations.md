@@ -75,9 +75,11 @@ The rest is here.
   `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
   on a deliberately small driver; the rule's step is a starting value.
 - The relative steps ([how a setting steps](how-it-works.md#how-a-setting-steps)) were
-  not run on a cluster. Their factors and caps are starting values, chosen so that the
-  reproduction jobs get the values that fixed them (unit tests); the 8g example is
-  arithmetic, no job that size was run. A relative step only raises a setting; the
+  run on the cluster through Airflow for the reproduction jobs only (2026-12-14:
+  `skew_agg` 640m to 1g, `driver_broadcast` 1g to 1536m and then refused at 2304m by the
+  node-capacity check). Their factors and caps are starting values, chosen so that the
+  reproduction jobs get the values that fixed them; the 8g example is arithmetic, no job
+  that size was run. A relative step only raises a setting; the
   settings that go down keep fixed steps.
 - `max_factor` is counted from the value the job had when its setting was first changed.
   If the job's own configuration is raised later while an override is still kept, the
@@ -95,7 +97,12 @@ The rest is here.
   attempt; it does not add one.
 - A verified setting is [re-tested one step lower](how-it-works.md#kept-settings) after
   5 completed runs or 30 days, and removed only once a run has completed on the job's
-  original value. This was not run on a cluster; both numbers are placeholders.
+  original value. Both numbers are placeholders. On the cluster (2026-12-14, through
+  Airflow, with `REMEDIATOR_STEPDOWN_AFTER_RUNS=1`) `few_partitions`, `skew_agg` and
+  `udf_pyspark_memory` each stepped back on the run after one completed with the kept
+  value, failed the same way, were re-run with the kept value and completed; the
+  override is held. A step back that completes was not seen: these jobs need their
+  values.
   - An override that is still needed costs a failed attempt each time it is re-tested:
     one after the first 5 runs, then one per expiry. The failed attempt spends one of
     the run's attempts. Folding the value into the job and running
@@ -123,8 +130,9 @@ The rest is here.
   (1 − 1/members) and the 120s alternative delay are placeholders. The "alert" is a log
   line; where it should go is not decided.
 - Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
-  output check, and the 6h observation window is a placeholder. Airflow try numbers are
-  assumed to keep counting after a clear (`generation` stays 0).
+  output check, and the 6h observation window is a placeholder. Airflow try numbers
+  keep counting after a clear (`generation` stays 0): seen on the cluster, where the
+  side judge's clear started try 2.
 
 ## Ledger
 

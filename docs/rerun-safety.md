@@ -202,10 +202,19 @@ k3d on one machine, 2026-12-14, Spark 4.1.4 with adaptive execution.
   (the driver dies collecting the broadcast table) `write_stage_not_started`, `skew_agg`
   `write_stage_started`.
 
+- Through Airflow, with the three commit-conflict writers declared `rerun_safe: "no"`
+  and `commit_check: iceberg` (PyIceberg reading the JDBC catalog and MinIO from the
+  host): two writers lost their first commit, the check answered `not_committed` and
+  each was re-run after its delay; one lost again, was re-run again on the same answer
+  and completed on its third attempt. The first try of this found a bug: the writers'
+  `CREATE NAMESPACE` / `CREATE TABLE IF NOT EXISTS` counted as a completed write, so
+  the re-run was refused without asking the check. Creating a namespace or an empty
+  table no longer counts.
+
 These jobs end in Spark's `noop` sink or replace a partition; no appending job was run,
 so no duplicate row was ever at stake. Not reproduced there: the "never started"
-exceptions, an event log that was never closed, a file write, any `commit_check`, and
-the Airflow path with this change. Unit tests cover them with hand-written REST answers.
+exceptions, an event log that was never closed, a file write, and a `commit_check`
+other than the Iceberg one. Unit tests cover them with hand-written REST answers.
 
 ### The Iceberg check, on a real table
 
@@ -224,9 +233,8 @@ half a second each:
 | a third that lost its first commit, asked without its application id | no commit | no answer: 1070 snapshots within five minutes of the attempt |
 | a time before the table existed, without an application id | | `not_committed` |
 
-Not run: a REST catalog (Polaris), a warehouse on S3, a writer that lost after it had
-committed, and the check inside a whole judgment on the cluster. The k3d cluster could
-not be used: its storage directory was gone.
+Not run: a REST catalog (Polaris), a warehouse on S3, and a writer that lost after it
+had committed. The check inside a whole judgment on the cluster is the Airflow run above.
 
 ## Limits
 

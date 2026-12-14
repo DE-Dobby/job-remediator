@@ -310,6 +310,14 @@ can be asked to re-run. `--observe` needs neither.
 
 The cluster policy (`RemediateTask`) judges in the task in either mode.
 
+**Run on the cluster** (k3d, Airflow 3.3.2 on the host, 2026-12-14, `REMEDIATOR_JUDGE_MODE=async`
+and `judge-pending --loop`). `spark_driver_broadcast` try 1 failed at 11:20:03 and was
+queued a second later; the side judge decided `driver.memory` 1g to 1536m, cleared the
+task at 11:20:09, and try 2 was submitted with 1536m at 11:20:12. It failed again and
+was escalated (2304m fits no node), as was `spark_ansi_error` on its first try; both
+tasks stayed failed. Not run there: `retry_after` through the side judge, a side judge
+that cannot reach Airflow, and several side judges at once; unit tests cover them.
+
 ## Limits
 
 - A resource incident stays inside one Airflow deployment. The recurrence cap counts

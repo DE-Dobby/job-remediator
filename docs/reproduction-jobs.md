@@ -17,6 +17,34 @@ first ([quick start](../README.md#quick-start)).
 make failures
 ```
 
+### Run through Airflow, 2026-12-14
+
+Every job through its DAG on the rebuilt stack (k3d, Airflow 3.3.2 on the host,
+synchronous judging, `REMEDIATOR_HANG_IDLE_S=60`, `REMEDIATOR_STEPDOWN_AFTER_RUNS=1`,
+the cluster policy in `observe`). The ledger has every attempt.
+
+| Job | Attempts | Judged and decided |
+|---|---|---|
+| `few_partitions` | 2, completed | `skew_partition`: `shuffle.partitions` 2 to 200 |
+| `skew_agg` | 2, completed | `heap`: `executor.memory` 640m to 1g (a relative step) |
+| `udf_oom_killed` | 3, completed | `python_mem`: `arrow.maxBytesPerBatch` 1g, 256m, 64m |
+| `udf_pyspark_memory` | 3, completed | `python_mem`: `executor.pyspark.memory` 256m, 512m, 1g |
+| `jdbc_single_partition` | 2, completed | `jdbc_partition`: `JDBC_NUM_PARTITIONS` 1 to 4 |
+| `ansi_error` | 1, failed | `non_resource`: escalated |
+| `driver_broadcast` | 2, failed | `driver`: `driver.memory` 1g to 1536m, then escalated: 2304m fits no node |
+| `commit_conflict_a`, `_b`, `_c` | 1, 3 and 2; all completed | `commit_conflict`: `retry_after` 250-287s; one incident; see [re-run safety](rerun-safety.md#run-on-the-cluster) for the run with the Iceberg check |
+| `hang_no_executors` | 2, failed | `hang_no_executors`: re-run after 300s, then escalated; stopped each time |
+| `hang_stuck_stage` | 2, failed | `hang_stuck_stage`: re-run, then escalated; stopped each time |
+
+Run again, `few_partitions`, `skew_agg` and `udf_pyspark_memory` completed on their kept
+values; the run after that stepped each back one step, failed, and completed on the
+kept value ([limitations](limitations.md#re-runs-and-overrides)). The plain-task DAGs
+under the `observe` policy: `plain_denied` judged `permission_denied` on each of its
+three attempts, the other two not judged. `remediator cleanup --dry-run` kept all 35
+SparkApplications (7 days); with `--retention-days 0` it would have deleted all 35 and
+their 110 pods. `driver_broadcast` and `ansi_error` were also run
+[judged outside the task](airflow.md#judging-outside-the-task).
+
 ## Commit conflict
 
 `commit_conflict_a`, `_b` and `_c` are one job

@@ -61,4 +61,7 @@ secret in a form it does not know (a password in free text) is sent as it is. Po
 at an endpoint you would let read your driver logs, a local one if in doubt.
 
 The code is [`remediator/advice.py`](../remediator/advice.py). The tests talk to a fake
-endpoint on 127.0.0.1 only.
+endpoint on 127.0.0.1 only. On the cluster (2026-12-14) it was run against such a fake
+endpoint, never a model: the two escalations of the asynchronous run each sent one
+request with the fields above (an executor's IP and a value from the data that failed a
+cast came out masked), and the answer reached the ledger and the side judge's log.
