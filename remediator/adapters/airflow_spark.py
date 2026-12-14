@@ -19,28 +19,42 @@ alone: the policy reads it while it still runs, stores the evidence, and stops i
 """
 from __future__ import annotations
 
+import pathlib
 from typing import Callable
 
+import yaml
 from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKubernetesOperator
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
 from remediator import core, jobtypes
 from remediator.adapters.airflow import run_identity
+from remediator.jobtypes.spark import template as spark_template
 
 
 class RemediatedSparkJob(SparkKubernetesOperator):
     """Merge the overrides just before submitting, with a per-attempt CR name.
 
+    Give one of `template` and `render`.
+
     Args:
         job: job name.
-        render: (job, name, settings) -> SparkApplication manifest as YAML text.
-            `settings` is {target_path: value}; how a path maps onto the manifest is
-            the renderer's business.
+        template: an ordinary SparkApplication manifest: a dict, or a YAML file (a path,
+            absolute or relative to the DAG file). It is rendered with Jinja and the
+            task's context, like any Airflow template, then the settings are applied
+            by path (jobtypes/spark/template.py: spark conf, env, driver and executor
+            memory, overhead, cores, instances) and it is named for the attempt.
+        render: (job, name, settings) -> SparkApplication manifest as YAML text, for a
+            manifest built in code. `settings` is {target_path: value}; how a path maps
+            onto the manifest is the renderer's business.
     """
 
-    def __init__(self, job: str, render: Callable[[str, str, dict], str], **kwargs) -> None:
+    def __init__(self, job: str, render: Callable[[str, str, dict], str] | None = None,
+                 template: dict | str | pathlib.Path | None = None, **kwargs) -> None:
+        if (render is None) == (template is None):
+            raise ValueError("give one of render= and template=")
         self.job = job
         self.render = render
+        self.template = template
         self._timed_out = False
         super().__init__(application_file="placeholder", **kwargs)
 
@@ -56,7 +70,11 @@ class RemediatedSparkJob(SparkKubernetesOperator):
 
         jt = jobtypes.get(run.job_type)
         self.name = jt.unit_name(run)
-        manifest = self.render(self.job, self.name, settings)
+        if self.render is not None:
+            manifest = self.render(self.job, self.name, settings)
+        else:
+            manifest = yaml.safe_dump(spark_template.apply(
+                self._template(context), self.name, settings), sort_keys=False)
         # The attempt is found again by these labels, not by its name
         label = getattr(jt, "label_manifest", None)
         self.application_file = label(manifest, run) if label else manifest
@@ -73,6 +91,16 @@ class RemediatedSparkJob(SparkKubernetesOperator):
             raise
         self._record(run, settings, succeeded=True)
         return result
+
+    def _template(self, context) -> dict:
+        """Read the template, render its Jinja with the task's context and parse it."""
+        source = self.template
+        if not isinstance(source, dict):
+            path = pathlib.Path(source)
+            if not path.is_absolute() and getattr(self, "dag", None) is not None:
+                path = pathlib.Path(self.dag.fileloc).parent / path
+            source = path.read_text()
+        return spark_template.load(self.render_template(source, context))
 
     def on_kill(self) -> None:
         """Delete the job when the task is killed, except when its deadline passed.

@@ -1178,6 +1178,26 @@ def _elapsed(start: str | None, end: str | None) -> float | None:
     return round((b - a).total_seconds(), 1)
 
 
+def config_of(spec: dict) -> dict:
+    """Return the settings a SparkApplication spec ran with, as the classifier reads
+    them (classifier.current_value): sizes, spark conf and the driver's env."""
+    driver, executor = spec.get("driver") or {}, spec.get("executor") or {}
+    return {
+        # Python or R changes Spark's default memoryOverhead factor on Kubernetes
+        "app_type": spec.get("type"),
+        "driver_memory": driver.get("memory"),
+        "driver_cores": driver.get("cores"),
+        "driver_overhead": driver.get("memoryOverhead"),
+        "executor_memory": executor.get("memory"),
+        "executor_cores": executor.get("cores"),
+        "executor_instances": executor.get("instances"),
+        "executor_overhead": executor.get("memoryOverhead"),
+        "conf": spec.get("sparkConf", {}) or {},
+        "env": {e["name"]: e.get("value") for e in (driver.get("env") or [])
+                if e.get("value") is not None},
+    }
+
+
 def collect(app_name: str, signal: str | None = None, strict: bool = False) -> dict:
     """Collect every signal for one failed SparkApplication.
 
@@ -1208,11 +1228,8 @@ def collect(app_name: str, signal: str | None = None, strict: bool = False) -> d
 
     status = cr.get("status", {})
     spec = cr.get("spec", {})
-    conf = spec.get("sparkConf", {}) or {}
     app_id = status.get("sparkApplicationId", "")
     driver_pod = status.get("driverInfo", {}).get("podName") or f"{app_name}-driver"
-    env = {e["name"]: e.get("value") for e in ((spec.get("driver") or {}).get("env") or [])
-           if e.get("value") is not None}
 
     # Selected by the operator's own label, not our run-id convention, so this works
     # whoever submitted the job.
@@ -1259,19 +1276,7 @@ def collect(app_name: str, signal: str | None = None, strict: bool = False) -> d
         "failed_at": ended_at,
         "started_at": status.get("lastSubmissionAttemptTime"),
         "duration_s": _elapsed(status.get("lastSubmissionAttemptTime"), ended_at),
-        "config": {
-            # Python or R changes Spark's default memoryOverhead factor on Kubernetes
-            "app_type": spec.get("type"),
-            "driver_memory": (spec.get("driver") or {}).get("memory"),
-            "driver_cores": (spec.get("driver") or {}).get("cores"),
-            "driver_overhead": (spec.get("driver") or {}).get("memoryOverhead"),
-            "executor_memory": (spec.get("executor") or {}).get("memory"),
-            "executor_cores": (spec.get("executor") or {}).get("cores"),
-            "executor_instances": (spec.get("executor") or {}).get("instances"),
-            "executor_overhead": (spec.get("executor") or {}).get("memoryOverhead"),
-            "conf": conf,
-            "env": env,
-        },
+        "config": config_of(spec),
         "executors": executors,
         "driver": next((p for p in pods if p["role"] == "driver"), None),
         "oom_killed": [e for e in executors if e["reason"] == "OOMKilled" or e["exit_code"] == 137],

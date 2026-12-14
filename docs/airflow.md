@@ -16,6 +16,46 @@ The DAGs in [`dags/spark_jobs.py`](../dags/spark_jobs.py) name the remediator
 themselves: a `RemediatedSparkJob` with `retry_policy=Remediate(...)`. Only
 `RemediatedSparkJob` submits SparkApplications and applies overrides.
 
+### From the SparkApplication you already have
+
+Point `template=` at your manifest: a YAML file (absolute, or relative to the DAG file)
+or a dict. It is rendered with Jinja and the task's context like any Airflow template,
+named for the attempt, labelled, and each override is set at its place:
+
+```python
+from remediator.adapters.airflow import Remediate
+from remediator.adapters.airflow_spark import RemediatedSparkJob
+
+RemediatedSparkJob(
+    task_id="run",
+    job="orders_daily",
+    template="templates/orders_sparkapp.yaml",   # an ordinary SparkApplication
+    namespace="spark-jobs",
+    delete_on_termination=False,
+    reattach_on_restart=False,
+    random_name_suffix=True,
+    retries=3,
+    retry_policy=Remediate("orders_daily", workflow_id="orders", task_id="run"),
+)
+```
+
+| Override path | Set in the manifest |
+|---|---|
+| `conf.<key>` | `spec.sparkConf.<key>` (a string) |
+| `env.<NAME>` | `spec.driver.env` and `spec.executor.env` (the entry is replaced) |
+| `driver.memory`, `driver.memoryOverhead`, `driver.cores` | `spec.driver.*` |
+| `executor.memory`, `executor.memoryOverhead`, `executor.cores`, `executor.instances` | `spec.executor.*` |
+
+`coreLimit` and `coreRequest` are accepted on either side too; `cores` and `instances`
+are written as integers. A path that has no place in a SparkApplication fails the
+submission rather than run the job without the override. Everything else in the
+manifest is left as it is. The code is
+[`remediator/jobtypes/spark/template.py`](../remediator/jobtypes/spark/template.py);
+`template.renderer(manifest)` gives the same as a `render=` function, to build on.
+
+A manifest built in code keeps `render=(job, name, settings) -> YAML text`, as
+[`dags/spark_jobs.py`](../dags/spark_jobs.py) does from `faults/jobs.yaml`.
+
 ## Spark inside an Airflow task
 
 Not every Spark job is a SparkApplication. A task can run `spark-submit` itself, in
