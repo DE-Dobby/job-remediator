@@ -227,6 +227,22 @@ GRAPH = (get("REMEDIATOR_GRAPH", "on") or "on").strip().lower()
 # how many distinct jobs it takes to call an outage widespread.
 INFRA_WINDOW_S = int(get("REMEDIATOR_INFRA_WINDOW_S", "600"))
 INFRA_MIN_JOBS = int(get("REMEDIATOR_INFRA_MIN_JOBS", "3"))
+# The grouping window per kind of resource, in seconds. A node that fails stays in one
+# incident for half an hour (on the public Hadoop traces a 24 h window put two faults of
+# one machine in one group: same-run pair precision 0.19, 0.51 at 30 min); a catalog or an
+# object store is an outage that is over or not within minutes. Any other kind keeps
+# INFRA_WINDOW_S. Override one with REMEDIATOR_WINDOW_<KIND>_S. Placeholders measured on
+# one dataset, not a rule of nature.
+WINDOW_BY_KIND_S = {"node": 1800, "catalog": 600, "object_store": 600}
+
+
+def window_for(kind: str | None) -> int:
+    """The grouping window for one resource kind (node, catalog, object_store, ...)."""
+    k = (kind or "").lower()
+    env = get(f"REMEDIATOR_WINDOW_{k.upper()}_S", "") if k else ""
+    if env:
+        return int(env)
+    return WINDOW_BY_KIND_S.get(k, INFRA_WINDOW_S)
 # When the graph says the cause is shared (an outage on a resource several jobs reach, or
 # an upstream that has not delivered), a plain as-is re-run waits this long instead, plus up
 # to the jitter so the jobs do not all come back in the same second. The wait is bounded:

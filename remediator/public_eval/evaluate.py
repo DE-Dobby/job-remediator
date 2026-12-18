@@ -357,7 +357,7 @@ def grouping_report(attempts, window_s: int | None = None) -> dict:
     pairs of failed attempts the grouping put together. The `unknown` failures cannot be
     grouped (no resource): counted as ungrouped.
     """
-    window = window_s or config.RESOURCE_WINDOW_S
+    window = window_s or config.window_for("node")
     rows = [r for r in classify(attempts) if r["label"] in LABEL_MAP]
     rows.sort(key=lambda r: r["attempt"].end)
     last: dict[tuple, int] = {}

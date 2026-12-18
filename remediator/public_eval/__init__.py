@@ -85,7 +85,7 @@ def report(dataset: str, path: str, split: str = "dev", sample: int | None = Non
         sel = [a for a in attempts if a.app in part]
         rows = evaluate.classify(sel)
         out["classification"] = {"apps": len(part), **evaluate.classification_report(rows)}
-        out["grouping"] = [evaluate.grouping_report(sel, w) for w in (None, 1800, 600)]
+        out["grouping"] = [evaluate.grouping_report(sel, w) for w in (86400, None, 600)]
     pts = evaluate.decision_points(attempts, capped=capped)
     out["decision_points"] = len(pts)
     out["rerun"] = evaluate.rerun_report(pts, attempts, split)

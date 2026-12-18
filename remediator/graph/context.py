@@ -67,7 +67,7 @@ def judgment_context(conn, *, run, ids, ev: dict, failure_id: int, cls: dict, as
     for infra in ctx["q3"] or []:
         if says_down(infra, cls["error_code"]) and ctx["infra_group"] is None:
             ctx["infra_group"] = step("infra incident", lambda i=infra: queries.group_by_infra(
-                conn, failure_id, as_of, config.INFRA_WINDOW_S, i))
+                conn, failure_id, as_of, config.window_for(i.get("kind")), i))
             if ctx["infra_group"] and ctx["infra_group"]["incident_id"]:
                 ctx["infra_group"]["infra"] = infra
             else:

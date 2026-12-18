@@ -90,3 +90,12 @@ def test_a_lost_node_is_read_and_left_to_a_human(ruleset, healthy):
     healthy["log"]["node_lost"] = True
     assert classify(healthy)["error_code"] == "node_lost"
     assert _action(ruleset, "node_lost") == "escalate"
+
+
+def test_the_grouping_window_depends_on_the_kind_of_resource(monkeypatch):
+    from remediator import config
+    assert config.window_for("node") == 1800
+    assert config.window_for("catalog") == 600
+    assert config.window_for("something-else") == config.INFRA_WINDOW_S
+    monkeypatch.setenv("REMEDIATOR_WINDOW_NODE_S", "60")
+    assert config.window_for("node") == 60
