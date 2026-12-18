@@ -2,11 +2,12 @@
 
 [![test](https://github.com/DE-Dobby/job-remediator/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DE-Dobby/job-remediator/actions/workflows/test.yml)
 
-Classifies why a job failed and decides what to do about it: change the one setting that
-matches the cause and re-run, re-run as-is (now or after a delay), or stop and leave it
-for a human. A job that does not fail but hangs past its deadline is judged the same
-way, from what it was doing, and stopped. Today it handles Spark jobs on Kubernetes
-(spark-operator) scheduled by Airflow, and plain Airflow tasks from their task logs.
+When a batch job fails, job-remediator decides whether it is safe to run it again, and
+if it is, fixes the cause and runs it: it changes the one setting that matches the
+failure (more memory, more partitions), or re-runs as-is, now or after a delay. It
+never re-runs a job that may already have written its output; that failure is left for a
+person, with the evidence. A job that hangs past its deadline is judged the same way and
+stopped.
 
 > Experimental. Runs on a local k3d cluster; not run in production yet.
 
@@ -45,21 +46,24 @@ why:
 ```
 
 This is a simulation on recorded evidence: nothing is submitted, stored or re-run. The
-full walkthrough on a local cluster follows below.
+setup on a local cluster is in [docs/install.md](docs/install.md#the-local-k3d-stack).
 
-## Why
+## What it supports
 
-A batch job fails at 3 a.m. Nobody looks at it until morning. Then someone reads the
-driver log, guesses, and doubles the memory. If the guess was wrong, the job fails again;
-if it was right, the job now holds more memory than it needs.
+| Job | How it is read | How it is attached |
+|---|---|---|
+| Spark on Kubernetes (spark-operator) | `SparkApplication`, pods, driver log, History Server | `RemediatedSparkJob` in Airflow: full evidence, settings adjusted, hung jobs stopped |
+| `spark-submit` run by an Airflow task | the task log, plus what the wrapper records | `remediator spark-submit` wraps the call: settings adjusted and kept (Standalone, `local[N]`, YARN) |
+| Plain Airflow tasks | the task log | the cluster policy, with no DAG changes: re-run as-is, later, or stopped |
 
-Many of these failures have a known cause and a known response, and not all of them are
-configuration problems: a commit lost to a concurrent writer only needs a re-run, an
-upstream partition that has not landed needs a wait, a missing class needs a person.
-This project makes that decision from the evidence the failure leaves behind, and
-records every failure and decision so later ones can build on them.
+Airflow 3.3 and 3.4 (the retry policy needs 3.3). 42 error types and 47 rules.
 
-## How it works
+It does not handle streaming jobs, schedulers other than Airflow, or job types other
+than Spark and Airflow tasks. It was not run against a real YARN or Standalone cluster,
+and most error types are detected by name and were never produced on a cluster. What is
+and is not verified: [docs/limitations.md](docs/limitations.md).
+
+## How it decides
 
 ```mermaid
 flowchart LR
@@ -67,13 +71,12 @@ flowchart LR
   AD <--> C["core<br/>judge · overrides · stop"]
   C <--> J["job type<br/>(Spark)"]
   J -->|CR · pods · log · History Server| K["Spark job<br/>(cluster)"]
-  C <--> F[("Postgres<br/>ops")]
+  C <--> F[("Postgres<br/>ledger")]
 ```
 
-1. **Collect** signals from outside the job: the `SparkApplication` CR, pod exit codes,
-   the driver log, the Spark History Server, or an Airflow task log.
-2. **Classify** the failure into an error type.
-3. **Decide** by the rule stored in Postgres for that error type:
+1. **Rules.** Signals from outside the job (the `SparkApplication`, pod exit codes, the
+   driver or task log, the History Server) give an error type, and the rule stored in
+   Postgres for that type gives the action:
 
    | Action | What happens |
    |---|---|
@@ -82,27 +85,36 @@ flowchart LR
    | `retry_after` | the job re-runs as-is after a delay |
    | `escalate` | no re-run; the failure is marked for a human |
 
-4. **Re-run** through Airflow's `retry_policy`, with every setting changed so far.
-5. **Stop** (`escalate`) when the attempts are used up, the setting reached its ceiling,
-   the value would fit on no node, the same failure keeps recurring, or the job's
-   outputs are declared unsafe to write twice.
-6. **Keep what worked.** Settings of a run that succeeded are applied to later runs of
-   that job, and tried one step lower again after a while
-   (`remediator overrides list` shows them).
 
-The cluster is read through the Kubernetes API (kubeconfig or in-cluster, several
-namespaces, the RBAC role in [`infra/rbac`](infra/rbac/remediator.yaml)), and
-`remediator cleanup` deletes the SparkApplications and pods of judged attempts past a
-retention: [docs/kubernetes.md](docs/kubernetes.md).
+2. **Judges, optional.** Two models can score the candidates: Jev, an external service,
+   and a small classifier trained on the ledger. Both run in **shadow** by default:
+   their scores are stored and compared with what happened, and decide nothing
+   ([docs/jev.md](docs/jev.md), [docs/classifier.md](docs/classifier.md)). A chat model
+   can add advice on an escalated failure, never a decision
+   ([docs/advice.md](docs/advice.md)).
+3. **Human.** `escalate` fails the task with the reason and marks the failure in the
+   ledger (`make failures` lists them).
+
+Safety defaults:
+
+- **A re-run nobody declared safe is held, not made.** Before any re-run the job's
+  declared outputs ([`config/job_outputs.yaml`](config/job_outputs.yaml), `make outputs`)
+  are checked: a job declared unsafe to run twice, or not declared at all, is escalated
+  after a failure that may have left a write (`REMEDIATOR_RERUN_UNKNOWN=allow` opts
+  back in). It is still re-run when the attempt cannot have written (it never started,
+  or failed before its write stage) or, for an Iceberg table declared
+  `commit_check: iceberg`, when the catalog holds no snapshot the attempt committed
+  ([docs/rerun-safety.md](docs/rerun-safety.md)).
+- **It stops** when the attempts are used up, a setting reached its ceiling, the value
+  would fit on no node, or the same failure keeps recurring.
+- **The cluster policy is off by default**, and `observe` mode only records what the
+  rules would decide.
+- **Settings that worked are kept** for later runs of that job and tried one step lower
+  after a while (`remediator overrides list`).
 
 Every failure, its evidence and the decision are stored in Postgres, so a classifier
-change can be replayed against past failures (`make reclassify`) and the failures
-waiting for a human are one query (`make failures`). Details:
-[docs/how-it-works.md](docs/how-it-works.md).
-
-## What it handles
-
-42 error types and 47 rules. Rules are rows in Postgres, not code.
+change can be replayed against past failures (`make reclassify`). The error types, by
+group; the full tables are in [docs/failure-types.md](docs/failure-types.md):
 
 | Group | Examples | Typical action |
 |---|---|---|
@@ -112,67 +124,22 @@ waiting for a human are one query (`make failures`). Details:
 | Plain Airflow tasks | `permission_denied`, `service_unreachable`, `http_read_timeout`, `freshness_not_met`, `validation_failed`, `upstream_failure_reported`, `remote_command_failed`, `task_timeout` | `escalate` or `retry_after` |
 | Hangs (timed-out attempts) | `hang_no_executors`, `hang_stuck_stage`, `hang_stuck_commit`, `timeout_unknown` | re-run once, or `escalate` |
 
-The memory types, `commit_conflict` and two hang types were reproduced on a cluster with
-the twelve jobs in [`faults/`](faults/); most of the others are detected by name and
-were not. The full tables, with the evidence for each type and what was reproduced, are
-in [docs/failure-types.md](docs/failure-types.md).
+## Install and use
 
-Before any re-run, the job's declared outputs are checked: a job declared unsafe to run
-twice, or not declared at all, is escalated instead (set `REMEDIATOR_RERUN_UNKNOWN=allow`
-to re-run undeclared jobs), unless the failed attempt shows it had not reached its write
-(it never started, or it failed before its write stage), or, for an Iceberg table
-declared `commit_check: iceberg`, the table's catalog holds no snapshot the attempt
-committed ([docs/rerun-safety.md](docs/rerun-safety.md)).
-
-## Quick start
-
-Requires Docker (~8 GiB for containers), k3d 5.9+, kubectl, helm and Python 3.13.
+Python 3.10 or newer, from a checkout (it is not on PyPI):
 
 ```sh
-cp .env.example .env
-make up                 # k3d cluster, MinIO, Postgres, spark-operator, History Server
-
-python3.13 -m venv .venv
-.venv/bin/pip install "apache-airflow[cncf-kubernetes,postgres]==3.3.2" \
-  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
-.venv/bin/pip install duckdb pytest
-make airflow-up         # Airflow UI at http://localhost:8081
-make data               # TPC-DS (SF=1) and synthetic source data
-```
-
-Trigger one of the failure-reproduction DAGs, then look at what was decided:
-
-```sh
-. infra/airflow/env.sh
-.venv/bin/airflow dags trigger spark_udf_oom_killed
-make failures
-```
-
-The cluster keeps its data (Postgres with the ledger, MinIO, jars) outside the checkout,
-in `~/.local/share/job-remediator/k3d-data`; `REMEDIATOR_DATA_DIR` moves it, and
-`make down` leaves it in place. Keep the filled-in `.env` next to it, as
-`~/.local/share/job-remediator/stack.env`, and link it into each checkout
-(`ln -s ~/.local/share/job-remediator/stack.env .env`): the credentials then outlive a
-checkout the same way the data does.
-
-`make help` lists every target and `make test` runs the tests (no cluster needed). Full
-Airflow setup: [`infra/airflow/README.md`](infra/airflow/README.md). The other
-reproduction jobs, including the commit conflict and the hangs:
-[docs/reproduction-jobs.md](docs/reproduction-jobs.md).
-
-### Only the package
-
-To use it against your own Postgres, without the local stack (Python 3.10+):
-
-```sh
-python3 -m venv .venv && .venv/bin/pip install .
+pip install .                                  # the core, the collectors and the `remediator` command
 export REMEDIATOR_DB_DSN="postgresql://user:password@host:5432/ops"
-.venv/bin/remediator db-init --create-db    # schema, migrations and seed; safe to run again
+remediator db-init --create-db                 # the ledger: schema, migrations, seed; safe to run again
 ```
 
-Extras, upgrades and what `db-init` does: [docs/install.md](docs/install.md).
+Extras for Airflow, Kubernetes, the classifier and Iceberg, the supported Airflow
+versions and the full local k3d setup (cluster, MinIO, Postgres, spark-operator,
+Airflow, the reproduction DAGs) are in [docs/install.md](docs/install.md). `make help`
+lists every Makefile target and `make test` runs the tests (no cluster needed).
 
-## Attaching it to Airflow
+### Attaching it to Airflow
 
 | Way | What it covers | DAG change |
 |---|---|---|
@@ -193,7 +160,7 @@ make airflow-up
 How to enable it elsewhere, what each mode changes and what it cannot do:
 [docs/airflow.md](docs/airflow.md).
 
-## Configuration
+### Configuration
 
 - **Environment**: the cluster context, History Server URL and ops database address
   default to the local stack. Every `REMEDIATOR_*` variable is listed in
@@ -201,11 +168,8 @@ How to enable it elsewhere, what each mode changes and what it cannot do:
 - **Rules**: `error_types` and `remediation_rules` in Postgres, seeded from
   [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql). Change steps, delays or
   actions with an `UPDATE`.
-- **Declared outputs**: [`config/job_outputs.yaml`](config/job_outputs.yaml) says which
-  tables a job writes and whether a re-run is safe; load it with `make outputs`. A job
-  that is not declared re-run safe is **held for a human, not re-run**; the same goes
-  when judging fails. `REMEDIATOR_RERUN_UNKNOWN=allow` opts back in
-  ([docs/rerun-safety.md](docs/rerun-safety.md#the-default-is-to-hold)).
+- **Declared outputs**: [`config/job_outputs.yaml`](config/job_outputs.yaml), loaded
+  with `make outputs`.
 
 ## Roadmap
 
@@ -222,6 +186,11 @@ Done:
 - [x] First version of the knowledge graph ([docs/ontology.md](docs/ontology.md),
       section 8) as ledger tables: identity, one decision per failure with its outcome,
       incidents, and a model (Jev) scoring candidates in shadow mode
+- [x] `remediator spark-submit`: settings adjusted and kept for a task that runs
+      `spark-submit` itself
+- [x] Airflow 3.3 and 3.4, both tested in CI
+- [x] A small classifier trained on the ledger, shadow only (`REMEDIATOR_MODEL=shadow`,
+      `remediator model train`)
 
 Next:
 
@@ -236,9 +205,7 @@ Next:
 - [ ] Graph: run against the live Jev API, collect outcomes and human labels, set
       thresholds from them and open `suggest` mode for one error type. Later: lineage
       read from the jobs, upstream and infrastructure incidents, `auto` mode
-- [ ] Use history further: a value that fixed a job is kept for its later runs; next,
-      learn from fixes of similar jobs
-- [x] A small classifier trained on the ledger, shadow only (`REMEDIATOR_MODEL=shadow`, `remediator model train`)
+- [ ] Use history further: learn from fixes of similar jobs
 - [ ] Hand failures no rule matches (`unknown`) to a model, suggest-only at first
 - [ ] More scheduler adapters (Dagster, Argo, Prefect) and job types (Kubernetes pods,
       SQL engines, external sources)

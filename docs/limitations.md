@@ -43,13 +43,12 @@ The rest is here.
   log ends there. An exception logged earlier and recovered from (a commit Iceberg
   retried, a class probed and not found, a traceback a script caught) no longer labels
   the failure. Only when the log does not show what the driver died with (an executor
-  lost, a driver killed from outside) is every exception in the log read, as before,
+  lost, a driver killed from outside) is every exception in the log read,
   and such a recovered exception can still label it. Memory and exit-code signals are
-  read before either. A failure stored before this (classifier version 3) is read the
+  read before either. A failure stored under an older classifier version is read the
   same way when re-classified: the chain is rebuilt from its stored excerpt.
 - The recorded `error_class` and `error_text` are that same exception where the log
   shows one; otherwise the first exception that is not a known consequence.
-
 - The five plain-task types told apart by wording (`freshness_not_met`,
   `validation_failed`, `upstream_failure_reported`, `remote_command_failed`,
   `task_timeout`) come from a list of exception names and phrases, not from logs: a task
@@ -85,9 +84,8 @@ The rest is here.
   `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
   on a deliberately small driver; the rule's step is a starting value.
 - The relative steps ([how a setting steps](how-it-works.md#how-a-setting-steps)) were
-  run on the cluster through Airflow for the reproduction jobs only (2026-12-14:
-  `skew_agg` 640m to 1g, `driver_broadcast` 1g to 1536m and then refused at 2304m by the
-  node-capacity check). Their factors and caps are starting values, chosen so that the
+  run on the cluster through Airflow for the reproduction jobs only (`skew_agg` 640m to 1g,
+  `driver_broadcast` 1g to 1536m and then refused at 2304m by the node-capacity check). Their factors and caps are starting values, chosen so that the
   reproduction jobs get the values that fixed them; the 8g example is arithmetic, no job
   that size was run. A relative step only raises a setting; the
   settings that go down keep fixed steps.
@@ -107,7 +105,7 @@ The rest is here.
   attempt; it does not add one.
 - A verified setting is [re-tested one step lower](how-it-works.md#kept-settings) after
   5 completed runs or 30 days, and removed only once a run has completed on the job's
-  original value. Both numbers are placeholders. On the cluster (2026-12-14, through
+  original value. Both numbers are placeholders. On the cluster (through
   Airflow, with `REMEDIATOR_STEPDOWN_AFTER_RUNS=1`) `few_partitions`, `skew_agg` and
   `udf_pyspark_memory` each stepped back on the run after one completed with the kept
   value, failed the same way, were re-run with the kept value and completed; the
@@ -117,8 +115,8 @@ The rest is here.
     one after the first 5 runs, then one per expiry. The failed attempt spends one of
     the run's attempts. Folding the value into the job and running
     `remediator overrides clear` ends that.
-  - A job that may not be re-run (outputs declared unsafe, or undeclared with
-    `REMEDIATOR_RERUN_UNKNOWN` not set to `allow`, the default) is never re-tested: its overrides stay
+  - A job that may not be re-run (outputs declared unsafe, or undeclared, unless
+    `REMEDIATOR_RERUN_UNKNOWN=allow`) is never re-tested: its overrides stay
     until someone clears them. So do overrides kept before migration 10, whose original
     value is not recorded; `remediator overrides list` shows them with original `-`.
   - A step back that fails for an unrelated reason (a throttled request, say) still

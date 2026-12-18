@@ -3,7 +3,7 @@
 Twelve jobs in [`faults/`](../faults/) produce failures on the local cluster; their
 settings are in [`faults/jobs.yaml`](../faults/jobs.yaml) and each has a DAG
 (`spark_<job>`) in [`dags/spark_jobs.py`](../dags/spark_jobs.py). Bring the stack up
-first ([quick start](../README.md#quick-start)).
+first ([quick start](install.md#the-local-k3d-stack)).
 
 | Jobs | What they reproduce |
 |---|---|

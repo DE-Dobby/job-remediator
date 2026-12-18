@@ -14,7 +14,7 @@ python3 -m venv .venv
 
 That installs the core, the collectors, the command and the ledger's SQL, with two
 dependencies: `psycopg2-binary` and `PyYAML`. `pip install -e .` installs it in place
-instead, for working on the code. The local k3d stack of the README does not need
+instead, for working on the code. The local k3d stack below does not need
 either: its Makefile runs the code from the checkout.
 
 | Extra | Adds | For |
@@ -94,6 +94,43 @@ that `make up` needs no Python environment. Both run the files of
 [`infra/sql`](../infra/sql) in one order: `01-ops-schema.sql` once, every
 `NN-ops-migrate-*.sql` in name order, then `02-ops-seed.sql`. A new migration is a new
 file with the next number; neither has a list to update.
+
+## The local k3d stack
+
+Requires Docker (~8 GiB for containers), k3d 5.9+, kubectl, helm and Python 3.13.
+
+```sh
+cp .env.example .env
+make up                 # k3d cluster, MinIO, Postgres, spark-operator, History Server
+
+python3.13 -m venv .venv
+.venv/bin/pip install "apache-airflow[cncf-kubernetes,postgres]==3.3.2" \
+  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
+.venv/bin/pip install duckdb pytest
+make airflow-up         # Airflow UI at http://localhost:8081
+make data               # TPC-DS (SF=1) and synthetic source data
+```
+
+Trigger one of the failure-reproduction DAGs, then look at what was decided:
+
+```sh
+. infra/airflow/env.sh
+.venv/bin/airflow dags trigger spark_udf_oom_killed
+make failures
+```
+
+The cluster keeps its data (Postgres with the ledger, MinIO, jars) outside the checkout,
+in `~/.local/share/job-remediator/k3d-data`; `REMEDIATOR_DATA_DIR` moves it, and
+`make down` leaves it in place. Keep the filled-in `.env` next to it, as
+`~/.local/share/job-remediator/stack.env`, and link it into each checkout
+(`ln -s ~/.local/share/job-remediator/stack.env .env`): the credentials then outlive a
+checkout the same way the data does.
+
+`make help` lists every target. Full Airflow setup: [`infra/airflow/README.md`](../infra/airflow/README.md). The other
+reproduction jobs, including the commit conflict and the hangs:
+[reproduction-jobs.md](reproduction-jobs.md).
+
+To use the package against your own Postgres instead, see [Creating a ledger](#creating-a-ledger).
 
 ## What an installed package does not have
 
