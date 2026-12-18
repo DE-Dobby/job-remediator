@@ -533,7 +533,8 @@ Jev first, send only ambiguous cases to a mid-priced model, store every answer s
 thresholds can be re-tuned. That was hallucination detection on English text. That it
 carries over to failure judgment is **an assumption to be tested**, in shadow mode.
 
-Here only Jev is available, so there is no second model. The cascade is
+Here only Jev is available, so there is no second model. (A small classifier trained
+on the ledger is designed separately in [classifier.md](classifier.md).) The cascade is
 **rule → Jev → human**: an ambiguous Jev score is not passed to another model.
 
 **Jev never writes an action. It scores candidates that code produced from the rules.**

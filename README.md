@@ -259,6 +259,7 @@ Next:
 | [testing.md](docs/testing.md) | tests, fixtures and CI |
 | [limitations.md](docs/limitations.md) | what it does not do and what was never verified |
 | [ontology.md](docs/ontology.md) | the design of the knowledge graph |
+| [classifier.md](docs/classifier.md) | design of a small model trained on the ledger (not built) |
 
 ## Versions
 
