@@ -148,4 +148,8 @@ The rest is here.
 
 - Migration 05 stops writing `runs` (`attempt` replaces it) and no longer applies
   overrides stored before it: they are keyed by job name, which does not say which job.
-- Nothing expires the stored Jev contexts, candidates, signals or raw evidence.
+- Nothing expires the stored Jev contexts, candidates, signals or raw evidence, or the
+  features of the small classifier (`judgment.features`).
+- The small classifier ([classifier.md](classifier.md#what-is-built)) is shadow only and
+  has never been trained on a real ledger: no accuracy is known, nothing reads its score,
+  and a type with fewer than 30 outcomes (10 runs, 3 jobs, both classes) gets none.

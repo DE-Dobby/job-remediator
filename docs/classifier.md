@@ -1,6 +1,7 @@
 # A small classifier trained on the ledger
 
-**Design only. Nothing here is built.** It adds a third judge to the chain of
+**Design, and a first version of it** ([section 8](#8-where-it-lives); what was built is
+listed in [What is built](#what-is-built)). It adds a third judge to the chain of
 [ontology.md](ontology.md#6-how-jev-uses-the-graph): a small model that learns from the
 remediator's own history. It is not an LLM and not a local chat model. It fits inside the
 existing guardrails (6.6) and replaces nothing.
@@ -11,6 +12,30 @@ rules  ->  (small model + Jev)  ->  human
 
 Rules still produce every candidate and every decision today. The model adds a score
 next to Jev's, stored the same way, read by nothing until a mode is opened.
+
+## What is built
+
+Section 8's first version, in shadow only. Everything not listed here is still design.
+
+| Part | State |
+|---|---|
+| `REMEDIATOR_MODEL` | `off` (default) or `shadow`; any other word is off. There is no `suggest` and no `auto` |
+| Features | `model.features()`: categories, counts and signal keys of section 3, stored in `judgment.features` (migration 13) at judgment time, **also when there is no model** (status `no_model`), so the training data accumulates from the day `shadow` is turned on. Never log text, messages, config values or names (a test checks that) |
+| Baseline | smoothed counts, `(succeeded + 1) / (outcomes + 2)` at the narrowest cell with at least 5 outcomes: (error type, mode, kind, setting, delay), then (error type, kind), then (kind), then all rows. No job-level cell yet; the job enters the logistic model through its counts |
+| Logistic regression | scikit-learn L2, penalty chosen on the tail of the training block; serving is plain Python from the JSON weights. Kept only if its Brier score beats the counts on the later block by more than 0.005, else the counts are the model (`evaluation.chosen`) |
+| Model file | `model.json` (and `model-<version>.json`) in `REMEDIATOR_MODEL_DIR`, JSON; the version is a hash of its content. Loading refuses another ledger schema or feature version: that is `no_model` |
+| `remediator model train` | one row per run and incident, time split per job (the later 30% of each job tests), the minimum data of section 6 per error type (`REMEDIATOR_MODEL_MIN_OUTCOMES`, 10 runs, 3 jobs, both classes); production rows only unless `--env`. Refuses, saying how much there is, when no type has enough |
+| `remediator model eval` | writes nothing: the later block scored by the rules alone, the counts, the logistic model and Jev's stored scores, with a reliability table |
+| `remediator model explain [--failure ID]` | the weights and counts, and for a failure the stored features and what moved its score |
+| `remediator label <decision> [--appropriate yes\|no] [--safety-violation TEXT]` | writes `outcome.appropriate` / `safety_violation` |
+| Optional extra | `pip install 'job-remediator[model]'` (scikit-learn); without it `train` builds the counts and says the logistic model was not tried |
+
+Not built: thresholds and `suggest`/`auto`, the cascade with Jev, calibration (the
+reliability table is only reported), held-out jobs, the drift check, the retrain cadence,
+the `model_version` check on the judge, the Airflow-history bootstrap, the unknown-type
+head and gradient-boosted trees. Nothing reads the score: `REMEDIATOR_MODEL=shadow` changes
+no decision. It has run on synthetic ledger rows and a real Postgres in tests only; no real
+ledger has trained it, so there are no accuracy numbers.
 
 ## 1. What it predicts
 

@@ -48,6 +48,22 @@ jobs:
       - name: make test
         run: make test
 
+  model:
+    name: classifier tests (scikit-learn installed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the package with the model extra
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install ".[model]" pytest
+      - name: The logistic model tests run, none is skipped for want of scikit-learn
+        run: .venv/bin/python -m pytest tests/test_model.py -q -rs
+
   wheel:
     name: wheel and demo (Python 3.10, the minimum)
     runs-on: ubuntu-latest

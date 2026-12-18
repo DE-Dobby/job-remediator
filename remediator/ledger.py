@@ -718,13 +718,83 @@ def store_judgment(conn, candidate_id: int, j: dict) -> None:
         cur.execute("""
             INSERT INTO judgment (candidate_id, judge, judge_version, prompt_version, policy_id,
                                   score, status, context, context_as_of, input_tokens,
-                                  output_tokens, latency_ms)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  output_tokens, latency_ms, features)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (candidate_id, judge, judge_version, prompt_version) DO NOTHING""",
                     (candidate_id, j["judge"], j["judge_version"], j["prompt_version"],
                      j.get("policy_id"), j.get("score"), j["status"], _json(j.get("context")),
                      j["context_as_of"], j.get("input_tokens"), j.get("output_tokens"),
-                     j.get("latency_ms")))
+                     j.get("latency_ms"), _json(j.get("features"))))
+    conn.commit()
+
+
+def model_rows(conn, cut=None) -> list[dict]:
+    """Return what a model is trained on: one row per decided candidate that has a final
+    result and the features the model saw when it was judged.
+
+    Only final results (succeeded, failed_same, failed_other) observed by `cut`, only a
+    chosen candidate (the others were never run), and only a judgment that stored
+    features (REMEDIATOR_MODEL=shadow was on). Jev's stored score is there too, for
+    comparison; so is the incident, to count an outage once.
+
+    Returns:
+        dicts of decision_id, failure_id, job_id, job_run_id, incident_id, decided_at,
+        observed_at, error_code, status, env, features, jev_score, ordered by decided_at.
+    """
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT d.decision_id, f.failure_id, f.job_id, f.job_run_id, d.decided_at,
+                   o.observed_at, d.error_code, o.status, o.env, m.features, jv.score AS jev_score,
+                   (SELECT min(i.incident_id) FROM incident_member i
+                     WHERE i.failure_id = f.failure_id) AS incident_id
+            FROM decision d
+            JOIN outcome  o ON o.decision_id = d.decision_id
+            JOIN failures f ON f.failure_id = d.failure_id
+            JOIN LATERAL (SELECT features FROM judgment
+                           WHERE candidate_id = d.candidate_id AND judge = 'model'
+                             AND features IS NOT NULL
+                           ORDER BY created_at, judgment_id LIMIT 1) m ON true
+            LEFT JOIN LATERAL (SELECT score FROM judgment
+                                WHERE candidate_id = d.candidate_id AND judge = 'jev'
+                                  AND status = 'ok'
+                                ORDER BY created_at DESC, judgment_id DESC LIMIT 1) jv ON true
+            WHERE d.candidate_id IS NOT NULL
+              AND o.status IN ('succeeded', 'failed_same', 'failed_other')
+              AND (%s::timestamptz IS NULL OR o.observed_at <= %s)
+            ORDER BY d.decided_at, d.decision_id""", (cut, cut))
+        rows = [dict(r) for r in cur.fetchall()]
+    conn.commit()
+    return rows
+
+
+def label_outcome(conn, decision_id: int, appropriate: str | None,
+                  safety_violation: str | None) -> bool:
+    """Record a person's label on a decision's outcome. Returns False if there is none.
+
+    Args:
+        appropriate: 'yes', 'no' or None to leave it as it is.
+        safety_violation: free text naming what was unsafe, '' to clear it, None to leave it.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE outcome SET appropriate = COALESCE(%s, appropriate),
+                                          safety_violation = CASE WHEN %s::text IS NULL
+                                            THEN safety_violation ELSE NULLIF(%s, '') END
+                       WHERE decision_id = %s""",
+                    (appropriate, safety_violation, safety_violation, decision_id))
+        found = cur.rowcount == 1
+    conn.commit()
+    return found
+
+
+def record_model_version(conn, v: dict) -> None:
+    """Record a trained model: version, kind, versions it was built under, cut, rows and
+    the evaluation numbers. A version already recorded is left as it is."""
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO model_version (version, kind, feature_version, schema_version,
+                                                  training_cut, rows, evaluation)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (version) DO NOTHING""",
+                    (v["version"], v["use"], v["feature_version"], v["schema_version"],
+                     v.get("cut"), v["rows"], _json(v["evaluation"])))
     conn.commit()
 
 

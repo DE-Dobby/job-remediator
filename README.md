@@ -238,6 +238,7 @@ Next:
       read from the jobs, upstream and infrastructure incidents, `auto` mode
 - [ ] Use history further: a value that fixed a job is kept for its later runs; next,
       learn from fixes of similar jobs
+- [x] A small classifier trained on the ledger, shadow only (`REMEDIATOR_MODEL=shadow`, `remediator model train`)
 - [ ] Hand failures no rule matches (`unknown`) to a model, suggest-only at first
 - [ ] More scheduler adapters (Dagster, Argo, Prefect) and job types (Kubernetes pods,
       SQL engines, external sources)
@@ -260,7 +261,7 @@ Next:
 | [testing.md](docs/testing.md) | tests, fixtures and CI |
 | [limitations.md](docs/limitations.md) | what it does not do and what was never verified |
 | [ontology.md](docs/ontology.md) | the design of the knowledge graph |
-| [classifier.md](docs/classifier.md) | design of a small model trained on the ledger (not built) |
+| [classifier.md](docs/classifier.md) | a small model trained on the ledger: design, and its shadow-only first version |
 
 ## Versions
 

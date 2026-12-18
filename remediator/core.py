@@ -41,8 +41,8 @@ import datetime
 import fnmatch
 from typing import Callable
 
-from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger, rules,
-                        shadow)
+from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger, model,
+                        rules, shadow)
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
 
@@ -853,6 +853,21 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                                                     cls["error_code"], c, as_of, env=config.ENV))
                 suggestion = shadow.score(conn, ledger, client, stored, context_for, policy,
                                           as_of, log)
+            if config.MODEL == "shadow" and stored:
+                # The small classifier, in shadow: its score and the features it was given
+                # are stored, nothing reads them (model.py)
+                by_key = {c["candidate_key"]: c for c in cands}
+
+                def model_features(c: dict) -> dict:
+                    return model.features(
+                        run=run, cls=cls, signal_keys=[s[0] for s in signals], candidate=c,
+                        precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
+                                                    cls["error_code"], c, as_of, env=config.ENV),
+                        group=group, provenance=ledger.error_provenance(conn, cls["error_code"]),
+                        rerun_safe=safety, max_tries=config.MAX_TRIES, asis_retries=asis,
+                        ladder=candidates.ladder(by_key.get(c["candidate_key"]) or c),
+                        env=config.ENV)
+                model.score_shadow(conn, ledger, stored, model_features, as_of, policy, log)
         except Exception as exc:           # noqa: BLE001 - shadow never changes the outcome
             log(f"shadow scoring skipped, the rule's answer stands - {type(exc).__name__}: {exc}")
             try:

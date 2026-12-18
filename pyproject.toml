@@ -29,6 +29,9 @@ kubernetes = ["kubernetes>=28"]
 # catalog needs nothing more; a SQL catalog also needs PyIceberg's own extras, e.g.
 # "pyiceberg[sql-postgres,pyarrow]" (docs/rerun-safety.md).
 iceberg = ["pyiceberg>=0.12"]
+# Training the small classifier's logistic model (`remediator model train`,
+# docs/classifier.md). Scoring, the counts baseline and the stored features need nothing.
+model = ["scikit-learn>=1.4"]
 # Jev needs nothing beyond the standard library, so it has no extra.
 test = ["pytest>=9"]
 

@@ -20,6 +20,10 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
     remediator spark-submit [--job J] [--history-url U] -- <spark-submit args>
                                                            # spark-submit, settings applied
+    remediator model train [--cut TS] [--env production|reproduction]
+    remediator model eval [--env E]                        # the small classifier, shadow only
+    remediator model explain [--failure ID]
+    remediator label <decision_id> [--appropriate yes|no] [--safety-violation TEXT]
     remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
                                                            # the side judge (async mode)
 
@@ -41,7 +45,7 @@ import psycopg2
 import yaml
 
 from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, ledger,
-                        rules, sidejudge)
+                        model, rules, sidejudge)
 from remediator.errors import JobNotFound
 from remediator.jobtypes import airflow_api
 
@@ -303,6 +307,77 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print,
     return rows
 
 
+def model_command(args) -> int:
+    """`remediator model train | eval | explain` and `remediator label`: the small classifier."""
+    if args.cmd == "label":
+        if args.appropriate is None and args.safety_violation is None:
+            raise SystemExit("label: give --appropriate and/or --safety-violation")
+        conn = ledger.connect()
+        try:
+            found = ledger.label_outcome(conn, args.decision, args.appropriate,
+                                         args.safety_violation)
+        finally:
+            conn.close()
+        if not found:
+            raise SystemExit(f"label: decision {args.decision} has no outcome")
+        print(f"decision {args.decision} labelled")
+        return 0
+    if args.model_cmd == "explain":
+        mdl = model.load()
+        if mdl is None:
+            raise SystemExit(f"no model in {config.MODEL_DIR} (or one built under another "
+                             f"schema or feature set): `remediator model train` first")
+        out = model.explain(mdl)
+        if args.failure:
+            conn = ledger.connect()
+            try:
+                rows = [r for r in ledger.model_rows(conn) if r["failure_id"] == args.failure]
+            finally:
+                conn.close()
+            if not rows:
+                raise SystemExit(f"failure {args.failure}: no stored features of a decided, "
+                                 f"observed candidate")
+            f = rows[0]["features"]
+            out["failure"] = {"features": f, "score": mdl.score(f),
+                              "contributions": model.contributions(mdl, f)}
+        print(json.dumps(out, indent=1, default=str))
+        return 0
+    conn = ledger.connect()
+    try:
+        raw = ledger.model_rows(conn, args.cut)
+    finally:
+        conn.close()
+    env = None if args.env == "all" else args.env
+    if args.model_cmd == "eval":
+        rows = model.dataset(raw, env)
+        gate = model.type_gate(rows)
+        print(json.dumps({"rows": len(rows), "env": args.env, "types": gate}, indent=1))
+        if not any(t["ok"] for t in gate.values()):
+            print("not enough data for any error type: counts decide")
+            return 0
+        tr, te = model.split([r for r in rows if gate[r["features"]["cat"]["error_code"]]["ok"]])
+        lg = None
+        try:
+            lg = model.fit_logistic(tr)
+        except model.ModelError as exc:
+            print(f"logistic model: {exc}")
+        print(json.dumps(model.compare(tr, te, lg), indent=1))
+        return 0
+    try:
+        data = model.train(raw, args.cut, env)
+    except model.ModelError as exc:
+        raise SystemExit(f"model train: {exc}")
+    where = model.save(data)
+    conn = ledger.connect()
+    try:
+        ledger.record_model_version(conn, {**data, "evaluation": data["evaluation"]})
+    finally:
+        conn.close()
+    print(f"model {data['version']} ({data['use']}) from {data['rows']} outcome(s) written to "
+          f"{where}; {data['evaluation']['why']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. See the module docstring for the usage forms."""
     ap = argparse.ArgumentParser(
@@ -321,6 +396,29 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("spark-submit", add_help=False,
                    help="run spark-submit from an Airflow task with the remediator's "
                         "settings applied: remediator spark-submit [--job J] -- <args>")
+    p = sub.add_parser("model", help="the small classifier trained on the ledger, shadow "
+                                     "only: train, eval, explain")
+    msub = p.add_subparsers(dest="model_cmd", required=True)
+    for name, text in (("train", "train a model on the stored outcomes and write it to "
+                                 "REMEDIATOR_MODEL_DIR"),
+                       ("eval", "compare the model with the counts and the rules on a later "
+                                "block; writes nothing"),
+                       ("explain", "print what the model rests on; with --failure, what moved "
+                                   "one candidate's score")):
+        m = msub.add_parser(name, help=text)
+        if name != "explain":
+            m.add_argument("--cut", help="only outcomes observed by this ISO time")
+            m.add_argument("--env", default="production",
+                           choices=["production", "reproduction", "all"],
+                           help="the environment trained on (default: production; "
+                                "reproduction rows are not mixed in)")
+        else:
+            m.add_argument("--failure", type=int, help="a failure_id")
+    p = sub.add_parser("label", help="record a person's label on a decision: was it "
+                                     "appropriate, was it unsafe")
+    p.add_argument("decision", type=int, help="the decision_id")
+    p.add_argument("--appropriate", choices=["yes", "no"])
+    p.add_argument("--safety-violation", help="what was unsafe ('' clears it)")
     sub.add_parser("demo", help="judge three bundled sample failures offline: no cluster, "
                                 "database, key or network; a simulation, nothing is re-run")
     p = sub.add_parser("db-init", help="create the ledger in a Postgres, or upgrade it: "
@@ -419,6 +517,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "demo":
         return demo.run()
+    if args.cmd in ("model", "label"):
+        try:
+            return model_command(args)
+        except (psycopg2.Error, RuntimeError) as exc:
+            raise SystemExit(f"{args.cmd}: {str(exc).strip()}")
     if args.cmd == "judge-pending":
         if args.loop:
             sidejudge.serve(args.interval, not args.observe, args.limit)

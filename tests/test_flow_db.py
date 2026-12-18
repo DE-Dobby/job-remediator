@@ -37,6 +37,7 @@ def db(monkeypatch, evidence):
                   "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
                   "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
                   "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql",
+                  "13-ops-migrate-model.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -526,3 +527,18 @@ def test_cleanup_reads_from_the_ledger_which_units_are_done_with(db, monkeypatch
     del deleted[:]
     core.cleanup(retention_s=86400, classified=True, log=db["log"].append)
     assert sorted(d[0] for d in deleted) == sorted([rows[0][3], rows[1][3], "by-hand"])
+
+
+def test_the_model_in_shadow_stores_its_features_through_the_real_ledger(db, monkeypatch, tmp_path):
+    """REMEDIATOR_MODEL=shadow: a judgment row with the features, status no_model without a
+    model file; the decision is the rule's, as without it."""
+    from remediator import config
+    monkeypatch.setattr(config, "MODEL", "shadow")
+    monkeypatch.setattr(config, "MODEL_DIR", tmp_path)
+    _, d = db["play"]("orders", "r1", {1: "commit_conflict"})
+    assert d.action == "retry_after"
+    assert db["q"]("""SELECT judge, status, score, features->>'version',
+                            features->'cat'->>'error_code', features->'cat'->>'kind'
+                     FROM judgment""") == [
+        ("model", "no_model", None, "1", "commit_conflict", "retry_after")]
+    assert db["q"]("SELECT count(*) FROM judgment WHERE features::text ~ 'orders'") == [(0,)]

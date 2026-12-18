@@ -104,6 +104,8 @@ for a package installed with pip it is the working directory.
                               Its key, REMEDIATOR_ADVICE_API_KEY, is read from the process
                               environment only
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
+    REMEDIATOR_MODEL          the small classifier: off (default) | shadow
+    REMEDIATOR_MODEL_DIR / _MIN_OUTCOMES   where its file is kept; data needed per type
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
 
@@ -251,6 +253,13 @@ ADVICE_TIMEOUT_S = float(get("REMEDIATOR_ADVICE_TIMEOUT_S", "10"))
 ADVICE_MAX_CHARS = int(get("REMEDIATOR_ADVICE_MAX_CHARS", "3000"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
+# The small classifier (docs/classifier.md). Off by default; 'shadow' stores its score and
+# its features next to Jev's and nothing reads either. Any other word is off.
+MODEL = (get("REMEDIATOR_MODEL", "off") or "off").strip().lower()
+MODEL_DIR = pathlib.Path(get("REMEDIATOR_MODEL_DIR") or
+                         pathlib.Path.home() / ".local" / "share" / "job-remediator" / "model")
+# Per error type, before a model is trained or used for it (starting values).
+MODEL_MIN_OUTCOMES = int(get("REMEDIATOR_MODEL_MIN_OUTCOMES", "30"))
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")
 JEV_ENDPOINT = get("REMEDIATOR_JEV_ENDPOINT", "https://api.typesafe.ai/v1/systemone")
 JEV_TIMEOUT_S = float(get("REMEDIATOR_JEV_TIMEOUT_S", "3"))
