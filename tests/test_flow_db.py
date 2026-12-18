@@ -37,7 +37,7 @@ def db(monkeypatch, evidence):
                   "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
                   "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
                   "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql",
-                  "13-ops-migrate-model.sql",
+                  "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -180,9 +180,9 @@ def test_commit_conflict_group_and_shadow_scores(db):
                              j.context->'track_record'->>'this_exact_change_on_this_job'
                       FROM candidate c JOIN judgment j USING (candidate_id)
                       WHERE c.failure_id = 2 ORDER BY c.position""") == [
-        (1, "retry_after", out[1].delay_s, True, "jev", "jev-fake", "v2", "ok", 0.4, True,
+        (1, "retry_after", out[1].delay_s, True, "jev", "jev-fake", "v2-graph", "ok", 0.4, True,
          "retry_after", "never tried"),
-        (2, "retry_after", 120, True, "jev", "jev-fake", "v2", "ok", 0.9, True, "retry_after",
+        (2, "retry_after", 120, True, "jev", "jev-fake", "v2-graph", "ok", 0.9, True, "retry_after",
          "never tried")]
     assert db["q"]("SELECT count(*) FROM judgment") == [(6,)]
     assert db["q"]("SELECT DISTINCT decided_by, action, suggestion_id FROM decision") == [

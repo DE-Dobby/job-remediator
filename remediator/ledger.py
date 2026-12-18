@@ -1027,7 +1027,9 @@ def rerun_safety(conn, job_id: int, at) -> dict:
     """Return whether a job's outputs are declared and whether a re-run is safe, as of `at`.
 
     A job is re-run safe only if it has declared outputs and every one says 'yes'. One
-    'no' makes it 'no'. Anything else, an undeclared job included, is 'unknown'.
+    'no' makes it 'no'. Anything else, an undeclared job included, is 'unknown'. Only
+    declared outputs count: a write the graph found from evidence (plan, OpenLineage)
+    says nothing about re-run safety.
 
     Returns:
         {"declared": bool, "rerun_safe": 'yes' | 'no' | 'unknown'}
@@ -1036,7 +1038,7 @@ def rerun_safety(conn, job_id: int, at) -> dict:
         cur.execute("""SELECT count(*), count(*) FILTER (WHERE rerun_safe = 'yes'),
                               count(*) FILTER (WHERE rerun_safe = 'no')
                        FROM job_output
-                       WHERE job_id = %s AND valid_from <= %s
+                       WHERE job_id = %s AND source = 'declared' AND valid_from <= %s
                          AND (valid_to IS NULL OR valid_to > %s)""", (job_id, at, at))
         n, yes, no = cur.fetchone()
     conn.commit()
@@ -1051,7 +1053,7 @@ def job_outputs(conn, job_id: int, at) -> list[dict]:
         cur.execute("""SELECT ds.kind, ds.identifier, o.rerun_safe, o.commit_check,
                               o.write_evidence
                        FROM job_output o JOIN dataset ds USING (dataset_id)
-                       WHERE o.job_id = %s AND o.valid_from <= %s
+                       WHERE o.job_id = %s AND o.source = 'declared' AND o.valid_from <= %s
                          AND (o.valid_to IS NULL OR o.valid_to > %s)
                        ORDER BY ds.kind, ds.identifier""", (job_id, at, at))
         rows = [{"kind": k, "identifier": i, "rerun_safe": s, "commit_check": c,
@@ -1140,7 +1142,8 @@ def group_commit_conflict(conn, failure_id: int, as_of, window_s: int) -> dict:
             JOIN job_output w ON w.job_id = f.job_id
              AND w.valid_from <= COALESCE(f.failed_at, f.collected_at)
              AND (w.valid_to IS NULL OR w.valid_to > COALESCE(f.failed_at, f.collected_at))
-            WHERE f.failure_id = %s""", (failure_id,))
+             AND (w.observed_at IS NULL OR w.observed_at <= %s)
+            WHERE f.failure_id = %s""", (as_of, failure_id))
         out["declared"] = cur.fetchone()[0] > 0
         cur.execute("""
             SELECT o.failure_id, o.job_id, w1.dataset_id, COALESCE(o.failed_at, o.collected_at)
@@ -1149,6 +1152,7 @@ def group_commit_conflict(conn, failure_id: int, as_of, window_s: int) -> dict:
                               AND w1.valid_from <= COALESCE(f.failed_at, f.collected_at)
                               AND (w1.valid_to IS NULL
                                    OR w1.valid_to > COALESCE(f.failed_at, f.collected_at))
+                              AND (w1.observed_at IS NULL OR w1.observed_at <= %s)
             JOIN job_output w2 ON w2.dataset_id = w1.dataset_id AND w2.job_id <> f.job_id
             JOIN failures o    ON o.job_id = w2.job_id
                               AND o.failure_id <> f.failure_id
@@ -1161,8 +1165,9 @@ def group_commit_conflict(conn, failure_id: int, as_of, window_s: int) -> dict:
                               AND w2.valid_from <= COALESCE(o.failed_at, o.collected_at)
                               AND (w2.valid_to IS NULL
                                    OR w2.valid_to > COALESCE(o.failed_at, o.collected_at))
+                              AND (w2.observed_at IS NULL OR w2.observed_at <= %s)
             WHERE f.failure_id = %s AND f.error_code = 'commit_conflict'
-            ORDER BY w1.dataset_id, 4""", (window_s, as_of, failure_id))
+            ORDER BY w1.dataset_id, 4""", (as_of, window_s, as_of, as_of, failure_id))
         found = cur.fetchall()
         if not found:
             conn.commit()

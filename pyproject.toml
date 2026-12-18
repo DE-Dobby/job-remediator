@@ -48,6 +48,7 @@ packages = [
     "remediator",
     "remediator.adapters",
     "remediator.demo",
+    "remediator.graph",
     "remediator.jobtypes",
     "remediator.jobtypes.airflow_task",
     "remediator.jobtypes.spark",
