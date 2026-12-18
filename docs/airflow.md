@@ -178,7 +178,7 @@ Spark, `REMEDIATOR_SPARK_COLLECTOR=airflow_api` says the same) with
   an error. The task is then held, or with `REMEDIATOR_RERUN_UNKNOWN=allow` the
   scheduler's own retry settings apply ([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)).
 
-Checked by hand against a local Airflow 3.3.2; the tests use a fake server.
+Checked by hand against a local Airflow 3.3.2 and 3.4.1; the tests use a fake server.
 
 ## A task that is not a Spark job
 

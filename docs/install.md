@@ -32,8 +32,25 @@ environment that already has Airflow, install without the extra.
 
 ```sh
 .venv/bin/pip install ".[airflow]" \
-  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
+  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.4.1/constraints-3.13.txt"
 ```
+
+### Supported Airflow versions
+
+**Airflow 3.3 and 3.4** (`apache-airflow>=3.3,<3.5`). The retry policy these adapters
+hook into (`RetryPolicy`, AIP-105) landed in 3.3, so nothing older works, and 3.5 has not
+been looked at. What was checked:
+
+| Version | Unit tests (CI) | Run by hand |
+|---|---|---|
+| 3.3.2 | yes | the local stack (the cluster policy, `RemediatedSparkJob`, the side judge) |
+| 3.4.1 | yes | a local api-server, scheduler and DAG processor on a Postgres: the cluster policy judging live (`act`), the `remediator spark-submit` wrapper adjusting and re-running a task, `observe` over the REST API and from the log directory |
+
+3.3.2 and 3.4.1 are the latest patches of their lines (2026-12-18). Nothing in the adapters
+needed changing for 3.4: the policy's hooks, the JSON task log and the `/api/v2`
+endpoints it reads behave as on 3.3. `RemediatedSparkJob` on 3.4.1 was run against the
+unit tests only, not a cluster. Airflow 3.4 needs `asyncpg` when the metadata database
+is Postgres (`pip install asyncpg`, with the constraints file).
 
 To build a wheel and install that elsewhere: `pip install build`, `python -m build`,
 then `pip install dist/job_remediator-0.1.0-py3-none-any.whl`.

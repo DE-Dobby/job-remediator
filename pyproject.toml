@@ -19,7 +19,7 @@ dependencies = [
 # The Airflow adapters (remediator.adapters). Install it with Airflow's constraints
 # file for your Airflow and Python versions (docs/install.md).
 airflow = [
-    "apache-airflow>=3.3",
+    "apache-airflow>=3.3,<3.5",
     "apache-airflow-providers-cncf-kubernetes>=10.22",
 ]
 # The 'kubernetes' collector (REMEDIATOR_SPARK_COLLECTOR, the default) and `remediator

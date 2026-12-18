@@ -19,12 +19,15 @@ leaves.
 | one, the commit-conflict writer | its log is the real driver log of the Docker run, the rest is hand-built |
 | four, jobs that hung (`hang_*.json`, `timeout_*.json`) | the collector's output over a hand-written SparkApplication, pods, driver log and REST answers (`tests/test_hang.py`) |
 | what a failed attempt wrote (`tests/test_write_evidence.py`) | hand-written History Server answers in the shape Spark 4.1.4 gave on the cluster |
-| thirteen Airflow task logs (`tests/fixtures/task_logs/`) | hand-written, with made-up tables, hosts and paths |
+| twenty-one Airflow task logs (`tests/fixtures/task_logs/`) | hand-written, with made-up tables, hosts and paths |
 
 Of the task logs, five are for Spark inside a task (two follow failures read in
-production logs, two are written from a job's exit codes, one did not fail) and eight
-are for plain tasks (`plain/`), in the wording Python, requests and the Airflow task SDK
-print.
+production logs, two are written from a job's exit codes, one did not fail) and sixteen
+are for plain tasks (`plain/`): eight in the wording Python, requests and the Airflow task
+SDK print, seven for the [types told apart by wording](failure-types.md#plain-tasks-told-apart-by-wording)
+(written from the cited sources, never seen in a real log), and one of what the
+`remediator spark-submit` wrapper writes. `tests/test_spark_submit.py` runs the wrapper
+against a fake `spark-submit` program (`tests/fakespark.py`).
 
 ## With PyIceberg
 
@@ -43,7 +46,8 @@ an empty schema, twice, over an older ledger, and with a migration that fails.
 
 ## CI
 
-`.github/workflows/test.yml` runs `make test` twice on every push and pull request to
-`main`: once with Airflow installed, so the adapter tests run, and once against a
-Postgres 17 with `REMEDIATOR_TEST_DSN` set. It installs `requirements-test.txt`, uses no
-secrets and never calls Jev; the tests about the private evaluation set are skipped.
+`.github/workflows/test.yml` runs `make test` on every push and pull request to `main`:
+once per supported Airflow version (3.3.2 and 3.4.1, each under its own constraints file, so
+the adapter tests run), and once against a Postgres 17 with `REMEDIATOR_TEST_DSN` set. It
+uses no secrets and never calls Jev; the tests about the private evaluation set are
+skipped.

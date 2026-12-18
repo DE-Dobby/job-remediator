@@ -66,9 +66,9 @@ VOCABULARY = {
     "freshness_not_met": (
         ("FreshnessError", "FreshnessCheckFailed", "StaleDataError", "DataNotFreshError",
          "LagExceededError", "LagThresholdExceeded"),
-        ("freshness check", "freshness threshold", "freshness sla", "data is stale",
-         "stale data", "not fresh", "lag exceeds", "lag exceeded", "lag threshold",
-         "data is older than", "is behind by", "no new data", "latest partition is older")),
+        ("freshness", "is stale", "are stale", "stale data", "not fresh", "lag exceeds",
+         "lag exceeded", "lag threshold", "is lagging", "data is older than", "is too old",
+         "is behind by", "no new data", "latest partition is older")),
     "validation_failed": (
         ("ValidationError", "DataValidationError", "DataQualityError", "DataQualityCheckFailed",
          "ExpectationValidationError", "SchemaValidationError", "CheckFailure"),

@@ -268,7 +268,7 @@ Next:
 |---|---|
 | Spark | 4.1.4 |
 | Iceberg (commit-conflict jobs only) | 1.12.0 (`iceberg-spark-runtime-4.1_2.13`) |
-| Airflow | 3.3.2 |
+| Airflow | 3.3.2 (the local stack); 3.3 and 3.4 supported ([docs/install.md](docs/install.md#supported-airflow-versions)) |
 | apache-airflow-providers-cncf-kubernetes | 10.22.0 |
 | kubeflow spark-operator | chart 2.5.2 |
 | k3s / k3d | v1.34.12-k3s1 / 5.9.0 |

@@ -18,9 +18,20 @@ concurrency:
 
 jobs:
   unit:
-    name: unit tests (with the Airflow adapter)
+    name: unit tests (Airflow ${{ matrix.airflow }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The supported range: the latest patch of 3.3 and of 3.4 (docs/install.md).
+        # Each is installed with its own constraints file. Airflow 3.4.1 pins newer
+        # PyYAML, so the test requirements are installed unpinned under that file.
+        include:
+          - airflow: "3.3.2"
+            requirements: "-r requirements-test.txt"
+          - airflow: "3.4.1"
+            requirements: "pytest PyYAML psycopg2-binary pyiceberg[sql-sqlite,pyarrow]"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,11 +39,12 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: requirements-test.txt
-      - name: Install the test requirements and Airflow 3.3.2
+      - name: Install the test requirements and Airflow ${{ matrix.airflow }}
         run: |
           python -m venv .venv
-          .venv/bin/pip install -r requirements-test.txt "apache-airflow==3.3.2" kubernetes \
-            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.13.txt"
+          .venv/bin/pip install ${{ matrix.requirements }} "apache-airflow==${{ matrix.airflow }}" \
+            apache-airflow-providers-cncf-kubernetes kubernetes asyncpg \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-${{ matrix.airflow }}/constraints-3.13.txt"
       - name: make test
         run: make test
 
