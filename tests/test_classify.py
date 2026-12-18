@@ -408,3 +408,35 @@ def test_spark_conditions_read_by_name(healthy, condition, expected):
     healthy["log"] = {**healthy["log"], **collector.parse_log(text), "excerpt": text}
     got = classify(healthy)
     assert (got["error_code"], got["failure_mode"]) == expected
+
+
+OOM_CONDITIONS = ("AGGREGATE_OUT_OF_MEMORY", "POINTER_ARRAY_OUT_OF_MEMORY",
+                  "CANNOT_LOAD_STATE_STORE.HDFS_STORE_PROVIDER_OUT_OF_MEMORY")
+
+
+def _named_oom(healthy, condition, extra=""):
+    from remediator.jobtypes.spark import collector
+    text = f"org.apache.spark.SparkException: [{condition}] No enough memory{extra}\n"
+    healthy["log"] = {**healthy["log"], **collector.parse_log(text), "excerpt": text}
+    return healthy
+
+
+@pytest.mark.parametrize("condition", OOM_CONDITIONS)
+def test_an_oom_condition_alone_does_not_raise_memory(healthy, condition):
+    """The name does not say heap or native memory: a person decides, nothing is raised."""
+    got = classify(_named_oom(healthy, condition))
+    assert (got["error_code"], got["failure_mode"]) == ("unknown", "oom_condition_unspecified")
+    assert got["error_code"] != "heap"
+
+
+@pytest.mark.parametrize("condition", OOM_CONDITIONS)
+@pytest.mark.parametrize("words", ["Java heap space", "GC overhead limit exceeded"])
+def test_an_oom_condition_with_the_jvms_words_is_the_heap(healthy, condition, words):
+    got = classify(_named_oom(healthy, condition, f" ({words})"))
+    assert (got["error_code"], got["failure_mode"]) == ("heap", "oom_condition")
+
+
+@pytest.mark.parametrize("condition", OOM_CONDITIONS)
+def test_an_oom_condition_with_a_container_kill_is_the_overhead_not_the_heap(healthy, condition):
+    got = classify(_oom_killed(_named_oom(healthy, condition)))
+    assert (got["error_code"], got["failure_mode"]) == ("jvm_overhead", "container_sigkill")

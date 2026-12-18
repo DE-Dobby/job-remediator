@@ -566,6 +566,120 @@ for comp, ident, why in (
     add(comp, ident, "commit_conflict" if "conflict" in ident else "source_missing", D, L, U[comp], why)
 
 
+# ------------------------------------------------------------------ names the second reader found missing
+# Each carries the page the second reader gave for it (the source at the pinned version, or the
+# documentation); the answers are the conservative ones: where the outcome of a request is
+# unknown or a setting decides, the entry stops (no / depends) and the type is an escalating one
+# (no type where the type's own rule would re-run, as for a commit conflict or a throttle).
+_RAW = "https://raw.githubusercontent.com/"
+_X = {
+    "pg_codes": _RAW + "postgres/postgres/REL_16_4/src/backend/utils/errcodes.txt",
+    "psy": _RAW + "psycopg/psycopg/3.3.10/psycopg/psycopg/errors.py",
+    "sqla": _RAW + "sqlalchemy/sqlalchemy/rel_2_1_10/lib/sqlalchemy/exc.py",
+    "sr": _RAW + "StarRocks/starrocks/4.1.8/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java",
+    "pymysql_cr": _RAW + "PyMySQL/PyMySQL/v1.2.4/pymysql/constants/CR.py",
+    "pol": _RAW + "apache/polaris/apache-polaris-1.9.1/runtime/service/src/main/java/org/apache/polaris/service/exception/IcebergExceptionMapper.java",
+    "rest_yaml": _RAW + "apache/iceberg/apache-iceberg-1.12.0/open-api/rest-catalog-open-api.yaml",
+    "rest_handlers": _RAW + "apache/iceberg/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/rest/ErrorHandlers.java",
+    "s3_cond": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html",
+    "s3": "https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html",
+    "sw": _RAW + "seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go",
+    "s3a": _RAW + "apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java",
+    "botocore": _RAW + "boto/botocore/1.44.23/botocore/exceptions.py",
+    "arrow_err": _RAW + "apache/arrow/apache-arrow-26.0.1/python/pyarrow/error.pxi",
+    "s3fs": _RAW + "fsspec/s3fs/main/s3fs/errors.py",
+    "requests": _RAW + "psf/requests/v2.34.2/src/requests/exceptions.py",
+    "urllib3": _RAW + "urllib3/urllib3/main/src/urllib3/exceptions.py",
+    "paramiko": _RAW + "paramiko/paramiko/main/paramiko/ssh_exception.py",
+    "spark_deploy": _RAW + "apache/spark/v4.1.4/core/src/main/scala/org/apache/spark/deploy/DeployMessage.scala",
+    "operator": _RAW + "kubeflow/spark-operator/master/api/v1beta2/sparkapplication_types.go",
+    "k8s_ev": _RAW + "kubernetes/kubernetes/v1.33.0/pkg/kubelet/events/event.go",
+    "k8s_node": _RAW + "kubernetes/kubernetes/v1.33.0/pkg/kubelet/nodestatus/setters.go",
+    "docker_run": _RAW + "docker/cli/v29.10.1/cli/command/container/run.go",
+    "docker_kill": "https://docs.docker.com/reference/cli/docker/container/kill/",
+    "lance": _RAW + "lance-format/lance/main/rust/lance-core/src/error.rs",
+    "paimon": _RAW + "apache/paimon/master/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java",
+    "opendal": _RAW + "apache/opendal/main/core/core/src/types/error.rs",
+    "kc": _RAW + "keycloak/keycloak/26.8.2/services/src/main/java/org/keycloak/protocol/oidc/TokenManager.java",
+    "nginx": "https://nginx.org/en/docs/http/ngx_http_limit_req_module.html",
+}
+ADDED: set[tuple[str, str]] = set()    # named by the second reader as missing; its page is the evidence
+for comp, ident, typ, rr, why, url in (
+    # PostgreSQL: a transaction whose outcome is unknown is never re-run blind
+    (PG, "08007 transaction_resolution_unknown", "commit_state_unknown", N, "the connection broke during COMMIT: whether it committed is unknown; compare the result before anything runs again", "pg_codes"),
+    (PG, "40003 statement_completion_unknown", "commit_state_unknown", N, "the connection broke mid-statement: whether it ran is unknown; compare the result first", "pg_codes"),
+    (PG, "08004 sqlserver_rejected_establishment_of_sqlconnection", "", D, "the server refused the connection (pg_hba, a limit): the reason decides", "pg_codes"),
+    (PG, "08P01 protocol_violation", "", D, "a client or proxy speaks the protocol wrongly: a human looks", "pg_codes"),
+    (PS, "psycopg.errors.TransactionResolutionUnknown", "commit_state_unknown", N, "SQLSTATE 08007: compare the result before a re-run", "psy"),
+    (PS, "psycopg.errors.StatementCompletionUnknown", "commit_state_unknown", N, "SQLSTATE 40003: compare the result before a re-run", "psy"),
+    (SA, "sqlalchemy.exc.DisconnectionError", "connection_lost", D, "the pool's connection died: the pool recovers, an external write in flight is not known", "sqla"),
+    (SA, "sqlalchemy.exc.InvalidatePoolError", "connection_lost", D, "the pool was invalidated: separate the pool's repair from any write that was in flight", "sqla"),
+    # StarRocks: the FE's own numbers
+    (S, "StarRocks 1203 ERR_TOO_MANY_USER_CONNECTIONS", "", D, "a per-user connection limit: raise it or wait for connections; a human decides", "sr"),
+    (S, "StarRocks 5024 ERR_TIMEOUT", "", D, "an operation reached its time limit: it may have run; the plan decides", "sr"),
+    (S, "StarRocks 5074 ERROR_REFRESH_EXTERNAL_TABLE_FAILED", "", D, "the refresh of an external (Iceberg) table failed: the external catalog decides", "sr"),
+    (S, "StarRocks 5077 ERR_QUERY_CANCELLED_BY_CRASH", "connection_lost", D, "the query was cancelled because a node crashed: it may have partly run", "sr"),
+    (S, "StarRocks 5203 ERR_ACCESS_DENIED", "permission_denied", N, "the user lacks the privilege", "sr"),
+    (S, "StarRocks 5204 ERR_ACCESS_DENIED_FOR_EXTERNAL_ACCESS_CONTROLLER", "permission_denied", N, "the external access controller refused it", "sr"),
+    (S, "StarRocks 5300 ERR_LOCK_ERROR", "", D, "a lock was not acquired: nothing ran; who holds it decides", "sr"),
+    (S, "StarRocks 5903 ERR_WAREHOUSE_SUSPENDED", "", D, "the warehouse is suspended: resuming it is a decision", "sr"),
+    (S, "StarRocks 5904 ERR_WAREHOUSE_UNAVAILABLE", "", D, "the warehouse is not available", "sr"),
+    (S, "StarRocks 5905 ERR_NO_NODES_IN_WAREHOUSE", "", D, "the warehouse has no nodes", "sr"),
+    (PM, "pymysql CR_SERVER_GONE_ERROR 2006", "connection_lost", D, "client code: the connection died; the last statement may have run", "pymysql_cr"),
+    (PM, "pymysql CR_SERVER_LOST 2013", "connection_lost", D, "client code: lost during the query; it may have run on the backend", "pymysql_cr"),
+    # Polaris, by the names its exception mapper turns into a status
+    (P, "HTTP 408 TimeoutException", "connection_lost", D, "the server timed out the request: it may have run; compare before a re-run", "pol"),
+    (P, "HTTP 409 NamespaceNotEmptyException", "", N, "the namespace still has tables: the same call fails the same way", "pol"),
+    (P, "HTTP 400 ValidationException", "", N, "the request is not valid: the same request fails the same way", "pol"),
+    (P, "HTTP 404 FileIOUnknownHostException", "source_missing", D, "the storage host does not resolve: a configuration decides", "pol"),
+    (P, "HTTP 503 SlowDownException (Retry-After)", "", D, "the spec's throttle: wait as long as Retry-After says, only for a request that did not run", "rest_yaml"),
+    (P, "HTTP 503 on a commit (Java ErrorHandlers)", "commit_state_unknown", N, "the commit's answer may be lost: compare snapshots", "rest_handlers"),
+    # object stores
+    (S3, "ConditionalRequestConflict", "", D, "409: a concurrent conditional write; check the multipart resume path, read the object first", "s3_cond"),
+    (S3, "InvalidPart", "", N, "a part of the multipart upload is wrong or missing", "s3"),
+    (S3, "InvalidPartOrder", "", N, "the parts are not in order", "s3"),
+    (S3, "NoSuchVersion", "source_missing", D, "the version id is wrong or gone", "s3"),
+    ("s3a", "HttpChannelEOFException", "connection_lost", D, "the channel ended early: the request may have run", "s3a"),
+    ("s3a", "NoVersionAttributeException", "", N, "the object lacks the version attribute the job requires", "s3a"),
+    ("s3a", "AWSUnsupportedFeatureException", "", N, "the store does not offer this feature: a configuration to fix", "s3a"),
+    # client libraries
+    (B, "botocore.exceptions.PartialCredentialsError", "auth_rejected", N, "only part of the credentials are set: configuration", "botocore"),
+    (B, "botocore.exceptions.CredentialRetrievalError", "auth_rejected", D, "the credential provider failed: the provider's own error decides", "botocore"),
+    (B, "botocore.exceptions.FlexibleChecksumError", "connection_lost", D, "the checksum did not match: the bytes changed; do not trust a re-run blindly", "botocore"),
+    (B, "botocore.exceptions.ResponseStreamingError", "connection_lost", D, "the response body broke mid-stream: the request may have run", "botocore"),
+    ("pyarrow-fs", "pyarrow.lib.ArrowCapacityError", "", N, "a value does not fit the array's capacity: the data or the chunking decides", "arrow_err"),
+    ("pyarrow-fs", "pyarrow.lib.ArrowCancelled", "", D, "the operation was cancelled by a signal or a caller: by whom decides", "arrow_err"),
+    ("s3fs", "s3fs: FileExistsError", "", N, "the object exists: look before writing", "s3fs"),
+    ("requests-urllib3", "requests.exceptions.ChunkedEncodingError", "connection_lost", D, "the body broke mid-transfer: the request may have run", "requests"),
+    ("requests-urllib3", "urllib3.exceptions.ReadTimeoutError", "connection_lost", D, "the server did not answer in time: the request may have run", "urllib3"),
+    ("requests-urllib3", "urllib3.exceptions.ProxyError", "", D, "the proxy refused or failed: the proxy's own error decides", "urllib3"),
+    ("paramiko", "paramiko.BadAuthenticationType", "auth_rejected", N, "the server does not accept that authentication method", "paramiko"),
+    ("paramiko", "paramiko.IncompatiblePeer", "", N, "no algorithm both sides support: configuration", "paramiko"),
+    # execution
+    ("spark-standalone", "ApplicationRemoved", "", D, "the master removed the application: the final state and who removed it decide", "spark_deploy"),
+    ("spark-standalone", "ExecutorUpdated", "", D, "an executor's state changed: read the final state", "spark_deploy"),
+    ("spark-operator", "SparkApplication state SUSPENDING", "", D, "the application is being suspended; the operator's own retry policy decides", "operator"),
+    ("kubernetes-runtime", "FailedCreatePodContainer", "", D, "the kubelet could not create the container: the runtime's message decides", "k8s_ev"),
+    ("kubernetes-runtime", "FailedMountOnFilesystemMismatch", "", N, "the volume's filesystem does not match: a configuration to fix", "k8s_ev"),
+    ("kubernetes-runtime", "NodeHasInsufficientMemory", "", D, "the node is short of memory: a pod may be evicted next; the node decides", "k8s_node"),
+    ("docker", "exit status 137 (external kill)", "", D, "killed from outside (docker kill, the OOM killer): who killed it decides", "docker_kill"),
+    # tables and storage
+    ("lance", "CommitStatusUnknownError", "commit_state_unknown", N, "the commit may have landed: compare the dataset's versions, do not re-run", "lance"),
+    ("lance", "CommitConflict", "", D, "another writer committed first: read the new version", "lance"),
+    ("lance", "RetryableCommitConflict", "", D, "the conflict the library itself retries: read the new version", "lance"),
+    ("paimon", "DataEvolutionRowRangeConflictException", "", D, "two writers touched the same row range: read the table's new state", "paimon"),
+    ("opendal", "ErrorKind::Conflict", "", D, "the operation conflicts with the store's state", "opendal"),
+    ("opendal", "ErrorKind::ChecksumMismatch", "connection_lost", D, "the bytes changed: do not trust a re-run blindly", "opendal"),
+    ("opendal", "ErrorKind::IsSameFile", "", N, "source and target are the same file", "opendal"),
+    # auth and proxy
+    (K, "invalid_grant: Offline session not active", "auth_rejected", D, "the offline session ended: get a new offline token", "kc"),
+    (K, "invalid_grant: Client session not active", "auth_rejected", D, "the client session ended: log in again", "kc"),
+    ("nginx", "limit_req rejection (503 by default)", "", D, "the proxy's own rate limit, not the upstream's 503: wait only if the request did not run", "nginx"),
+):
+    add(comp, ident, typ, rr, M, _X[url], why)
+    ADDED.add((comp, ident))
+
+
 def review() -> dict[tuple[str, str], dict]:
     """The second reader's decisions (components_review.csv), per (project, id): `adopted`
     (its type and re-run answer now stand), `rejected` (its answer was looser than ours, so
@@ -602,7 +716,7 @@ def rows(seaweedfs_table: str | None = None) -> list[dict]:
     final = []
     for comp, ident, typ, rerun, conf, page, why in out:
         d = decided.get((comp, ident))
-        prov, rev = "codex-reviewed", "agreed"
+        prov, rev = "codex-reviewed", ("added-from-review" if (comp, ident) in ADDED else "agreed")
         if d and d["decision"] in ("adopted", "rejected"):
             rev = d["decision"]
             conf = M if conf == L else conf          # a second reader settled it

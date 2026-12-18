@@ -206,6 +206,14 @@ def _plan_has(ops: list[str], needle: str) -> bool:
     return any(needle in op for op in ops)
 
 
+def _says_java_heap(log: dict) -> bool:
+    """Return True if the log carries the JVM's own words for a full heap, in an exception
+    message ('Java heap space', 'GC overhead limit exceeded'). A condition name such as
+    AGGREGATE_OUT_OF_MEMORY does not say heap or native memory."""
+    return bool(log.get("gc_overhead")) or any(
+        "Java heap space" in (e.get("message") or "") for e in log.get("exceptions") or [])
+
+
 def _heap_mode(stages: list[dict], ops: list[str], log: dict) -> str:
     """Return the failure_mode within error_code 'heap'.
 
@@ -496,6 +504,16 @@ def classify(ev: dict) -> dict:
         return res
     # A memory setting below Spark's minimum: the condition's own text names the setting.
     res = named("heap", "driver")
+    if res and res["failure_mode"] == "oom_condition" and not _says_java_heap(log):
+        # An error condition that only says "out of memory" (aggregation, pointer array,
+        # state store) is as often native or container memory as the JVM heap. Raising
+        # executor.memory fits only the heap, and only the JVM's own words ("Java heap
+        # space", "GC overhead limit exceeded") say so; a container kill (137) is read
+        # above. Without them the cause is not known, so a person looks.
+        why.append("the condition names an out-of-memory but not whether it is the JVM "
+                   "heap: no 'Java heap space'/'GC overhead limit exceeded' in the log, "
+                   "no executor exit 52 and no container kill")
+        return out("unknown", "oom_condition_unspecified")
     if res:
         return res
 

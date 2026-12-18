@@ -48,6 +48,10 @@ SPARK_RULES = (
      r"|PARQUET_CONVERSION_FAILURE)", "data_format", "no"),
     (r"^DATA_SOURCE_NOT_FOUND$", "dependency_missing", "no"),
     (r"^KRYO_BUFFER_OVERFLOW$", "serializer_buffer", "with_change"),
+    # The name does not say JVM heap or native/container memory: only the JVM's own words
+    # in the log do (collector `java_heap_space`), so by name alone a person decides.
+    (r"^(AGGREGATE_OUT_OF_MEMORY|POINTER_ARRAY_OUT_OF_MEMORY"
+     r"|CANNOT_LOAD_STATE_STORE\.HDFS_STORE_PROVIDER_OUT_OF_MEMORY)$", "unknown", "depends"),
     (r"(^AGGREGATE_OUT_OF_MEMORY|^INTERNAL_ERROR_MEMORY|OUT_OF_MEMORY$)", "heap", "with_change"),
     (r"^INTERNAL_ERROR_SHUFFLE", "shuffle_fetch", "with_change"),
     (r"^INTERNAL_ERROR_NETWORK", "network_transient", "as_is"),
@@ -414,6 +418,11 @@ def export_map(rows: list[dict]) -> str:
         if exp == "":
             why = "no type in the taxonomy yet; escalate until one exists"
         review_ = r.get("review", "")
+        if review_ == "needs-evidence":
+            conf = "low"
+            if "OUT_OF_MEMORY" in r["id"] and exp == "unknown":
+                why = ("the name does not say JVM heap or native/container memory: escalate "
+                       "unless the log has 'Java heap space' or 'GC overhead limit exceeded'")
         prov = {"needs-evidence": "needs-evidence", "": "agent-judged"}.get(review_, "codex-reviewed")
         w.writerow([r["project"], r["id"], exp, r["rerun"], prov, conf, why, r["got"], review_,
                     r.get("evidence", "")])

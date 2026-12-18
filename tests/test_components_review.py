@@ -82,7 +82,7 @@ def test_the_unsure_rows_of_the_first_catalog_are_needs_evidence_and_never_a_pla
 
 def test_the_safety_count_of_the_components_only_went_down():
     s = components.safety(list(COMPONENTS.values()))
-    assert s["entries"] == 346
+    assert s["entries"] == 408      # 346 reviewed + 62 the reader listed as missing
     assert s["stop_but_type_reruns"] <= 8 and s["plain_rerun_allowed"] <= 15
 
 
@@ -110,3 +110,33 @@ def test_a_catalog_5xx_from_a_spark_job_may_be_a_commit_that_landed(cls):
     from remediator.public_eval import judge
     got = judge.judge(f"{cls}: Service unavailable")
     assert got["error_code"] == "commit_state_unknown" and got["allow"] is False
+
+
+ADDED = [r for r in COMPONENTS.values() if r["review"] == "added-from-review"]
+
+
+def test_the_entries_the_reader_listed_as_missing_are_there_and_conservative():
+    assert len(ADDED) == 62
+    ids = {(r["project"], r["id"]) for r in ADDED}
+    for want in [("postgresql-sqlstate", "08007 transaction_resolution_unknown"),
+                 ("postgresql-sqlstate", "40003 statement_completion_unknown"),
+                 ("starrocks-mysql", "StarRocks 1203 ERR_TOO_MANY_USER_CONNECTIONS"),
+                 ("starrocks-mysql", "StarRocks 5024 ERR_TIMEOUT"),
+                 ("starrocks-mysql", "StarRocks 5074 ERROR_REFRESH_EXTERNAL_TABLE_FAILED"),
+                 ("polaris-rest", "HTTP 408 TimeoutException"),
+                 ("lance", "CommitStatusUnknownError"),
+                 ("keycloak-oidc", "invalid_grant: Offline session not active")]:
+        assert want in ids, want
+    for r in ADDED:
+        assert r["provenance"] == "codex-reviewed" and r["evidence_url"].startswith("https://"), r
+        assert r["rerun"] in ("no", "depends"), r
+        assert ACTION.get(r["our_type"] or "unknown", "escalate") == "escalate", r
+
+
+def test_an_unknown_outcome_commit_is_never_a_rerun():
+    for key in [("postgresql-sqlstate", "08007 transaction_resolution_unknown"),
+                ("postgresql-sqlstate", "40003 statement_completion_unknown"),
+                ("psycopg", "psycopg.errors.TransactionResolutionUnknown"),
+                ("lance", "CommitStatusUnknownError")]:
+        r = COMPONENTS[key]
+        assert (r["our_type"], r["rerun"]) == ("commit_state_unknown", "no"), r
