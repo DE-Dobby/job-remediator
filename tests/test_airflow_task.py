@@ -311,3 +311,15 @@ def test_every_vocabulary_type_has_a_rule_in_the_seed(ruleset):
     for code in airflow_task.VOCABULARY:
         retryable, rows = ruleset(code)
         assert rows and rows[0]["action"] in ("escalate", "retry_after")
+
+
+@pytest.mark.parametrize("cls,message,code", [
+    ("RuntimeError", "orders_raw is stale: latest partition is 7h old", "freshness_not_met"),
+    ("ValueError", "freshness check on events failed", "freshness_not_met"),
+    ("RuntimeError", "dbt test failed: 3 expectations failed", "validation_failed"),
+    ("RuntimeError", "something went wrong", "unknown"),
+])
+def test_a_plain_exception_is_told_by_its_message(cls, message, code):
+    task = {"exceptions": [{"class": cls, "message": message}], "exception": cls,
+            "message": message, "error_lines": []}
+    assert JT.classify({"task": task})["error_code"] == code
