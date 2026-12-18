@@ -142,7 +142,7 @@ and every item's URL, licence and author credit stay in the data directory.
 - **Graph.** `remediator graph load-exceptions` turns every catalog row into an Exception
   node with candidate fixes, evidence URLs and corpus occurrence counts (docs/ontology.md,
   section 10); `remediator graph exception-coverage` is the per-project and version table.
-- **Components.** `catalog_components.csv` (written by `components.py`) holds 346 pinned
+- **Components.** `catalog_components.csv` (written by `components.py`) holds 408 pinned
   entries for the other components the stack runs on: S3 error codes, SeaweedFS (the codes
   of its own error table), Polaris, the Iceberg REST error model, iceberg-rust and OpenDAL,
   PostgreSQL SQLSTATEs with psycopg and SQLAlchemy, StarRocks over the MySQL protocol with
@@ -194,3 +194,43 @@ rather than one whose rule re-runs. The reader's source URL is the entry's evide
 Because a 503 from a REST catalog may follow a commit that landed, the Spark job type now
 reads Iceberg's `ServiceUnavailableException` and `ServiceFailureException` as
 `commit_state_unknown` (escalate), as PyIceberg's already were.
+
+### Spark out-of-memory conditions
+
+`AGGREGATE_OUT_OF_MEMORY`, `POINTER_ARRAY_OUT_OF_MEMORY` and
+`CANNOT_LOAD_STATE_STORE.HDFS_STORE_PROVIDER_OUT_OF_MEMORY` were read as `heap` (raise
+`executor.memory`, re-run) while the catalog says `depends`, because the name does not tell
+JVM heap from native or container memory. The classifier now keeps `heap` for them only when
+the log carries the JVM's own words (`Java heap space`, `GC overhead limit exceeded`); a
+container kill (exit 137, `OOMKilled`) is read earlier as `jvm_overhead`; with none of
+these the type is `unknown` (mode `oom_condition_unspecified`) and a person decides.
+Regression tests: `tests/test_classify.py`. The catalog expects `unknown` / `depends` for
+the three, and the metric `a re-run still allowed where the answer is no/depends` for the
+Spark conditions counts 4 of 2,120.
+
+### Entries the second reader listed as missing
+
+`catalog_components.csv` has 62 more entries (review column `added-from-review`): PostgreSQL
+`08007` and `40003` (and 08004, 08P01) with psycopg's `TransactionResolutionUnknown` and
+`StatementCompletionUnknown`, SQLAlchemy `DisconnectionError` and `InvalidatePoolError`,
+StarRocks 1203, 5024, 5074, 5077, 5203, 5204, 5300 and 5903 to 5905 (names from `ErrorCode.java`
+at 4.1.8) with PyMySQL's client codes, Polaris 408, 409 `NamespaceNotEmptyException`, 400, 404
+`FileIOUnknownHostException` and the 503 cases, S3 and S3A names, botocore, pyarrow, s3fs,
+requests, urllib3 and paramiko exceptions, Spark Standalone, spark-operator, Kubernetes and
+Docker states, Lance (`CommitStatusUnknownError`, `CommitConflict`, `RetryableCommitConflict`),
+Paimon, OpenDAL, Keycloak's offline and client session errors and NGINX `limit_req`. The
+evidence URL of each is the one the reader gave (the source at the pinned version, or the
+documentation; Lance, Paimon, OpenDAL, s3fs, urllib3 and paramiko have no pinned tag there and
+point at the default branch). The answers are conservative: all `no` or `depends`, an escalating
+type, and nothing here raises the number of entries whose type still re-runs.
+
+### Where the data comes from
+
+Nothing in the table above is in the repository. The commands under "Fetching" fetch each
+source; the catalog sources go under `$D/projects/` (the files named there, and SeaweedFS'
+`weed/s3api/s3err/s3api_errors.go` at tag 4.54 as `$D/projects/seaweedfs/s3api_errors.go`).
+The other entries cite public pages (the `evidence_url` column) and need no download.
+Regenerate the two catalog files
+with `python -m remediator.public_eval.catalog $D/projects > remediator/public_eval/catalog_map.csv`
+and `python -m remediator.public_eval.components $D/projects/seaweedfs/s3api_errors.go >
+remediator/public_eval/catalog_components.csv`.

@@ -63,7 +63,7 @@ A decision becomes `escalate` when:
 
 ## Rules live in Postgres
 
-42 error types and 47 rules in total, in the ledger and not in code:
+48 error types and 53 rules in total, in the ledger and not in code:
 
 ```sql
 UPDATE remediation_rules SET step_by = '{"factor": 2, "round": "1g", "ceiling": "128g"}'

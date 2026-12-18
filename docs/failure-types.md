@@ -1,6 +1,6 @@
 # Failure types
 
-42 error types and 47 rules. Each type has a rule in Postgres
+48 error types and 53 rules. Each type has a rule in Postgres
 ([how the rules decide](how-it-works.md#from-failure-to-decision)); whatever matches
 nothing is `unknown` → `escalate`. The source of every name the classifier looks for is
 cited next to its type in [`infra/sql/02-ops-seed.sql`](../infra/sql/02-ops-seed.sql).
@@ -36,6 +36,7 @@ job of its own.
 | `jdbc_partition` | failed stage has one task and a JDBC scan | `adjust` JDBC partition count ↑ |
 | `skew_partition` | executor exit 52 in a stage reading a shuffle whose partitions are too big: the input per partition is ≥ ¼ of a task's heap, or one partition read 5x the others' bytes | `adjust` `spark.sql.shuffle.partitions` ↑ |
 | `heap` | executor exit 52, OutOfMemoryError | `adjust` `executor.memory` ↑ |
+| `heap` | the condition `AGGREGATE_OUT_OF_MEMORY`, `POINTER_ARRAY_OUT_OF_MEMORY` or `CANNOT_LOAD_STATE_STORE.HDFS_STORE_PROVIDER_OUT_OF_MEMORY` **and** the JVM's own words (`Java heap space`, `GC overhead limit exceeded`) in the log. Without them the name does not say heap or native/container memory: the type is `unknown` (mode `oom_condition_unspecified`) | `adjust` `executor.memory` ↑ with the words; otherwise `escalate`. A container kill (137) is read first and is `jvm_overhead` |
 | `non_resource` | ANSI error class, `AnalysisException`, … | `escalate` |
 
 What these levers cannot do (hot keys, adaptive execution merging partitions back) is in
