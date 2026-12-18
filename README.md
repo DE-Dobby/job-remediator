@@ -10,6 +10,43 @@ way, from what it was doing, and stopped. Today it handles Spark jobs on Kuberne
 
 > Experimental. Runs on a local k3d cluster; not run in production yet.
 
+## Try it in 5 minutes
+
+No cluster, no Postgres, no API key and no network. Python 3.10 or newer:
+
+```sh
+git clone https://github.com/DE-Dobby/job-remediator && cd job-remediator
+pip install .
+remediator demo
+```
+
+It judges three bundled sample failures with the real classifier and rules (about a
+second after the install) and prints what was detected, the evidence, the decision and
+why:
+
+```text
+[1/3] orders_enrich: a config change is applied
+  detected : driver / broadcast_build
+  evidence : org.apache.spark.sql.errors.SparkOutOfMemoryError: Not enough memory to build and
+             broadcast the table to all worker nodes. As a...
+  output   : lake.sales.orders_enriched rerun_safe=yes
+  decision : adjust driver.memory 1g -> 1536m, then re-run
+...
+[2/3] orders_compact: a delayed re-run
+  detected : s3_slowdown / throttled_503
+  decision : re-run as-is after 120s
+...
+[3/3] orders_daily: a re-run blocked: it could write twice
+  detected : commit_conflict / commit_failed
+  output   : lake.sales.orders rerun_safe=no
+  decision : escalate (no re-run)
+  reason   : re-run refused: an output of this job is declared rerun_safe=no and commit_conflict may
+             have left a partial write: ...
+```
+
+This is a simulation on recorded evidence: nothing is submitted, stored or re-run. The
+full walkthrough on a local cluster follows below.
+
 ## Why
 
 A batch job fails at 3 a.m. Nobody looks at it until morning. Then someone reads the
@@ -81,7 +118,8 @@ were not. The full tables, with the evidence for each type and what was reproduc
 in [docs/failure-types.md](docs/failure-types.md).
 
 Before any re-run, the job's declared outputs are checked: a job declared unsafe to run
-twice is escalated instead, unless the failed attempt shows it had not reached its write
+twice, or not declared at all, is escalated instead (set `REMEDIATOR_RERUN_UNKNOWN=allow`
+to re-run undeclared jobs), unless the failed attempt shows it had not reached its write
 (it never started, or it failed before its write stage), or, for an Iceberg table
 declared `commit_check: iceberg`, the table's catalog holds no snapshot the attempt
 committed ([docs/rerun-safety.md](docs/rerun-safety.md)).

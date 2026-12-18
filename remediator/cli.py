@@ -2,6 +2,7 @@
 adapter calling core. Installed with pip the command is `remediator`; in a checkout
 `python -m remediator.cli` is the same thing.
 
+    remediator demo                                        # 3 sample failures, offline
     remediator db-init [--dsn DSN] [--create-db]           # create or upgrade the ledger
     remediator collect <app-name> [--timeout]              # --timeout: a job still running
     remediator classify <app-name> [--no-store]
@@ -37,7 +38,7 @@ import sys
 import psycopg2
 import yaml
 
-from remediator import (commit_check, config, core, dbinit, jev_eval, jobtypes, kube, ledger,
+from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, ledger,
                         rules, sidejudge)
 from remediator.errors import JobNotFound
 from remediator.jobtypes import airflow_api
@@ -310,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--job-type", default="spark",
                     help="spark (default) or airflow_task: a task that is not a Spark job")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("demo", help="judge three bundled sample failures offline: no cluster, "
+                                "database, key or network; a simulation, nothing is re-run")
     p = sub.add_parser("db-init", help="create the ledger in a Postgres, or upgrade it: "
                                        "schema, migrations and seed; safe to run again")
     p.add_argument("--dsn", help="libpq connection string or URL of the database "
@@ -404,6 +407,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=20,
                    help="rows worked on per pass (default: %(default)s)")
     args = ap.parse_args(argv)
+    if args.cmd == "demo":
+        return demo.run()
     if args.cmd == "judge-pending":
         if args.loop:
             sidejudge.serve(args.interval, not args.observe, args.limit)

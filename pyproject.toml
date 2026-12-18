@@ -44,6 +44,7 @@ Repository = "https://github.com/DE-Dobby/job-remediator"
 packages = [
     "remediator",
     "remediator.adapters",
+    "remediator.demo",
     "remediator.jobtypes",
     "remediator.jobtypes.airflow_task",
     "remediator.jobtypes.spark",
@@ -55,3 +56,5 @@ packages = [
 
 [tool.setuptools.package-data]
 "remediator.sql" = ["*.sql"]
+# `remediator demo`: sample failures and a copy of the seeded rules, read from the wheel.
+"remediator.demo" = ["*.json"]

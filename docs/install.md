@@ -9,6 +9,7 @@ git clone https://github.com/DE-Dobby/job-remediator && cd job-remediator
 python3 -m venv .venv
 .venv/bin/pip install .
 .venv/bin/remediator --help
+.venv/bin/remediator demo     # three bundled sample failures, offline; a simulation
 ```
 
 That installs the core, the collectors, the command and the ledger's SQL, with two
