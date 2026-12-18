@@ -29,6 +29,10 @@ from remediator import config
 # keeps the question and changes the state (shadow.build_context); it was chosen on the
 # dev half of the evaluation set (jev_eval.py; the set itself is kept privately).
 PROMPT_VERSION = "v2"
+# v2 plus a `graph` part in the state (graph/context.facts): what the failure's neighbours
+# in the knowledge graph say. Not tuned on the evaluation set (its pairs predate the
+# graph); stored apart so that it can be compared with v2 on the same failures.
+GRAPH_PROMPT_VERSION = "v2-graph"
 QUESTION_NAME = "run_success"
 QUESTION = ("Given the failure described in the state, will the next attempt of this run "
             "complete successfully if the action in `candidate` is taken?")

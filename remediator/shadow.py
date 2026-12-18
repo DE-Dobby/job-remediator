@@ -49,7 +49,8 @@ def _action(candidate: dict) -> str:
 
 def build_context(*, run, cls: dict, signal_keys: list[str], max_tries: int,
                   group: dict | None, candidate: dict, evidence: dict | None,
-                  precedent: dict | None, ladder: dict | None) -> dict:
+                  precedent: dict | None, ladder: dict | None,
+                  graph: dict | None = None) -> dict:
     """Build the state Jev is asked about, from an allow-list.
 
     Three parts: what failed and what points to the cause, what is proposed, and what
@@ -68,16 +69,18 @@ def build_context(*, run, cls: dict, signal_keys: list[str], max_tries: int,
         precedent: ledger.precedents() output for this candidate, or None if it could
             not be read; then every record is 'unknown', not 'never tried'.
         ladder: candidates.ladder() output, or None when it does not apply.
+        graph: graph.context.facts() output: what the graph says about the failure's
+            neighbours, as categories. Left out of the state when None.
     """
     p = precedent or {}
-    return {
+    state = {
         "failure": {
             "error_type": cls["error_code"], "failure_mode": cls.get("failure_mode") or UNKNOWN,
             "attempt": run.attempt, "attempts_allowed": max_tries,
             "signals": sorted(signal_keys),
             "evidence": {k: v for k, v in (evidence or {}).items() if v not in (UNKNOWN, "none")},
             "other_jobs_failing_on_same_table": (
-                "not applicable" if group is None else
+                "not applicable" if group is None or "declared" not in group else
                 group["others"] if group["declared"] else UNKNOWN)},
         "candidate": {"action": _action(candidate), "kind": candidate["kind"],
                       "changes_a_setting": candidate["kind"] == "adjust",
@@ -90,6 +93,9 @@ def build_context(*, run, cls: dict, signal_keys: list[str], max_tries: int,
                 _record(p.get("others_error_action")),
             "already_tried_in_this_run": _record(p.get("run_value"))},
     }
+    if graph is not None:
+        state["graph"] = graph
+    return state
 
 
 def band(score: float | None, policy: dict | None) -> str:
@@ -111,7 +117,7 @@ def band(score: float | None, policy: dict | None) -> str:
 
 
 def score(conn, ledger, client, candidates: list[dict], context_for, policy: dict | None,
-          as_of, log=print) -> int | None:
+          as_of, log=print, prompt_version: str = jev.PROMPT_VERSION) -> int | None:
     """Score every eligible candidate with Jev and store each answer. Never raises.
 
     Called with no transaction open. A candidate that already has an answer from this
@@ -124,6 +130,8 @@ def score(conn, ledger, client, candidates: list[dict], context_for, policy: dic
         context_for: candidate -> the state to send (build_context).
         policy: the active cascade policy, or None.
         as_of: the time no fact in the contexts is newer than.
+        prompt_version: stored with each judgment; a state that carries graph facts has
+            its own (jev.GRAPH_PROMPT_VERSION), so the two are never mixed in one rate.
 
     Returns:
         The candidate_id Jev would have chosen (the first accepted, in position order),
@@ -138,7 +146,7 @@ def score(conn, ledger, client, candidates: list[dict], context_for, policy: dic
             if not c["eligible"]:
                 continue
             seen = ledger.get_judgment(conn, c["candidate_id"], JUDGE, client.model,
-                                       jev.PROMPT_VERSION)
+                                       prompt_version)
             if seen is None:
                 if time.monotonic() > deadline:
                     log("jev: out of time; the remaining candidates are not scored")
@@ -155,7 +163,7 @@ def score(conn, ledger, client, candidates: list[dict], context_for, policy: dic
                         answer = jev.Answer(jev.ERROR)
                 ledger.store_judgment(conn, c["candidate_id"], {
                     "judge": JUDGE, "judge_version": client.model,
-                    "prompt_version": jev.PROMPT_VERSION,
+                    "prompt_version": prompt_version,
                     "policy_id": policy["policy_id"] if policy else None,
                     "score": answer.score if answer.status == jev.OK else None,
                     "status": answer.status, "context": state, "context_as_of": as_of,
