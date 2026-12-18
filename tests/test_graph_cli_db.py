@@ -129,3 +129,39 @@ def test_compare_scores_every_state_again_without_the_graph_facts(monkeypatch, c
     assert result["jev"]["mean_abs_change"] == 0.2
     assert "without the graph facts" in capsys.readouterr().out
     assert all("context" not in j for d in result["decisions"] for j in d["jev"])
+
+
+class _FakeLlmClient(FakeJev):
+    """Stands in for llm_judge.LlmClient: scores higher when the state has graph facts."""
+
+    def __init__(self, model, url=None, mode="logprob"):
+        super().__init__(lambda s: 0.3 if "graph" in s else 0.2)
+        self.model, self.mode, self.timeout_s = model, mode, 5
+
+
+def test_the_demo_puts_local_models_next_to_jev_with_and_without_the_graph(
+        monkeypatch, tmp_path, capsys):
+    from remediator import llm_judge
+    jev_fake = FakeJev(0.6)
+    monkeypatch.setattr(jev, "from_env", lambda: jev_fake)
+    clients = {}
+
+    def make(model, url=None, mode="logprob"):
+        clients[model] = _FakeLlmClient(model, url, mode)
+        return clients[model]
+    monkeypatch.setattr(llm_judge, "LlmClient", make)
+    result = demo.run(DSN, tmp_path, quiet=True, llm_models=("m-big", "m-small"))
+    rows = result["compare"]
+    assert rows and all(set(r["llm"]) == {"m-big", "m-small"} for r in rows)
+    assert all(r["llm"][m]["score"] == 0.3 and r["llm"][m]["without_graph"] == 0.2
+               for r in rows for m in r["llm"])
+    # every judge saw the states Jev saw (the first model through core.judge, the second
+    # afterwards from the stored contexts), and only those
+    assert any("graph" in s for s in clients["m-small"].states)
+    assert all(r["jev"]["score"] == 0.6 for r in rows)
+    assert {r["label"][1] for r in rows if r["label"][0]} <= {"observed", "assumed"}
+    assert result["judges"]["m-big"]["answered"] == len(rows)
+    html = (tmp_path / "graph.html").read_text()
+    assert "Judges side by side" in html and "m-big (ms)" in html
+    assert "llm" in json.dumps(json.loads((tmp_path / "answers.json").read_text())["compare"])
+    assert "m-small:" in capsys.readouterr().out

@@ -1,5 +1,8 @@
 # Jev in shadow mode
 
+(A local language model can score the same candidates in the same way, next to Jev:
+[judges.md](judges.md).)
+
 Jev (typesafe.ai) is a model that scores a candidate answer to a failure: "will the next
 attempt complete?". The rules still decide. The score is stored with the model, prompt
 and policy version, and nothing reads it. No threshold is set and nothing Jev says is

@@ -30,7 +30,7 @@ from importlib import resources
 
 import psycopg2
 
-from remediator import config, core, dbinit, jev, jobtypes, ledger
+from remediator import config, core, dbinit, jev, jobtypes, ledger, llm_judge
 from remediator.graph import context, export, queries
 from remediator.jobtypes.spark import JOB_TYPE as SPARK
 
@@ -132,8 +132,9 @@ def shaped(writes=(), reads=(), node: str | None = None):
 class Scenario:
     """Plays attempts through core.judge() and keeps what it decided."""
 
-    def __init__(self, client, log) -> None:
-        self.client, self.log, self.now = client, log, datetime.datetime.now(UTC)
+    def __init__(self, client, log, llm=None) -> None:
+        self.client, self.llm, self.log = client, llm, log
+        self.now = datetime.datetime.now(UTC)
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
         self.interval = {"interval_start": (today - datetime.timedelta(days=1)).isoformat(),
                          "interval_end": today.isoformat()}
@@ -156,7 +157,7 @@ class Scenario:
         core.record_attempt(run, settings, fixture is None, log=self.log)
         if fixture is None:
             return None
-        d = core.judge(run, log=self.log, jev_client=self.client)
+        d = core.judge(run, log=self.log, jev_client=self.client, llm_client=self.llm)
         self.decisions.append({"scenario": scenario, "job": job, "attempt": attempt,
                                "decision": d, "fixture": fixture})
         return d
@@ -220,13 +221,13 @@ QUESTIONS = (("Q1", "q1", "q1", "writer_c"), ("Q2", "q2", "q2", "consumer"),
 def _jev_rows(conn) -> dict[int, list[dict]]:
     with conn.cursor() as cur:
         cur.execute("""SELECT c.failure_id, c.kind, c.delay_s, j.score, j.status, j.latency_ms,
-                              j.context
+                              j.context, c.candidate_id
                        FROM judgment j JOIN candidate c USING (candidate_id)
                        WHERE j.judge = 'jev' ORDER BY c.failure_id, c.position""")
         out: dict[int, list[dict]] = {}
-        for fid, kind, delay, score, status, ms, ctx in cur.fetchall():
+        for fid, kind, delay, score, status, ms, ctx, cid in cur.fetchall():
             out.setdefault(fid, []).append(
-                {"candidate": kind + (f" {delay}s" if delay else ""),
+                {"candidate_id": cid, "candidate": kind + (f" {delay}s" if delay else ""),
                  "score": None if score is None else round(float(score), 2),
                  "status": status, "latency_ms": ms, "context": ctx})
     conn.commit()
@@ -267,6 +268,151 @@ def jev_summary(rows: dict[int, list[dict]]) -> dict:
             "score_mean": round(sum(scores) / len(scores), 3) if scores else None}
 
 
+# What a re-run after the rule's answer would do, as far as the scenario says. 'observed' is
+# read from the ledger (the next attempt's outcome); the rest are labels the scenario's
+# author assumed from how it was built, not measurements: this is one made-up scenario.
+ASSUMED = {"writer_a": "yes", "writer_b": "yes", "writer_c": "yes", "consumer": "no",
+           "clicks_consumer": "no", "loader_1": "no", "loader_2": "no", "loader_3": "no",
+           "loader_4": "no", "agg_hourly": "yes"}
+
+
+def label_of(observed: str | None, assumed: str | None) -> tuple[str | None, str | None]:
+    """The label a score is compared with: what the ledger saw if it saw the next attempt
+    finish ('yes' completed, 'no' failed again), else the scenario's assumed one."""
+    if observed == "succeeded":
+        return "yes", "observed"
+    if observed and observed.startswith("failed"):
+        return "no", "observed"
+    return (assumed, "assumed") if assumed else (None, None)
+
+
+def _outcomes(conn) -> dict[int, str]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT d.failure_id, o.status FROM outcome o "
+                    "JOIN decision d USING (decision_id)")
+        out = dict(cur.fetchall())
+    conn.commit()
+    return out
+
+
+def _states(conn) -> dict[int, dict]:
+    """The state each candidate was scored on (from whichever judge stored it first)."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT DISTINCT ON (c.candidate_id) c.candidate_id, c.failure_id, c.kind,
+                              c.delay_s, j.context
+                       FROM judgment j JOIN candidate c USING (candidate_id)
+                       WHERE j.judge IN ('jev', 'llm') AND j.status <> 'not_sent'
+                             AND j.context IS NOT NULL
+                       ORDER BY c.candidate_id, j.judgment_id""")
+        out = {cid: {"failure_id": fid, "candidate": kind + (f" {delay}s" if delay else ""),
+                     "context": ctx}
+               for cid, fid, kind, delay, ctx in cur.fetchall()
+               if isinstance(ctx, dict) and "not_sent" not in ctx}
+    conn.commit()
+    return out
+
+
+def _stored_llm(conn, model: str, graph: bool, mode: str) -> dict[int, dict]:
+    with conn.cursor() as cur:
+        cur.execute("""SELECT candidate_id, score, status, latency_ms FROM judgment
+                       WHERE judge = 'llm' AND judge_version = %s AND prompt_version = %s""",
+                    (model, llm_judge.prompt_version(mode, graph)))
+        out = {cid: {"score": None if sc is None else round(float(sc), 2), "status": st,
+                     "latency_ms": ms} for cid, sc, st, ms in cur.fetchall()}
+    conn.commit()
+    return out
+
+
+def score_with_models(conn, clients: list, as_of, log=print) -> None:
+    """Have every local model score every stored state, with and without the graph facts,
+    and store each answer as a judgment (judge 'llm', prompt version says which). A state
+    that already has an answer is not asked again."""
+    states = _states(conn)
+    for cl in clients:
+        for graph in (True, False):
+            have = _stored_llm(conn, cl.model, graph, cl.mode)
+            for cid, st in sorted(states.items()):
+                if cid in have:
+                    continue
+                state = st["context"] if graph else {
+                    k: v for k, v in st["context"].items() if k != "graph"}
+                a = cl.score(state)
+                ledger.store_judgment(conn, cid, {
+                    "judge": llm_judge.JUDGE, "judge_version": cl.model,
+                    "prompt_version": llm_judge.prompt_version(cl.mode, graph),
+                    "score": a.score if a.status == jev.OK else None, "status": a.status,
+                    "context": state, "context_as_of": as_of, "input_tokens": a.input_tokens,
+                    "output_tokens": a.output_tokens, "latency_ms": a.latency_ms})
+
+
+def comparison(conn, jrows: dict[int, list[dict]], models: list[tuple[str, str]],
+               decisions: list[dict]) -> list[dict]:
+    """One row per scored candidate: the rule's decision, what is known about what a re-run
+    would do, Jev's score and each local model's, with and without the graph facts.
+
+    models: (model tag, scoring mode) pairs, in column order.
+    """
+    states, outcomes = _states(conn), _outcomes(conn)
+    by_fid = {d["decision"].failure_id: d for d in decisions}
+    jev_by_cid = {r["candidate_id"]: r for rows in jrows.values() for r in rows}
+    llm = {(m, g): _stored_llm(conn, m, g, mode) for m, mode in models for g in (True, False)}
+    rows = []
+    for cid, st in sorted(states.items(), key=lambda kv: (kv[1]["failure_id"], kv[0])):
+        d = by_fid.get(st["failure_id"])
+        if not d:
+            continue
+        j = jev_by_cid.get(cid)
+        row = {"scenario": d["scenario"], "job": d["job"], "attempt": d["attempt"],
+               "error": d["decision"].error_code, "rule": d["decision"].action
+               + (f" {d['decision'].delay_s}s" if d["decision"].delay_s else ""),
+               "candidate": st["candidate"],
+               "observed": outcomes.get(st["failure_id"]) or "pending",
+               "assumed": ASSUMED.get(d["job"]),
+               "label": label_of(outcomes.get(st["failure_id"]), ASSUMED.get(d["job"])),
+               "jev": None if not j else {"score": j["score"], "status": j["status"],
+                                          "ms": j["latency_ms"],
+                                          "without_graph": j.get("score_without_graph")},
+               "llm": {}}
+        for m, _mode in models:
+            w, wo = llm[(m, True)].get(cid), llm[(m, False)].get(cid)
+            if w:
+                row["llm"][m] = {"score": w["score"], "status": w["status"], "ms": w["latency_ms"],
+                                 "without_graph": wo["score"] if wo else None,
+                                 "ms_without_graph": wo["latency_ms"] if wo else None}
+        rows.append(row)
+    return rows
+
+
+def judge_summary(rows: list[dict], models: list[str]) -> dict:
+    """Per judge: calls, answered, mean latency, and how often its score sits on the side of
+    the label (>= 0.5 for 'yes'; see label_of) over the rows that have one, and how often a
+    'yes' row scored above a 'no' row (0.5 is chance; it does not depend on a cut). Small n, one scenario."""
+    def side(score, want):
+        return score is not None and ((score >= 0.5) == (want == "yes"))
+    out = {}
+    series = {"jev": [(r["jev"]["score"], r["jev"]["ms"], r["label"][0]) for r in rows if r["jev"]]}
+    for m in models:
+        series[m] = [(r["llm"][m]["score"], r["llm"][m]["ms"], r["label"][0])
+                     for r in rows if m in r["llm"]]
+        series[m + " (no graph)"] = [
+            (r["llm"][m]["without_graph"], r["llm"][m]["ms_without_graph"], r["label"][0])
+            for r in rows if m in r["llm"]]
+    series["jev (no graph)"] = [(r["jev"]["without_graph"], None, r["label"][0])
+                                for r in rows if r["jev"] and r["jev"]["without_graph"] is not None]
+    for name, vals in series.items():
+        labelled = [(s, w) for s, _, w in vals if w and s is not None]
+        ms = [m for _, m, _ in vals if m is not None]
+        yes = [x for x, w in labelled if w == "yes"]
+        no = [x for x, w in labelled if w == "no"]
+        pairs = [(a > b) + 0.5 * (a == b) for a in yes for b in no]
+        out[name] = {"rank_yes_over_no": round(sum(pairs) / len(pairs), 2) if pairs else None,
+                     "calls": len(vals), "answered": sum(1 for s, _, _ in vals if s is not None),
+                     "median_ms": sorted(ms)[len(ms) // 2] if ms else None,
+                     "agree_with_label": sum(1 for s, w in labelled if side(s, w)),
+                     "labelled": len(labelled)}
+    return out
+
+
 @contextlib.contextmanager
 def scratch_schema(dsn: str | None, keep: bool = False, log=print):
     """Create a throwaway schema in a Postgres, point the ledger at it, and drop it after.
@@ -299,7 +445,8 @@ def scratch_schema(dsn: str | None, keep: bool = False, log=print):
 
 
 def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool = False,
-        out=print, quiet: bool = True, compare: bool = False) -> dict:
+        out=print, quiet: bool = True, compare: bool = False,
+        llm_models: tuple = (), llm_url: str | None = None, llm_score: str = llm_judge.LOGPROB) -> dict:
     """Play the scenario, answer Q1-Q6, export the graph and say what happened.
 
     Args:
@@ -311,11 +458,17 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
         quiet: do not print the judging log lines.
         compare: with a live Jev, also score every state again without the graph facts
             (one more call each) and show both.
+        llm_models: tags of local models (Ollama) that score every state too, with and
+            without the graph facts; their answers are stored as judge 'llm' and shown next
+            to Jev's, with each call's latency. A model that does not answer leaves a status.
+        llm_url, llm_score: the server (default REMEDIATOR_LLM_URL) and how the probability
+            is obtained ('logprob' or 'selfreport', llm_judge).
 
     Returns:
         {"decisions", "answers", "jev", "mermaid", "html"}
     """
     client = jev.from_env() if use_jev else None
+    lclients = [llm_judge.LlmClient(m, llm_url or config.LLM_URL, llm_score) for m in llm_models]
     JOB_TYPE.fixtures, JOB_TYPE.units = load_evidence(), {}
     jobtypes._REGISTRY[JOB_TYPE_NAME] = f"{__name__}:JOB_TYPE"
     jobtypes._loaded.pop(JOB_TYPE_NAME, None)
@@ -340,7 +493,7 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
                 cur.execute("UPDATE job_output SET valid_from = now() - interval '30 days' "
                             "WHERE source = 'declared'")
             conn.commit()
-            sc = Scenario(client, log)
+            sc = Scenario(client, log, lclients[0] if lclients else None)
             key = play(sc)
             now = ledger.now(conn)
             result = {"answers": {name: context.ask(conn, fid, now) for name, fid in key.items()},
@@ -349,6 +502,8 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
             if compare and client:
                 without_graph(client, jrows)
             result["jev"] = jev_summary(jrows)
+            if lclients:
+                score_with_models(conn, lclients, now, log)
             result["decisions"] = [{
                 "scenario": r["scenario"], "job": r["job"], "attempt": r["attempt"],
                 "error": r["decision"].error_code, "action": r["decision"].action,
@@ -357,6 +512,9 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
                 "jev": [{k: v for k, v in j.items() if k != "context"}
                         for j in jrows.get(r["decision"].failure_id, [])]}
                 for r in sc.decisions]
+            result["compare"] = comparison(
+                conn, jrows, [(c.model, c.mode) for c in lclients], sc.decisions)
+            result["judges"] = judge_summary(result["compare"], [c.model for c in lclients])
             graph = export.collect(conn)
             result["mermaid"] = export.to_mermaid(graph)
             sections = [("Decisions (the rule decides; Jev scores in shadow)",
@@ -373,6 +531,9 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
                             [label, f"{who} (#{key[k]})",
                              context.describe(q, result["answers"][k], CODES[k])]
                             for label, k, q, who in QUESTIONS])]
+            if lclients:
+                sections.insert(1, ("Judges side by side (shadow: only the rule decides)",
+                                    _compare_table(result["compare"], [c.model for c in lclients])))
             sub = ("Synthetic scenario, replayed through the real judgment code. "
                    + ("Jev scores are live, in shadow." if client else "No JEV_API_KEY: rule only."))
             result["html"] = export.to_html(graph, "Failure knowledge graph", sub, sections)
@@ -387,9 +548,35 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
         (d / "graph.html").write_text(result["html"], encoding="utf-8")
         (d / "answers.json").write_text(json.dumps(
             {"decisions": result["decisions"], "jev": result["jev"],
+             "compare": result["compare"], "judges": result["judges"],
              "answers": result["answers"]}, indent=1, default=str), encoding="utf-8")
     _print(result, client is not None, out)
     return result
+
+
+def _fmt(x) -> str:
+    return "-" if x is None else f"{x:.2f}"
+
+
+def _compare_table(rows: list[dict], models: list[str]) -> list[list[str]]:
+    """The side-by-side table: scores with the graph facts, and without in brackets."""
+    head = ["scenario", "job", "rule decision", "candidate", "observed", "label (re-run ok?)",
+            "jev (ms)"] + [f"{m} (ms)" for m in models]
+    out = [head]
+    for r in rows:
+        j = r["jev"]
+        cells = [r["scenario"], r["job"], r["rule"], r["candidate"], r["observed"],
+                 (f"{r['label'][0]} ({r['label'][1]})" if r["label"][0] else "-"),
+                 "-" if not j else (f"{_fmt(j['score'])} [{_fmt(j['without_graph'])}] "
+                                    f"({j['ms']})" if j["score"] is not None else j["status"])]
+        for m in models:
+            x = r["llm"].get(m)
+            cells.append("-" if not x else (
+                f"{_fmt(x['score'])} [{_fmt(x['without_graph'])}] ({x['ms']})"
+                if x["score"] is not None else x["status"]))
+        out.append(cells)
+    return out + [["", "", "", "", "", "", "score with graph facts [without] (latency)"]
+                  + [""] * len(models)]
 
 
 def _print(result: dict, live: bool, out) -> None:
@@ -423,3 +610,9 @@ def _print(result: dict, live: bool, out) -> None:
                 f"whether the facts help).")
     else:
         out("No JEV_API_KEY in the environment: rule decisions only, no Jev scores.")
+    for name, v in (result.get("judges") or {}).items():
+        if v["calls"] and name != "jev":
+            out(f"{name}: {v['answered']}/{v['calls']} answered, median {v['median_ms']} ms per call; "
+                f"{v['agree_with_label']}/{v['labelled']} on the side of the label, "
+                f"yes-rows above no-rows {v['rank_yes_over_no']} (label: observed outcome, else "
+                f"assumed; synthetic, tiny n)")

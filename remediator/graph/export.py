@@ -55,14 +55,15 @@ def collect(conn, detail: str = "summary", failure: int | None = None, depth: in
                            FROM failures f JOIN attempt_infra a ON a.attempt_id = f.attempt_id""")
             extra += [{"src": s, "rel": r, "dst": d, "props": {}} for s, r, d in cur.fetchall()]
             cur.execute("""SELECT 'decision:' || d.decision_id, j.judge_version, c.kind, c.delay_s,
-                                  j.score, j.status, j.prompt_version
+                                  j.score, j.status, j.prompt_version, j.judge
                            FROM decision d JOIN candidate c ON c.failure_id = d.failure_id
-                           JOIN judgment j ON j.candidate_id = c.candidate_id AND j.judge = 'jev'
-                           ORDER BY d.decision_id, c.position""")
-            for nid, model, kind, delay, score, status, pv in cur.fetchall():
+                           JOIN judgment j ON j.candidate_id = c.candidate_id
+                                                  AND j.judge IN ('jev', 'llm')
+                           ORDER BY d.decision_id, c.position, j.judge""")
+            for nid, model, kind, delay, score, status, pv, who in cur.fetchall():
                 n = nodes.get(nid)
                 if n:
-                    n["props"].setdefault("jev", []).append(
+                    n["props"].setdefault(who, []).append(
                         {"candidate": kind + (f" after {delay}s" if delay else ""),
                          "score": None if score is None else round(float(score), 2),
                          "status": status, "model": model, "prompt": pv})

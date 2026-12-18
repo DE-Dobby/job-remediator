@@ -174,6 +174,12 @@ History Server, an Iceberg catalog or Airflow Assets.
 - The graph facts sent to Jev are a new prompt version (`v2-graph`) that was not tuned on
   any set: whether they improve its scores is unknown. The demo's scenario was written
   with its answers in mind and shows what the code does, not that it helps.
+- The local language-model judge ([judges.md](judges.md)) is checked only against a fake
+  server in the tests and by running the demo with small models on a laptop. Its
+  probabilities come from the first answer token, or are self-reported when the server
+  gives no log-probabilities; small models answer with a narrow spread of scores. No
+  outcome-labelled data exists in the public fixtures, so its quality is unmeasured, and the
+  demo's comparison with Jev is one made-up scenario of a few dozen candidates.
 - Nothing expires `observed_at` edges, `failure_propagation` rows or the infrastructure
   nodes.
 

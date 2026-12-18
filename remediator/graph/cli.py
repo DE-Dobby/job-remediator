@@ -63,6 +63,14 @@ def add_parser(sub) -> None:
     d.add_argument("--compare", action="store_true",
                    help="with a Jev key, score every state a second time without the graph "
                         "facts (doubles the calls)")
+    d.add_argument("--llm-model", action="append", default=[], metavar="TAG",
+                   help="also score every state with this local model (Ollama tag, e.g. "
+                        "llama3.1:8b); repeat for several")
+    d.add_argument("--llm-url", help="its server (default REMEDIATOR_LLM_URL, "
+                                     "http://127.0.0.1:11434)")
+    d.add_argument("--llm-score", choices=("logprob", "selfreport"), default="logprob",
+                   help="the probability from the answer's token probabilities (default) or "
+                        "a number the model writes")
     d.add_argument("--verbose", action="store_true", help="print every judging log line")
 
 
@@ -84,7 +92,8 @@ def run(args, out=print) -> int:
 def _run(args, out) -> int:
     if args.graph_cmd == "demo":
         demo.run(args.dsn, args.out_dir, use_jev=not args.no_jev, keep=args.keep, out=out,
-                 quiet=not args.verbose, compare=args.compare)
+                 quiet=not args.verbose, compare=args.compare, llm_models=tuple(args.llm_model),
+                 llm_url=args.llm_url, llm_score=args.llm_score)
         return 0
     conn = ledger.connect()
     try:
