@@ -102,14 +102,14 @@ waiting for a human are one query (`make failures`). Details:
 
 ## What it handles
 
-37 error types and 42 rules. Rules are rows in Postgres, not code.
+42 error types and 47 rules. Rules are rows in Postgres, not code.
 
 | Group | Examples | Typical action |
 |---|---|---|
 | Memory and shuffle shape | `python_mem`, `jvm_overhead`, `driver`, `heap`, `skew_partition`, `jdbc_partition` | `adjust` one setting |
 | Transient | `commit_conflict`, `source_missing`, `s3_slowdown`, `quota_exceeded`, `pod_evicted`, `network_transient` | `retry` or `retry_after` |
 | Needs a person | `non_resource`, `dependency_missing`, `data_format`, `image_pull`, `commit_state_unknown`, `unknown` | `escalate` |
-| Plain Airflow tasks | `permission_denied`, `service_unreachable`, `http_read_timeout` | `escalate` or `retry_after` |
+| Plain Airflow tasks | `permission_denied`, `service_unreachable`, `http_read_timeout`, `freshness_not_met`, `validation_failed`, `upstream_failure_reported`, `remote_command_failed`, `task_timeout` | `escalate` or `retry_after` |
 | Hangs (timed-out attempts) | `hang_no_executors`, `hang_stuck_stage`, `hang_stuck_commit`, `timeout_unknown` | re-run once, or `escalate` |
 
 The memory types, `commit_conflict` and two hang types were reproduced on a cluster with

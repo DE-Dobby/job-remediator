@@ -1,6 +1,6 @@
 # Failure types
 
-37 error types and 42 rules. Each type has a rule in Postgres
+42 error types and 47 rules. Each type has a rule in Postgres
 ([how the rules decide](how-it-works.md#from-failure-to-decision)); whatever matches
 nothing is `unknown` → `escalate`. The source of every name the classifier looks for is
 cited next to its type in [`infra/sql/02-ops-seed.sql`](../infra/sql/02-ops-seed.sql).
@@ -16,6 +16,7 @@ out.
 | [Other `adjust` types](#other-adjust-types) | 6 | no |
 | [From the task around Spark](#from-the-task-around-spark) | 3 | no (two read in production logs) |
 | [Plain Airflow tasks](#plain-airflow-tasks) | 3 | yes, two of three (all read in production logs) |
+| [Plain tasks, by wording](#plain-tasks-told-apart-by-wording) | 5 | no |
 | [Hangs](#hangs) | 4 | two of four |
 
 ## Memory and shuffle shape
@@ -95,6 +96,39 @@ by what Python and Airflow print, and all three were read in production task log
 | `permission_denied` | `PermissionError`, `[Errno 13] Permission denied: '<path>'` | `escalate` |
 | `service_unreachable` | `ConnectionRefusedError`, `[Errno 111] Connection refused` (also inside urllib's `URLError`) | `retry_after` 300s, twice, then `escalate` |
 | `http_read_timeout` | `ReadTimeout`, `Read timed out`, or the task SDK's `API_SERVER_ERROR … 'exception_type': 'ReadTimeout'` | `retry_after` 120s |
+
+## Plain tasks told apart by wording
+
+Also job type `airflow_task`, tested after the three above. They are **not reproduced**
+(`by_name`): no cluster ran them and none was read in a production log. The evidence is a
+closed vocabulary of exception class names and phrases (`VOCABULARY` in
+[`remediator/jobtypes/airflow_task/__init__.py`](../remediator/jobtypes/airflow_task/__init__.py)),
+matched in the exception the task failed with and its causes, never in the log's other
+lines. A task that words its failure otherwise is `unknown`, as before. They are tested in
+this order:
+
+| Error type | Evidence | Action |
+|---|---|---|
+| `upstream_failure_reported` | an exception that names an upstream task or DAG and says it failed (`UpstreamFailed`, "Upstream task(s) failed: [...]") | `escalate`, and no alert of its own |
+| `freshness_not_met` | `FreshnessError`, `StaleDataError`, "data is stale", "lag exceeds", "latest partition is older" | `retry_after` 900s, twice, then `escalate` |
+| `validation_failed` | `ValidationError`, `DataQualityError`, "The following tests have failed", "validation failed" | `escalate`: the data does not change by checking again |
+| `remote_command_failed` | an SSH operator's "exit status = N", or a subprocess error running `ssh` with a non-zero status (mode `ssh_error` for 255, ssh's own error, else `remote_exit`) | `escalate` |
+| `task_timeout` | `AirflowTaskTimeout`, `AirflowSensorTimeout`, `TimeoutExpired`, "Timeout, PID", "Sensor has timed out" | `escalate`: the same deadline ends the same way |
+
+- **A reporter is not an incident.** `upstream_failure_reported` names the task that failed
+  (`upstream:<dag>.<task>`); reporters of one task are grouped by that key, and none of
+  them alerts: the failure it names alerts where it happened. The decision's reason says
+  which task. The link is that key, not a reference to the upstream failure's own row: a
+  failure the remediator did not see (the DAG is not covered) leaves no alert at all.
+- **Re-run safety applies as everywhere.** A freshness monitor reads and writes nothing,
+  but nothing here knows that: a task not declared safe is held like any other. List the
+  monitors in `config/job_outputs.yaml`, or `freshness_not_met` in
+  `REMEDIATOR_NO_WRITE_ERRORS`, to let the wait happen
+  ([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)).
+- A timeout the scheduler ends (`execution_timeout`) is passed to the policy as a timeout
+  signal; a sensor's own timeout is `AirflowFailException` territory that the retry hook is
+  not asked about ([what the policy does not do](airflow.md#what-it-does-not-do)), so it is
+  seen by `observe`, not live.
 
 ## Hangs
 

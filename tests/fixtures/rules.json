@@ -36,7 +36,12 @@
     "hang_no_executors": true,
     "hang_stuck_stage": true,
     "hang_stuck_commit": false,
-    "timeout_unknown": false
+    "timeout_unknown": false,
+    "upstream_failure_reported": false,
+    "freshness_not_met": true,
+    "validation_failed": false,
+    "remote_command_failed": false,
+    "task_timeout": false
   },
   "rules": [
     {
@@ -746,6 +751,81 @@
       "allowed_delays": null,
       "jitter_s": null,
       "step_by": null
+    },
+    {
+      "rule_id": 43,
+      "error_code": "upstream_failure_reported",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": null
+    },
+    {
+      "rule_id": 44,
+      "error_code": "freshness_not_met",
+      "condition": null,
+      "action": "retry_after",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": 900,
+      "max_retries": 2,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": null
+    },
+    {
+      "rule_id": 45,
+      "error_code": "validation_failed",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": null
+    },
+    {
+      "rule_id": 46,
+      "error_code": "remote_command_failed",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": null
+    },
+    {
+      "rule_id": 47,
+      "error_code": "task_timeout",
+      "condition": null,
+      "action": "escalate",
+      "target_path": null,
+      "direction": null,
+      "steps": null,
+      "step_default": null,
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": null
     }
   ],
   "provenance": {
@@ -785,6 +865,11 @@
     "hang_no_executors": "by_name",
     "hang_stuck_stage": "by_name",
     "hang_stuck_commit": "by_name",
-    "timeout_unknown": "by_name"
+    "timeout_unknown": "by_name",
+    "upstream_failure_reported": "by_name",
+    "freshness_not_met": "by_name",
+    "validation_failed": "by_name",
+    "remote_command_failed": "by_name",
+    "task_timeout": "by_name"
   }
 }

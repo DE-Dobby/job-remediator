@@ -50,6 +50,13 @@ The rest is here.
 - The recorded `error_class` and `error_text` are that same exception where the log
   shows one; otherwise the first exception that is not a known consequence.
 
+- The five plain-task types told apart by wording (`freshness_not_met`,
+  `validation_failed`, `upstream_failure_reported`, `remote_command_failed`,
+  `task_timeout`) come from a list of exception names and phrases, not from logs: a task
+  that words its failure differently is `unknown`. A reporter of an upstream failure is
+  recognised by what it says, not by its place in the DAG, and is linked to the failure
+  it names by a key, not by a reference.
+
 ## Skew and memory
 
 - `skew_partition` means the shuffle partitions are too big for a task, and the lever is

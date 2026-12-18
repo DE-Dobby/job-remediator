@@ -31,6 +31,15 @@ CASES = {
                          "service:scheduler_api"),
     "http_read_timeout": ("http_read_timeout", "http", "retry_after", "endpoint:10.0.0.7:8443"),
     "unknown_health": ("unknown", None, "escalate", None),
+    # the vocabulary types: wording from the cited sources, never read in a real log
+    "upstream_failed": ("upstream_failure_reported", "upstream", "escalate",
+                        "upstream:demo_check.load_orders"),
+    "freshness_not_met": ("freshness_not_met", "stale_data", "retry_after", None),
+    "validation_failed": ("validation_failed", "check_failed", "escalate", None),
+    "ssh_exit_status": ("remote_command_failed", "remote_exit", "escalate", None),
+    "ssh_unreachable_255": ("remote_command_failed", "ssh_error", "escalate", None),
+    "task_timeout": ("task_timeout", "deadline", "escalate", None),
+    "sensor_timeout": ("task_timeout", "deadline", "escalate", None),
 }
 
 
@@ -235,7 +244,7 @@ def test_a_recurring_failure_that_names_no_resource_is_grouped_by_its_job(world,
     """Nothing to key an incident by, so the job itself is the key: still one alert."""
     monkeypatch.setattr(jobtypes, "get", lambda name: JT)
     monkeypatch.setitem(CASES, "x", None)
-    monkeypatch.setattr(airflow_task, "resource_of", lambda task: None)
+    monkeypatch.setattr(airflow_task, "resource_of", lambda task, dag_id=None: None)
     got = [core.judge(_run(logdir("http_read_timeout", hour=h)), log=lambda m: None,
                       jev_client=None) for h in range(5)]
     assert [d.action for d in got] == ["retry_after"] * 3 + ["escalate"] * 2
@@ -248,3 +257,57 @@ def test_an_escalate_rule_is_not_called_recurring(recorded, logdir):
     for h in range(5):
         _observe(logdir("permission_denied", hour=h))
     assert all("recurring" not in d["reason"] for d in recorded.decisions)
+
+
+# ---------------------------------------------------------------- the vocabulary types
+
+def test_a_reporter_of_an_upstream_failure_is_not_an_incident_of_its_own(world, monkeypatch,
+                                                                         logdir):
+    """It names the task that failed: that failure alerts where it happened. Reporters of
+    the same task are grouped by it, and none of them alerts."""
+    monkeypatch.setattr(jobtypes, "get", lambda name: JT)
+    got = [core.judge(_run(logdir("upstream_failed", task=t, hour=h)), log=lambda m: None,
+                      jev_client=None) for h, t in enumerate(("notify", "notify", "page"))]
+    assert [d.action for d in got] == ["escalate"] * 3 and not any(d.alert for d in got)
+    assert "upstream task load_orders" in got[0].reason
+    [inc] = world["ledger"].incidents
+    assert inc["resource_key"] == "upstream:demo_check.load_orders"
+
+
+def test_a_freshness_monitor_is_waited_for_then_left_to_a_human(recorded, logdir):
+    for attempt in (1, 2, 3):
+        _observe(logdir("freshness_not_met", attempt=attempt))
+    assert [d["action"] for d in recorded.decisions] == ["retry_after", "retry_after", "escalate"]
+    assert "900s" in recorded.decisions[0]["reason"]
+
+
+@pytest.mark.parametrize("fixture", ["validation_failed", "ssh_exit_status", "task_timeout",
+                                     "upstream_failed"])
+def test_the_others_are_never_re_run_as_they_are(recorded, logdir, fixture):
+    _observe(logdir(fixture))
+    assert recorded.decisions[-1]["action"] == "escalate"
+
+
+def test_the_vocabulary_reads_the_exception_not_the_log(logdir):
+    """A warning line that says 'stale data' does not make a RuntimeError a freshness
+    failure; nor does a plain error with none of the vocabulary."""
+    for fixture in ("unknown_health", "permission_denied", "connection_refused"):
+        assert JT.classify(JT.collect(logdir(fixture)))["error_code"] != "freshness_not_met"
+    assert JT.classify(JT.collect(logdir("unknown_health")))["error_code"] == "unknown"
+
+
+def test_an_http_read_timeout_is_still_that_and_not_a_task_timeout(logdir):
+    assert JT.classify(JT.collect(logdir("http_read_timeout")))["error_code"] == "http_read_timeout"
+
+
+def test_the_upstream_task_is_read_from_the_message():
+    assert airflow_task.upstream_task("X: Upstream task(s) failed: ['a_b', 'c']") == "a_b"
+    assert airflow_task.upstream_task("upstream task load.orders failed") is None
+    assert airflow_task.upstream_task("Upstream failed: load-orders") == "load-orders"
+    assert airflow_task.upstream_task("no such word") is None
+
+
+def test_every_vocabulary_type_has_a_rule_in_the_seed(ruleset):
+    for code in airflow_task.VOCABULARY:
+        retryable, rows = ruleset(code)
+        assert rows and rows[0]["action"] in ("escalate", "retry_after")

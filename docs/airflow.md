@@ -187,8 +187,10 @@ the exception it failed with and its causes, the task runner's own error when th
 never ran, the last error lines, an exit code if the log states one, and the try
 number. Nothing Spark is parsed and there is no setting to move, so its rules only
 re-run as-is, re-run later, or escalate
-([its types](failure-types.md#plain-airflow-tasks)). A failure that matches nothing is
-`unknown` → `escalate`. The `retry_after` caps count attempts of one run.
+([its types](failure-types.md#plain-airflow-tasks)), among them [five told apart by
+wording](failure-types.md#plain-tasks-told-apart-by-wording): a freshness or lag monitor
+not met, a failed validation, a report of an upstream failure, an SSH command's non-zero
+exit and a timeout. A failure that matches nothing is `unknown` → `escalate`. The `retry_after` caps count attempts of one run.
 
 ### Incidents by resource
 

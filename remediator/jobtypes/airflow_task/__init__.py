@@ -18,9 +18,22 @@ wording. The first matching line wins:
     service_unreachable         ConnectionRefusedError, "[Errno 111] Connection refused"
     http_read_timeout           ReadTimeout / "Read timed out", or the task SDK's
                                 API_SERVER_ERROR with exception_type ReadTimeout
+
+and then, by the vocabulary a task's exception uses (VOCABULARY below: class names and
+phrases, matched in the exception the task failed with and its causes, never in the
+log's other lines):
+
+    upstream_failure_reported   a task that only reports that an upstream task failed;
+                                it names which, and is not an incident of its own
+    freshness_not_met           a data freshness or lag monitor is not met
+    validation_failed           a data validation or quality check found bad data
+    remote_command_failed       an SSH operator or ssh command exited non-zero
+    task_timeout                AirflowTaskTimeout, AirflowSensorTimeout, TimeoutExpired
     unknown                     anything else
 
 Where each phrase comes from is cited next to the type in infra/sql/02-ops-seed.sql.
+These last five were never read in a production log: a task that words its failure
+otherwise stays `unknown`.
 """
 from __future__ import annotations
 
@@ -37,8 +50,41 @@ ERRNO_RE = re.compile(r"\[Errno (\d+)\]")
 EXCEPTIONS = ("PermissionError", "ConnectionRefusedError", "ConnectionError", "TimeoutError",
               "ReadTimeout", "ConnectTimeout", "URLError", "HTTPError", "FileNotFoundError",
               "OSError", "RuntimeError", "ValueError", "KeyError", "AirflowRuntimeError",
-              "AirflowException", "AirflowTaskTimeout")
+              "AirflowException", "AirflowTaskTimeout", "AirflowSensorTimeout",
+              "AirflowFailException", "CalledProcessError", "TimeoutExpired", "SSHException",
+              "ValidationError", "AssertionError")
 ERRNOS = (2, 13, 104, 110, 111, 113)
+
+# The closed vocabulary of the task types told apart by wording: error_code ->
+# (exception class names, lower-case phrases). A class matches by its last name part;
+# a phrase matches anywhere in "class: message" of the failure or one of its causes.
+VOCABULARY = {
+    "upstream_failure_reported": (
+        ("UpstreamTaskFailed", "UpstreamFailed", "UpstreamFailure", "UpstreamTaskFailure"),
+        ("upstream task", "upstream_failed", "upstream failed", "upstream failure",
+         "upstream dag", "upstream run", "failed upstream")),
+    "freshness_not_met": (
+        ("FreshnessError", "FreshnessCheckFailed", "StaleDataError", "DataNotFreshError",
+         "LagExceededError", "LagThresholdExceeded"),
+        ("freshness check", "freshness threshold", "freshness sla", "data is stale",
+         "stale data", "not fresh", "lag exceeds", "lag exceeded", "lag threshold",
+         "data is older than", "is behind by", "no new data", "latest partition is older")),
+    "validation_failed": (
+        ("ValidationError", "DataValidationError", "DataQualityError", "DataQualityCheckFailed",
+         "ExpectationValidationError", "SchemaValidationError", "CheckFailure"),
+        ("data quality", "validation failed", "validation check", "data validation",
+         "tests have failed", "test failed", "expectations failed", "expectation failed",
+         "row count mismatch", "null values found", "records failed the check")),
+    "remote_command_failed": (
+        ("SSHException",),
+        ("ssh operator error", "ssh command failed", "remote command failed",
+         "remote command exited")),
+    "task_timeout": (
+        ("AirflowTaskTimeout", "AirflowSensorTimeout", "TimeoutExpired"),
+        ("timeout, pid", "sensor has timed out", "exceeded execution_timeout")),
+}
+UPSTREAM_NAMES = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
+NON_ZERO_EXIT = re.compile(r"non-zero exit (?:status|code)[ =:]*(-?\d+)|exit status[ =:]+(-?\d+)", re.I)
 
 
 def task_signals(records: list[dict]) -> dict:
@@ -101,6 +147,45 @@ def _has(texts: list[str], *needles: str) -> str | None:
     return next((t for t in texts if any(n in t for n in needles)), None)
 
 
+def _by_vocabulary(texts: list[str], code: str) -> str | None:
+    """Return the first 'class: message' the vocabulary of `code` matches, or None."""
+    names, phrases = VOCABULARY[code]
+    for t in texts:
+        head = t.split(":", 1)[0].split(".")[-1].strip()
+        low = t.lower()
+        if head in names or any(p in low for p in phrases):
+            return t
+    return None
+
+
+def upstream_task(text: str) -> str | None:
+    """Return the first task name an upstream-failure message lists, or None.
+
+    Reads what follows the first colon or bracket after the word "upstream", e.g.
+    "Upstream task(s) failed: ['load_orders', 'load_users']" gives load_orders.
+    """
+    low = text.lower()
+    tail = text[low.index("upstream"):] if "upstream" in low else ""
+    for sep in ("[", ":"):
+        i = tail.find(sep)
+        if i >= 0:
+            m = UPSTREAM_NAMES.search(tail[i + 1:])
+            if m and m.group().lower() not in ("task", "tasks", "failed", "dag", "run"):
+                return m.group()
+    return None
+
+
+def _remote_exit(texts: list[str]) -> str | None:
+    """Return the text of an ssh command's non-zero exit, from an SSH operator's error or
+    a subprocess error whose command is ssh, or None."""
+    for t in texts:
+        low = t.lower()
+        if ("ssh operator error" in low and "exit status" in low) or (
+                "non-zero exit" in low and re.search(r"\bssh\b", low)):
+            return t
+    return None
+
+
 def classify(ev: dict) -> dict:
     """Classify a task log's evidence. The first matching branch wins.
 
@@ -138,18 +223,44 @@ def classify(ev: dict) -> dict:
         return out("http_read_timeout",
                    "scheduler_api" if "API_SERVER_ERROR" in hit else "http",
                    "a request the task sent was not answered in time")
+    # 5) The task's own wording: a closed vocabulary of exception classes and phrases.
+    # The upstream report first: its message names the failed task and may say anything.
+    hit = _by_vocabulary(texts, "upstream_failure_reported")
+    if hit:
+        name = upstream_task(hit)
+        out_ = out("upstream_failure_reported", "upstream",
+                   "the task only reports that an upstream task failed")
+        out_["note"] = (f"it reports the failure of upstream task {name}, which is judged "
+                        f"where it failed" if name else
+                        "it reports an upstream failure, which is judged where it failed")
+        return out_
+    if _by_vocabulary(texts, "freshness_not_met"):
+        return out("freshness_not_met", "stale_data",
+                   "a freshness or lag monitor is not met: the data is older than its bound")
+    if _by_vocabulary(texts, "validation_failed"):
+        return out("validation_failed", "check_failed",
+                   "a data validation check failed: the data, not the run, is at fault")
+    hit = _remote_exit(texts)
+    if hit:
+        m = NON_ZERO_EXIT.search(hit)
+        code = next((g for g in (m.groups() if m else ()) if g is not None), None)
+        return out("remote_command_failed", "ssh_error" if code == "255" else "remote_exit",
+                   "an ssh command exited non-zero" + (f" ({code})" if code else ""))
+    if _by_vocabulary(texts, "task_timeout"):
+        return out("task_timeout", "deadline", "the task ran past its deadline")
     why.append("no signal matched any rule")
     why.extend(f"last error line: {line[:160]}" for line in (task.get("error_lines") or [])[-3:])
     return {"error_code": "unknown", "failure_mode": None, "evidence": why,
             "error_class": error_class, "error_text": error_text}
 
 
-def resource_of(task: dict) -> dict | None:
+def resource_of(task: dict, dag_id: str | None = None) -> dict | None:
     """Return the resource the failure points at (tasklog.resource), or None.
 
     A refused file gives its path; a refused or silent connection gives host:port, read
     from a URL or a `host=…, port=…` in the failure's messages; the scheduler's API
-    gives the address the task runner tried, or just its name when the log has none.
+    gives the address the task runner tried, or just its name when the log has none;
+    a report of an upstream failure gives `upstream:<dag>.<task>`, the task that failed.
     """
     texts = _texts(task)
     if task.get("not_started"):
@@ -159,6 +270,11 @@ def resource_of(task: dict) -> dict | None:
         return tasklog.resource("path", next(filter(None, map(tasklog.quoted_path, texts)), None))
     if _has(texts, "API_SERVER_ERROR"):
         return tasklog.resource("service", "scheduler_api")
+    hit = _by_vocabulary(texts, "upstream_failure_reported")
+    if hit:
+        # What it points at is the task that failed: the same key whichever task reports it
+        name = upstream_task(hit)
+        return tasklog.resource("upstream", f"{dag_id}.{name}" if dag_id else name)
     return tasklog.resource("endpoint", next(filter(None, map(tasklog.endpoint, texts)), None))
 
 
@@ -190,7 +306,7 @@ def collect(app_name: str) -> dict:
         "duration_s": duration,
         "config": {"conf": {}, "env": {}},
         "task": task,
-        "resource": resource_of(task) if task["failed"] else None,
+        "resource": resource_of(task, ident["dag_id"]) if task["failed"] else None,
     }
 
 
@@ -217,7 +333,7 @@ def signals(ev: dict) -> list[tuple[str, str, str | None, str]]:
     if isinstance(code, int) and -255 <= code <= 255:
         add(f"task.exit_code={code}", "exit_code", code)
     kind = (ev.get("resource") or {}).get("kind")
-    if kind in ("path", "endpoint", "service"):
+    if kind in ("path", "endpoint", "service", "upstream"):
         add(f"resource.kind={kind}", "resource", kind)
     return [out[k] for k in sorted(out)]
 
@@ -228,7 +344,7 @@ class AirflowTaskJobType:
     name = "airflow_task"
     # Stored with every classification. Bump it when a branch changes what an existing
     # failure would be labelled.
-    classifier_version = "1"
+    classifier_version = "2"
 
     def unit_name(self, run) -> str:
         return tasklog.unit_name(run)
@@ -246,6 +362,11 @@ class AirflowTaskJobType:
 
     def signals(self, ev: dict, cls: dict) -> list[tuple[str, str, str | None, str]]:
         return signals(ev)
+
+    def own_alert(self, cls: dict) -> bool:
+        """A task that only reports an upstream failure is not an incident of its own:
+        the failure it names alerts where it happened."""
+        return cls.get("error_code") != "upstream_failure_reported"
 
     def current_value(self, path: str, cfg: dict):
         """No setting of a task is known: nothing to step from."""

@@ -867,6 +867,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             if stepdown:
                 reason = (f"{stop} (the attempt was a step-down of {sug['suggest_path']} to "
                           f"{sug['suggest_from']}; {sug['suggest_to']} stays kept)")
+            if cls.get("note"):
+                reason = f"{reason} ({cls['note']})"
             log(f"escalate: {reason}")
         elif stepdown:
             # No override is written: the kept one is still there and applies again.
@@ -914,7 +916,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         return Decision(not stop, with_advice(reason, text), cls["error_code"], fid, applied,
                         action, delay_s, row["decision_id"],
                         group["incident_id"] if group else None,
-                        alert=not (group and group["incident_id"] and not group["alert"]),
+                        alert=(not (group and group["incident_id"] and not group["alert"])
+                               and getattr(jt, "own_alert", lambda c: True)(cls)),
                         advice=text)
     finally:
         conn.close()

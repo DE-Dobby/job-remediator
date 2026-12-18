@@ -357,6 +357,54 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('http_read_timeout',   1, 'retry_after', 120,  NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;
 
+-- More failures of a plain Airflow task, told apart by the vocabulary a task's exception
+-- uses: the names of common exception classes and the phrases the common operators and
+-- checks raise. None of them was produced on a cluster or read in a production log:
+-- the wording is from the cited sources and from the way such tasks are usually written,
+-- so a task that words its failure otherwise is `unknown`, as before.
+INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
+  -- A task that only reports that something upstream failed (a trigger_rule
+  -- all_failed / one_failed notifier, or a check of the upstream task instances) raises
+  -- "upstream ... failed". It did nothing that could fail by itself: its own re-run
+  -- changes nothing, and the failure it names is judged where it happened.
+  ('upstream_failure_reported', 'the task only reports an upstream failure',
+   'an exception that names an upstream task or DAG and says it failed (UpstreamFailed, "upstream task(s) failed")',
+   false),
+  -- A freshness or lag monitor: the data it watches is older, or further behind, than
+  -- its bound. Waiting is what helps; the producer may still be running.
+  ('freshness_not_met', 'a data freshness or lag monitor is not met',
+   'an exception whose class or message says the data is stale, not fresh, or lags beyond a threshold (FreshnessError, "data is stale", "lag exceeds")',
+   true),
+  -- A data validation or quality check found bad data (Airflow SQLCheckOperator: "The
+  -- following tests have failed", Great Expectations, Soda, dbt tests). The data does
+  -- not change by running the check again.
+  ('validation_failed', 'a data validation check failed',
+   'an exception whose class or message says a data quality or validation check failed (ValidationError, DataQualityError, "The following tests have failed", "validation failed")',
+   false),
+  -- Airflow SSHOperator: AirflowException "SSH operator error: exit status = N"; a
+  -- subprocess running ssh: CalledProcessError "returned non-zero exit status N". 255
+  -- is ssh's own error (connection, authentication); anything else is the remote
+  -- command's. What the remote command did is not known here.
+  ('remote_command_failed', 'a remote (SSH) command exited with a non-zero status',
+   'an exception that says an SSH operator or an ssh command exited with a non-zero status ("SSH operator error: exit status", "ssh ... returned non-zero exit status")',
+   false),
+  -- Airflow: AirflowTaskTimeout "Timeout, PID: <n>" when execution_timeout passes;
+  -- AirflowSensorTimeout "Sensor has timed out"; subprocess.TimeoutExpired.
+  ('task_timeout', 'the task ran past its deadline',
+   'AirflowTaskTimeout, AirflowSensorTimeout, subprocess TimeoutExpired, or "Timeout, PID" in the exception the task failed with',
+   false)
+ON CONFLICT (error_code) DO NOTHING;
+
+-- Nothing to wait for, or nothing a re-run changes, except a freshness monitor: the
+-- producer may be late. A starting value, not a measured one.
+INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
+  ('upstream_failure_reported', 1, 'escalate',    NULL, NULL),
+  ('freshness_not_met',         1, 'retry_after', 900,  2),
+  ('validation_failed',         1, 'escalate',    NULL, NULL),
+  ('remote_command_failed',     1, 'escalate',    NULL, NULL),
+  ('task_timeout',              1, 'escalate',    NULL, NULL)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
 -- A job that did not fail: the scheduler's deadline passed (Airflow execution_timeout)
 -- while it was still running. Classified from the job as it was then: its pods, the
 -- driver's REST API (active stages and their tasks) and the driver log. The names come
@@ -408,7 +456,9 @@ INSERT INTO remediation_rules
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 UPDATE error_types SET job_type = 'airflow_task'
-WHERE error_code IN ('permission_denied', 'service_unreachable', 'http_read_timeout')
+WHERE error_code IN ('permission_denied', 'service_unreachable', 'http_read_timeout',
+                     'upstream_failure_reported', 'freshness_not_met', 'validation_failed',
+                     'remote_command_failed', 'task_timeout')
   AND job_type <> 'airflow_task';
 
 -- The types whose rule was checked on a reproduction job (faults/jobs). Every other
