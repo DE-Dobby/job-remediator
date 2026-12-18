@@ -222,6 +222,12 @@ GRAPH = (get("REMEDIATOR_GRAPH", "on") or "on").strip().lower()
 # how many distinct jobs it takes to call an outage widespread.
 INFRA_WINDOW_S = int(get("REMEDIATOR_INFRA_WINDOW_S", "600"))
 INFRA_MIN_JOBS = int(get("REMEDIATOR_INFRA_MIN_JOBS", "3"))
+# When the graph says the cause is shared (an outage on a resource several jobs reach, or
+# an upstream that has not delivered), a plain as-is re-run waits this long instead, plus up
+# to the jitter so the jobs do not all come back in the same second. The wait is bounded:
+# the attempt and as-is caps still apply to every re-run.
+GRAPH_WAIT_S = int(get("REMEDIATOR_GRAPH_WAIT_S", "300"))
+GRAPH_WAIT_JITTER_S = int(get("REMEDIATOR_GRAPH_WAIT_JITTER_S", "60"))
 # Error types whose cause is where the data comes from: a failed upstream run explains them.
 UPSTREAM_ERRORS = tuple(c.strip() for c in
                         (get("REMEDIATOR_UPSTREAM_ERRORS", "source_missing") or "").split(",")

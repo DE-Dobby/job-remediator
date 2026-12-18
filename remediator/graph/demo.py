@@ -182,9 +182,10 @@ def play(sc: Scenario) -> dict:
     d = sc.attempt("consumer", "path_not_found", 4, scenario="B", workflow_id="daily",
                    task_id="consumer", interval=True, mutate=shaped(reads=["lake.sales.raw"]))
     key["q2"] = d.failure_id
-    sc.attempt("clicks_consumer", "path_not_found", 3, scenario="B", workflow_id="daily",
-               task_id="clicks_consumer", interval=True,
-               mutate=shaped(reads=["lake.sales.clicks"]))
+    d = sc.attempt("clicks_consumer", "path_not_found", 3, scenario="B", workflow_id="daily",
+                   task_id="clicks_consumer", interval=True,
+                   mutate=shaped(reads=["lake.sales.clicks"]))
+    key["q2_late"] = d.failure_id
     # --- C: the catalog is down
     for i, ago in enumerate((7, 6, 5, 4), 1):
         d = sc.attempt(f"loader_{i}", "catalog_unavailable", ago, scenario="C",
@@ -206,8 +207,14 @@ def play(sc: Scenario) -> dict:
 # ---------------------------------------------------------------- the report
 
 # The error type of the failure each question is asked about (only used to word Q3).
-CODES = {"q1": "commit_conflict", "q2": "source_missing", "q3": "catalog_unavailable",
-         "q4": "commit_conflict", "q5": "commit_conflict", "q6": "python_mem"}
+CODES = {"q1": "commit_conflict", "q2": "source_missing", "q2_late": "source_missing",
+         "q3": "catalog_unavailable", "q4": "commit_conflict", "q5": "commit_conflict",
+         "q6": "python_mem"}
+# label, the key of the failure asked about, the question, and who that failure is
+QUESTIONS = (("Q1", "q1", "q1", "writer_c"), ("Q2", "q2", "q2", "consumer"),
+             ("Q2", "q2_late", "q2", "clicks_consumer"), ("Q3", "q3", "q3", "loader_4"),
+             ("Q4", "q4", "q4", "writer_c"), ("Q5", "q5", "q5", "writer_c"),
+             ("Q6", "q6", "q6", "agg_hourly"))
 
 
 def _jev_rows(conn) -> dict[int, list[dict]]:
@@ -362,9 +369,10 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
                                      if j.get("score_without_graph") is not None else "")
                                   for j in d["jev"]) or "-"]
                              for d in result["decisions"]]),
-                        ("The six questions", [["question", "failure", "answer"]] + [
-                            [f"Q{n}", f"#{key['q' + n]}", context.describe(f"q{n}", result["answers"][f"q{n}"], CODES[f"q{n}"])]
-                            for n in "123456"])]
+                        ("The six questions", [["question", "asked about", "answer"]] + [
+                            [label, f"{who} (#{key[k]})",
+                             context.describe(q, result["answers"][k], CODES[k])]
+                            for label, k, q, who in QUESTIONS])]
             sub = ("Synthetic scenario, replayed through the real judgment code. "
                    + ("Jev scores are live, in shadow." if client else "No JEV_API_KEY: rule only."))
             result["html"] = export.to_html(graph, "Failure knowledge graph", sub, sections)
@@ -398,11 +406,11 @@ def _print(result: dict, live: bool, out) -> None:
                    if j.get("score_without_graph") is not None else "")
                 for j in d["jev"]))
     out("")
-    names = {"q1": "Q1 same-table conflicts (writer_c)", "q2": "Q2 upstream (consumer)",
-             "q3": "Q3 shared infrastructure (loader_4)", "q4": "Q4 track record (writer_c)",
-             "q5": "Q5 incident (writer_c)", "q6": "Q6 look-alikes (agg_hourly)"}
-    for q, label in names.items():
-        out(f"{label}\n      {context.describe(q, result['answers'][q], CODES[q])}")
+    names = {"Q1": "same-table conflicts", "Q2": "upstream", "Q3": "shared infrastructure",
+             "Q4": "track record", "Q5": "incident", "Q6": "look-alikes"}
+    for label, k, q, who in QUESTIONS:
+        out(f"{label} {names[label]} ({who})\n      "
+            f"{context.describe(q, result['answers'][k], CODES[k])}")
     out("")
     j = result["jev"]
     if live:

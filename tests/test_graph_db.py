@@ -245,7 +245,8 @@ def _conflict_like(db):
 
 # ---------------------------------------------------------------- Q3
 
-def test_q3_a_catalog_outage_is_one_incident_for_every_job_behind_it(db):
+def test_q3_a_catalog_outage_is_one_incident_and_the_jobs_wait_instead_of_retrying_at_once(db):
+    from remediator import config
     out = []
     for i, job in enumerate(("job_a", "job_b", "job_c", "job_d")):
         out.append(db["play"](job, "r1", {1: "catalog_unavailable"}, failed_at=_at(8 - i),
@@ -258,8 +259,63 @@ def test_q3_a_catalog_outage_is_one_incident_for_every_job_behind_it(db):
     assert rows(db, "SELECT resource_key, status FROM incident") == [
         ("infra:catalog:lake@polaris:8181", "suspected")]
     assert rows(db, "SELECT count(*) FROM incident_member") == [(4,)]
-    # Every job was still judged by its own rule: the incident only groups the alert.
-    assert {d.action for d in out} == {"retry"}           # the rule of catalog_unavailable
+    # The first has no peer yet and is retried as the rule says. Every later one waits: the
+    # same re-run, later, spread, and inside the bound.
+    assert [d.action for d in out] == ["retry", "retry_after", "retry_after", "retry_after"]
+    lo, hi = config.GRAPH_WAIT_S, config.GRAPH_WAIT_S + config.GRAPH_WAIT_JITTER_S
+    assert all(lo <= d.delay_s <= hi for d in out[1:]) and out[0].delay_s is None
+    assert all(d.retry for d in out)
+    assert "catalog lake@polaris:8181 is failing for" in out[1].reason
+    assert "waiting for it instead of re-running at once" in out[3].reason
+    assert rows(db, "SELECT action FROM decision ORDER BY decision_id") == [
+        ("retry",), ("retry_after",), ("retry_after",), ("retry_after",)]
+    # The candidate Jev would score is the one that was decided.
+    assert rows(db, """SELECT c.kind, c.delay_s FROM decision d
+                       JOIN candidate c USING (candidate_id) WHERE d.decision_id = 4""") == [
+        ("retry_after", out[3].delay_s)]
+    assert len({d.delay_s for d in out[1:]}) > 1          # spread, not one second for all
+
+
+def test_the_wait_is_the_same_when_the_failure_is_judged_again(db):
+    for i, job in enumerate(("job_a", "job_b")):
+        d = db["play"](job, "r1", {1: "catalog_unavailable"}, failed_at=_at(5 - i),
+                       mutate=shaped(writes=[table(f"t{i}")]))[1]
+    again = core.judge(RunIdentity("job_b", "r1", 1, scheduler="test"), log=lambda m: None)
+    assert (again.action, again.delay_s, again.decision_id) == (d.action, d.delay_s, d.decision_id)
+
+
+def test_an_outage_never_makes_an_unsafe_rerun_safe(db):
+    """A job declared rerun_safe=no is held by the rule path as before; waiting does not
+    turn that into a re-run."""
+    ledger.sync_outputs(db["conn"], [{"scheduler": "test", "workflow_id": "", "task_id": "job_b",
+                                      "job": "job_b", "outputs": [
+        {"kind": "iceberg_table", "identifier": "lake.sales.t1", "write_mode": "append",
+         "rerun_safe": "no"}]}])
+    db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
+    db["play"]("job_a", "r1", {1: "catalog_unavailable"}, failed_at=_at(5),
+               mutate=shaped(writes=[table("t0")]))
+    d = db["play"]("job_b", "r1", {1: "catalog_unavailable"}, failed_at=_at(3),
+                   mutate=shaped(writes=[table("t1")]))[1]
+    assert d.incident_id is not None            # grouped all the same
+    assert d.action == "escalate" and d.retry is False
+    assert "re-run refused: an output of this job is declared rerun_safe=no" in d.reason
+
+
+def test_an_upstream_that_is_late_makes_an_immediate_rerun_wait(db, monkeypatch):
+    from remediator import config
+    monkeypatch.setattr(config, "UPSTREAM_ERRORS", ("catalog_unavailable",))
+    interval = {"interval_start": "2026-12-17T00:00:00+00:00",
+                "interval_end": "2026-12-18T00:00:00+00:00"}
+    ledger.sync_outputs(db["conn"], [{"scheduler": "test", "workflow_id": "ingest",
+                                      "task_id": "feeder", "job": "feeder", "outputs": [
+        {"kind": "iceberg_table", "identifier": "lake.sales.raw", "rerun_safe": "yes"}]}])
+    db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
+    d = db["play"]("consumer", "r1", {1: "catalog_unavailable"}, failed_at=_at(2),
+                   workflow_id="daily", task_id="consumer",
+                   mutate=shaped(reads=[table("raw")]), **interval)[1]
+    assert d.action == "retry_after" and d.retry
+    assert config.GRAPH_WAIT_S <= d.delay_s <= config.GRAPH_WAIT_S + config.GRAPH_WAIT_JITTER_S
+    assert "upstream job feeder has no run for this interval yet" in d.reason
 
 
 def test_q3_an_unrelated_error_on_the_same_catalog_is_not_grouped(db):

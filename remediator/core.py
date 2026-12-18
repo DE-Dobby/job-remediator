@@ -838,9 +838,16 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 conn, jt, ev, cls, run, ids.job_id, safety, sug["action"], as_of, log)
         if not stop and sug.get("action") != rules.ESCALATE:
             stop = graph_context.caution(gctx, cls)        # an upstream run failed (Q2)
-            if not stop:
+            if not stop and sug.get("action") != rules.RETRY:     # a retry is held below
                 wait = graph_context.wait_note(gctx, cls)
                 note = f"{note}; {wait}" if note and wait else note or wait
+        if not stop and sug.get("action") == rules.RETRY:
+            # The cause is shared and not gone: the same re-run, later (bounded, spread).
+            held = graph_context.wait_instead(
+                gctx, cls, str((ev.get("unit") or {}).get("uid") or app))
+            if held:
+                sug = {**sug, "action": rules.RETRY_AFTER, "delay_s": held[0]}
+                note = f"{note}; {held[1]}" if note else held[1]
         recurring = False
         if not stop and sug.get("action") in rules.AS_IS:
             stop = _recurring(conn, fid, cls, ev.get("resource"), as_of)

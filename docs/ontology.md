@@ -1,8 +1,10 @@
 # Ontology and knowledge graph for failure judgment
 
-Status: design draft, second revision. The first version (section 8) is implemented;
-the README and the other documents here say what it does and where it stops. Everything
-else is the target shape.
+Status: design, third revision. The first version (section 8) is implemented, and so is a
+first graph layer on top of it (section 8.1: lineage written at judgment time, the six
+questions of section 1 as code, graph facts for Jev, an export and a synthetic demo). What
+is still only a target shape is listed under "Deferred" in section 8. The README and the
+other documents here say what it does and where it stops.
 Statements about a production setup are marked **(assumption)**; the only setup this repo
 knows is the local k3d stack.
 
@@ -305,14 +307,16 @@ node/edge tables, no Apache AGE and no graph database to start with.
   that; a generic edge table does not.
 - The volume is small, and it is one system fewer to run.
 
-Generic `node`/`edge` tables, or AGE (openCypher inside Postgres), become worth it when
+This was decided when the graph layer was built (section 8.1): typed tables for what the
+ledger already has, a few new edge tables, and two views that read all of it as nodes and
+edges. Generic `node`/`edge` tables, or AGE (openCypher inside Postgres), become worth it when
 many new relation kinds arrive faster than tables can be designed. If that happens, an
 edge's key must include its source and observation time: a key of only
 (from, relation, to) keeps one row where there were several pods or several observations.
 A separate graph database is worth it only when queries need long or unbounded paths, or
 graph algorithms, or take longer than a judgment may take.
 
-### Draft DDL (sketch, not a migration)
+### Draft DDL (sketch; the migration that was built differs, see 8.1)
 
 ```sql
 -- Identity (2.1)
@@ -770,11 +774,100 @@ the grouping. The scoring part needs outcomes, and those come only with failures
 enough exist, thresholds stay unset. Past failures cannot fill the gap: they have no
 decision id and no declared targets.
 
+### 8.1 The graph layer, as built
+
+Built after the first version, as `infra/sql/14-ops-migrate-graph.sql`, `remediator/graph/`
+and `remediator graph ...`. The ledger stays the source of truth: nothing is copied into a
+second store.
+
+**Storage.** Typed tables with foreign keys, as section 5 argued. What the ledger already
+holds is a node or an edge as it is; the rest is six small tables; two views read all of
+it in one shape.
+
+| Node | Where it is | Edge | Where it is |
+|---|---|---|---|
+| Job, Run, Attempt | `job`, `job_run`, `attempt` | `has_run`, `has_attempt`, `failed_with` | foreign keys |
+| Failure, Signal, Cause | `failures`, `signals`, `error_types` | `has_signal`, `classified_as` | foreign keys |
+| Candidate, Judgment, Decision, Outcome | `candidate`, `judgment`, `decision`, `outcome` | `has_candidate`, `judged_by`, `decided`, `chose`, `executed_as`, `resulted_in` | foreign keys |
+| Incident | `incident` | `member_of`, `about` | `incident_member`, `incident.dataset_id` |
+| Dataset | `dataset` | `writes` | `job_output` (declared, `plan`, `iceberg`, `openlineage`, `asset`) |
+| | | `reads` | `job_input` (new) |
+| Infra | `infra` (new) | `registered_in`, `stored_in` | `dataset_infra` (new) |
+| | | `occurred_on` | `attempt_infra` (new) |
+| SchedulerTask | not a table: a task and its job are one | `depends_on` | `job_dependency` (new; `dag` or `asset`) |
+| | | `propagated_from` | `failure_propagation` (new; a hypothesis with a confidence) |
+
+`graph_node` and `graph_edge` are views over those tables: `(node_type, node_id, label,
+props)` and `(src, rel, dst, props, observed_at)`. They serve the export and any walk over
+a relation; the six questions join the tables directly. They are read-only: a relation
+that needs a new table still gets one. Apache AGE is not used. Nothing here needs a path
+of unknown length.
+
+**When an edge is known.** An edge found from evidence has `valid_from` (when the fact was
+true: the time of the attempt or the event) and `observed_at` (when it was recorded). A
+judgment asks as of its own time and reads only edges observed by then, failures collected
+by then, decisions made and outcomes observed by then. Asked again later with the same
+time, a question gives the same answer. Only a person's declaration (`source = declared`)
+says anything about re-run safety; a write found from a plan does not
+(`ledger.rerun_safety`).
+
+**Where the edges come from**, all written while a failure is judged and none of them
+required:
+
+| Edges | Source | Notes |
+|---|---|---|
+| `writes`, `reads` | the Spark plan: the collector now keeps the tables each SQL query reads and writes from the History Server's plan text (`graph/plan.py`) | the patterns follow the way Iceberg's scans and writes and Spark's file commands are printed; **not checked against a live History Server of every version**. A plan that does not match gives nothing, which is "not known" |
+| `writes` | declared outputs (`config/job_outputs.yaml`, as before) | the only source that carries re-run safety |
+| `writes` | Iceberg snapshot summaries: `remediator graph ingest-iceberg TABLE` | a snapshot names its writer by Spark application id; only a job with a stored failure can be matched |
+| `reads`, `writes` | OpenLineage run events: `remediator graph ingest-openlineage FILE` | job matched by `<dag_id>.<task_id>` or by label; namespace to dataset kind is a small fixed mapping; events for jobs the ledger does not know are counted, not created |
+| `depends_on`, `reads`, `writes` | the Airflow task: upstream task ids, and the URIs of the Assets in `inlets` and `outlets` (`RunIdentity.upstream`, `inlets`, `outlets`) | a job that produces an Asset another consumes becomes its upstream by that Asset; kept with a queued failure for the side judge |
+| `registered_in`, `stored_in`, `occurred_on` | the Spark conf (`spark.sql.catalog.<name>.uri`, `fs.s3a.endpoint`, the warehouse) and the node of each pod (`spec.nodeName`) | names are `catalog@host:port`, `host:port`, the node; credentials, userinfo and query strings are cut |
+
+**The six questions** (`graph/queries.py`; `remediator graph ask q1..q6 --failure ID`):
+
+| # | Function | Used in judgment for |
+|---|---|---|
+| Q1 | `q1_same_table_conflicts` | context for Jev (how many other writers lost a commit just before); the grouping of `commit_conflict` reads the same edges, so a write found from a plan groups like a declared one |
+| Q2 | `q2_upstream`: the upstream job by DAG dependency (same run id) or by a dataset this job reads and another writes (same data interval), and that run's state: `succeeded`, `failed`, `running`, `missing` | **caution**: for an error type that is about the input (`REMEDIATOR_UPSTREAM_ERRORS`, default `source_missing`), a failed upstream turns the re-run into `escalate`; a late or running upstream adds a note and leaves the rule's wait as it is. Stores `propagated_from` |
+| Q3 | `q3_shared_infra`: other jobs failing on the same catalog, object store or node inside a window | **grouping**: an error type that says that kind of resource is down (`graph/context.INFRA_ERRORS`) puts the failures of different jobs in one suspected incident keyed `infra:<kind>:<name>`, so an outage is one alert |
+| Q4 | `q4_track_record`: what followed each action for this error type on this job, on its neighbours (jobs sharing a dataset or resource in the graph) and anywhere | context for Jev |
+| Q5 | `q5_incidents` | the incident id and alert of the decision (as before) |
+| Q6 | `q6_similar`: earlier failures with the same set of signal keys, and what followed | context for Jev |
+
+**Guardrails of 6.6 hold.** The graph can only add caution (the Q2 escalation) or context
+(a group, counts for a model). It adds no candidate, turns no escalation into a re-run,
+and changes no rule. A step of it that fails is logged and left out; a judgment never
+stops for it. `REMEDIATOR_GRAPH=off` turns all of it off.
+
+**What Jev is told.** The state gets a `graph` part (`graph/context.facts`), only
+categories and counts: how many other writers of the table lost a commit just before
+(`none`, `1`, `2_to_3`, `more_than_3`, or `unknown` when no write target is known),
+whether the upstream for the same interval is `failed`, `still running`, `no run yet`,
+`succeeded` or `none known`, which kinds of shared resource are failing for other jobs,
+whether an outage is widespread, how many earlier failures look alike and what the same
+kind of change led to after them, and the same kind of change on neighbour jobs. A
+question that could not be asked is `unknown`, never `none`. No name of a job, table, host
+or node is sent (the second check, `jev.unsafe_strings`, still runs). A state with graph
+facts is stored under its own prompt version, `v2-graph`, so it is never mixed with `v2`
+scores; the version was not tuned on any evaluation set.
+
+**The demo.** `remediator graph demo` replays a synthetic scenario through `core.judge`
+in a scratch schema: three jobs and two older ones on one table, an upstream failure and
+a reader that cannot find its input, a catalog outage over four jobs, an out-of-memory
+failure fixed by a setting and a later one that looks like it. It answers Q1-Q6 and
+exports the graph (`--out-dir`), and with `JEV_API_KEY` it shows live Jev scores next to
+the rule's decision (`--compare` scores each state again without the graph part). It is
+made to show what the graph does. It is not evidence that it helps: the scenario was
+written with the answers in mind, and the Jev scores of one run say nothing about whether
+the facts improve them.
+
 Deferred:
 
-- generic node/edge tables and Apache AGE;
-- automatic lineage (plan, OpenLineage, Iceberg metadata), `reads`, `depends_on`, Infra
-  and `occurred_on`, upstream state;
+- generic node/edge tables (the views of 8.1 are read-only) and Apache AGE;
+- lineage that 8.1 does not read: column level, a plan pattern checked against a live
+  History Server, Assets read on a live Airflow, upstream state for runs the remediator
+  never saw, a `generation` for cleared runs, and a catalog or object store taken from
+  anywhere but the Spark conf;
 - model-judged causes (`unknown` failures) and model-judged incident membership;
 - `suggest` and `auto` modes, including "more careful" automatic changes;
 - incident-aware candidates (different delays per writer);

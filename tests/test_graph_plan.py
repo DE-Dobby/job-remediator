@@ -116,3 +116,22 @@ def test_a_question_that_could_not_be_asked_is_unknown_not_none():
                            "q4": None, "q6": None}, "retry")
     assert set(facts.values()) == {"unknown"}
     assert context.facts(None, "retry") is None
+
+
+def test_a_shared_cause_turns_an_immediate_rerun_into_a_bounded_spread_wait():
+    cls = {"error_code": "catalog_unavailable"}
+    group = {"incident_id": 5, "members": 3,
+             "infra": {"kind": "catalog", "name": "lake@polaris:8181", "same_error_jobs": 2}}
+    got = context.wait_instead({"infra_group": group}, cls, "unit-1")
+    assert got is not None
+    delay, why = got
+    assert config.GRAPH_WAIT_S <= delay <= config.GRAPH_WAIT_S + config.GRAPH_WAIT_JITTER_S
+    assert "catalog lake@polaris:8181 is failing for 2 other job(s) (incident 5)" in why
+    assert context.wait_instead({"infra_group": group}, cls, "unit-1") == got      # same seed
+    assert {context.wait_instead({"infra_group": group}, cls, f"u{i}")[0]
+            for i in range(20)} != {delay}                                          # spread
+    assert context.wait_instead({"infra_group": None, "q2": None}, cls, "u") is None
+    assert context.wait_instead(None, cls, "u") is None
+    late = _ctx(q2=_up("missing"))
+    assert "waiting for it" in context.wait_instead(late, {"error_code": "source_missing"}, "u")[1]
+    assert context.wait_instead(_ctx(q2=_up("failed")), {"error_code": "source_missing"}, "u") is None

@@ -11,7 +11,7 @@ of the judgment's time.
 """
 from __future__ import annotations
 
-from remediator import config
+from remediator import config, rules
 from remediator.graph import lineage, queries
 from remediator.ledger import RESULTS
 
@@ -125,6 +125,35 @@ def caution(ctx: dict, cls: dict) -> str | None:
             f"re-running this job cannot produce its input")
 
 
+def wait_instead(ctx: dict | None, cls: dict, seed: str) -> tuple[int, str] | None:
+    """Return (delay_s, why) when an immediate as-is re-run should wait, else None.
+
+    Two things say the cause is shared and not yet gone: the failure is one of an
+    infrastructure incident (other jobs failing the same way on a catalog, object store or
+    node it also used: Q3), or the upstream run it reads from is late or still running
+    (Q2, for an error type about the input). Re-running at once would only add load to
+    something that is down or fail for want of data that is not there; waiting is the
+    cautious form of the same re-run, so it needs no new check.
+
+    The delay is REMEDIATOR_GRAPH_WAIT_S plus 0..REMEDIATOR_GRAPH_WAIT_JITTER_S fixed by
+    `seed` (the failure's identity), so judging it again gives the same number.
+    """
+    why = None
+    group = (ctx or {}).get("infra_group")
+    if group and group.get("incident_id"):
+        infra = group.get("infra") or {}
+        why = (f"{infra.get('kind', 'a shared resource')} {infra.get('name', '')} is failing for "
+               f"{infra.get('same_error_jobs', group['members'] - 1)} other job(s) (incident "
+               f"{group['incident_id']}): waiting for it instead of re-running at once")
+    else:
+        pending = wait_note(ctx, cls)
+        if pending:
+            why = f"{pending}: waiting for it instead of re-running at once"
+    if not why:
+        return None
+    return rules.jittered_delay(config.GRAPH_WAIT_S, config.GRAPH_WAIT_JITTER_S, seed), why
+
+
 def wait_note(ctx: dict, cls: dict) -> str | None:
     """Return a note when the upstream run is late or still running, else None."""
     q2 = (ctx or {}).get("q2")
@@ -135,7 +164,7 @@ def wait_note(ctx: dict, cls: dict) -> str | None:
         return None
     u = pending[0]
     what = "has no run for this interval yet" if u["state"] == "missing" else "is still running"
-    return f"upstream job {u['job']} {what}: its output is not there yet"
+    return f"upstream job {u['job']} {what}: its output is not there yet, so this job waits"
 
 
 # ---------------------------------------------------------------- asking and saying
