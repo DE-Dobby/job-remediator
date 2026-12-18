@@ -2,6 +2,10 @@
 
     remediator graph ask q1 --failure 42        one of the six questions about a failure
     remediator graph ask all --failure 42 --json
+    remediator graph ask fixes --failure 42     the known fixes of the exceptions it was seen as
+    remediator graph ask fixes --exception CommitFailedException [--project pyiceberg]
+    remediator graph load-exceptions [--projects DIR] [--corpus DIR]   catalog -> graph
+    remediator graph exception-coverage         exceptions with a fix, per project and version
     remediator graph export --format mermaid    the graph as Mermaid text
     remediator graph export --format html --out graph.html
     remediator graph ingest-openlineage events.json
@@ -22,9 +26,10 @@ import sys
 import psycopg2
 
 from remediator import config, iceberg_check, ledger
-from remediator.graph import context, demo, export, lineage
+from remediator.graph import context, demo, exceptions, export, lineage
 
 QUESTIONS = ("q1", "q2", "q3", "q4", "q5", "q6", "all")
+ASKABLE = QUESTIONS + ("fixes",)
 
 
 def add_parser(sub) -> None:
@@ -33,10 +38,21 @@ def add_parser(sub) -> None:
                                      "questions, export, load lineage, run the demo")
     g = p.add_subparsers(dest="graph_cmd", required=True)
     a = g.add_parser("ask", help="answer one of Q1-Q6 about a stored failure")
-    a.add_argument("question", choices=QUESTIONS)
-    a.add_argument("--failure", type=int, required=True, help="a failure_id")
+    a.add_argument("question", choices=ASKABLE)
+    a.add_argument("--failure", type=int, help="a failure_id (required but for `fixes "
+                                               "--exception`)")
+    a.add_argument("--exception", help="`fixes`: an exception or error-condition name")
+    a.add_argument("--project", help="`fixes --exception`: only this project's entry")
     a.add_argument("--as-of", help="ISO time the answer is as of (default: now)")
     a.add_argument("--json", action="store_true", help="print the answer as JSON")
+    x = g.add_parser("load-exceptions", help="load the exception catalog (catalog_map.csv and "
+                                             "the component catalogs) into the graph")
+    x.add_argument("--projects", help="the directory of the projects' source files (SQLSTATE "
+                                      "and the settings a Spark message names)")
+    x.add_argument("--corpus", help="the public corpus directory: occurrence counts and "
+                                    "evidence URLs from Stack Overflow, JIRA and GitHub")
+    g.add_parser("exception-coverage", help="exceptions with at least one fix, per project "
+                                            "and version, split by provenance")
     e = g.add_parser("export", help="print the graph as Mermaid or one HTML page")
     e.add_argument("--format", choices=["mermaid", "html"], default="mermaid")
     e.add_argument("--detail", choices=["summary", "full"], default="summary")
@@ -97,7 +113,25 @@ def _run(args, out) -> int:
         return 0
     conn = ledger.connect()
     try:
-        if args.graph_cmd == "ask":
+        if args.graph_cmd == "load-exceptions":
+            out(json.dumps(exceptions.load_all(conn, args.projects, args.corpus), indent=1))
+        elif args.graph_cmd == "exception-coverage":
+            out(exceptions.render_coverage(exceptions.coverage(conn)))
+        elif args.graph_cmd == "ask" and args.question == "fixes":
+            if args.failure is None and not args.exception:
+                raise ValueError("fixes needs --failure or --exception")
+            found = exceptions.fixes_for(conn, failure_id=args.failure,
+                                         exception=args.exception, project=args.project)
+            if args.json:
+                out(json.dumps(found, indent=1, default=str))
+            elif found or args.failure is None:
+                out(exceptions.describe(found))
+            else:
+                out("no catalogued exception was seen in this failure; the rules for its error "
+                    "type decide")
+        elif args.graph_cmd == "ask":
+            if args.failure is None:
+                raise ValueError("--failure is required")
             with conn.cursor() as cur:
                 cur.execute("SELECT error_code FROM failures WHERE failure_id = %s",
                             (args.failure,))

@@ -909,3 +909,49 @@ Deferred:
 13. **Volume.** Roughly how many failures, and how many `commit_conflict`, per month?
     It bounds how soon any threshold can be set.
 14. **Retention.** Periods for raw evidence, model context and the structured record.
+
+## 10. Exception to fix
+
+The catalog of what each open-source component says it can throw (`docs/evaluation.md`,
+"Exception catalogs") is also in the graph, so that a failure can be asked what is known
+about the name it carries.
+
+    Failure -seen_as-> Exception -kind_of-> Cause (the error type)
+    Exception -has_fix-> Fix -evidenced_by-> Evidence
+    Exception -evidenced_by-> Evidence
+
+- **Exception** (`exception_ref`): project, version, identifier (an error-condition name, an
+  exception class, an S3 error code), SQLSTATE where the project gives one, the error
+  type, the answer to "does a plain re-run help" (`as_is`, `with_change`, `no`,
+  `depends`), the review that settled it, a provenance and a confidence.
+- **Fix** (`exception_fix`): one candidate action: `adjust` (a setting and a direction),
+  `retry`, `retry_after` (with its wait) or `escalate`; `retryable` (yes / no / depends);
+  `rerun_safety`. A catalog entry never says a re-run is safe: it is `conditional` (only
+  where the job's declared writes are idempotent, which the ledger knows), `unsafe` (the
+  first run's outcome is unknown) or `n/a`. The fixes come from the rules of the error
+  type, narrowed by the entry's own answer: `no` keeps escalate only.
+- **Evidence** (`exception_evidence`): a URL, never text: the project's page for the
+  exception, the page for the setting, a fixed JIRA issue, an accepted Stack Overflow
+  answer, a closed GitHub issue. `supports_fix` is true only when the item's cause, read
+  by the corpus rules, names the same kind of fix.
+- **Provenance** of an exception and of a fix: `source-backed` (a linked source states
+  the fix: the project's own message names the setting, or an accepted answer or a fixed
+  issue does), `codex-reviewed` (a second reader agreed or settled the entry),
+  `agent-judged`, `needs-evidence` (nobody could settle it; escalate),
+  `learned-from-resolution` (a person fixed it; see "new errors" below).
+- **Occurrence counts** (`exception_occurrence`): in how many items of each public
+  source the name appears in the error text.
+
+At judgment time the failure's own names (its exception and error-condition signals, the
+class its error text names, the `[CONDITION]` in its text) are looked up in the projects
+of the job type that produced it, and a `seen_as` edge is written. The edge changes
+nothing the rules decide: it is context, like the other questions (6.6).
+
+    remediator graph load-exceptions --projects $D/projects --corpus $D/corpus
+    remediator graph ask fixes --failure 42
+    remediator graph ask fixes --exception CommitFailedException --project pyiceberg
+    remediator graph exception-coverage
+
+`exception-coverage` counts, per project and version, the exceptions with at least one
+fix, those with a concrete fix (adjust, retry, retry_after) and those whose only fix is a
+human's, and how many have a source-backed one.

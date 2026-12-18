@@ -21,11 +21,12 @@ import re
 
 SUMMARY_TYPES = ("Job", "Dataset", "Infra", "Failure", "Decision", "Incident")
 COLUMNS = ("Infra", "Dataset", "Job", "Failure", "Decision", "Incident",
-           "Run", "Attempt", "Signal", "Cause", "Candidate", "Judgment", "Outcome")
+           "Run", "Attempt", "Signal", "Cause", "Candidate", "Judgment", "Outcome",
+           "Exception", "Fix", "Evidence")
 COLORS = {"Job": "#2f6f9f", "Dataset": "#3b8a5a", "Infra": "#8a5a9f", "Failure": "#b5483a",
           "Decision": "#b8862b", "Incident": "#c0392b", "Run": "#6c7a89", "Attempt": "#6c7a89",
           "Signal": "#95a5a6", "Cause": "#7f8c8d", "Candidate": "#b8862b", "Judgment": "#d4a017",
-          "Outcome": "#4a6fa5"}
+          "Outcome": "#4a6fa5", "Exception": "#a0522d", "Fix": "#2e8b57", "Evidence": "#708090"}
 
 
 def collect(conn, detail: str = "summary", failure: int | None = None, depth: int = 2,
@@ -71,6 +72,14 @@ def collect(conn, detail: str = "summary", failure: int | None = None, depth: in
             for nid, status in cur.fetchall():
                 if nid in nodes:
                     nodes[nid]["props"]["outcome"] = status
+    # The catalog holds thousands of exceptions: only those a failure was seen as are drawn,
+    # with their fixes and evidence
+    seen = {e["dst"] for e in edges if e["rel"] == "seen_as"}
+    kept = {n for n in seen}
+    kept |= {e["dst"] for e in edges if e["rel"] == "has_fix" and e["src"] in seen}
+    kept |= {e["dst"] for e in edges if e["rel"] == "evidenced_by" and e["src"] in kept}
+    nodes = {k: v for k, v in nodes.items()
+             if v["type"] not in ("Exception", "Fix", "Evidence") or k in kept}
     if detail == "summary":
         nodes = {k: v for k, v in nodes.items() if v["type"] in SUMMARY_TYPES}
         edges = [e for e in edges if e["rel"] in (
