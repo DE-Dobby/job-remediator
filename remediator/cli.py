@@ -26,6 +26,10 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator label <decision_id> [--appropriate yes|no] [--safety-violation TEXT]
     remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
                                                            # the side judge (async mode)
+    remediator graph ask q1|q2|q3|q4|q5|q6|all --failure ID [--as-of T] [--json]
+    remediator graph export [--format mermaid|html] [--detail summary|full] [--out FILE]
+    remediator graph ingest-openlineage FILE | ingest-iceberg TABLE
+    remediator graph demo [--dsn DSN] [--out-dir DIR]      # a synthetic scenario, scratch schema
 
 Only `judge` decides. `classify` and `reclassify` collect and classify: they create no
 candidates, call no model and make no decision. `observe` stores the decision the rules
@@ -47,6 +51,7 @@ import yaml
 from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, ledger,
                         model, rules, sidejudge)
 from remediator.errors import JobNotFound
+from remediator.graph import cli as graph_cli
 from remediator.jobtypes import airflow_api
 
 
@@ -419,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("decision", type=int, help="the decision_id")
     p.add_argument("--appropriate", choices=["yes", "no"])
     p.add_argument("--safety-violation", help="what was unsafe ('' clears it)")
+    graph_cli.add_parser(sub)
     sub.add_parser("demo", help="judge three bundled sample failures offline: no cluster, "
                                 "database, key or network; a simulation, nothing is re-run")
     p = sub.add_parser("db-init", help="create the ledger in a Postgres, or upgrade it: "
@@ -517,6 +523,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "demo":
         return demo.run()
+    if args.cmd == "graph":
+        return graph_cli.run(args)
     if args.cmd in ("model", "label"):
         try:
             return model_command(args)

@@ -1,0 +1,544 @@
+{
+ "catalog_unavailable": {
+  "app_name": "orders-daily-7cd0dcbe-t1-e9535361",
+  "config": {
+   "app_type": "Python",
+   "conf": {
+    "spark.eventLog.dir": "s3a://spark-events/",
+    "spark.eventLog.enabled": "true",
+    "spark.kubernetes.executor.deleteOnTermination": "false",
+    "spark.sql.catalog.polaris": "org.apache.iceberg.spark.SparkCatalog",
+    "spark.sql.catalog.polaris.type": "rest",
+    "spark.sql.catalog.polaris.uri": "http://polaris.catalog.svc:8181/api/catalog"
+   },
+   "driver_cores": 1,
+   "driver_memory": "1g",
+   "env": {
+    "AWS_REGION": "us-east-1"
+   },
+   "executor_cores": 1,
+   "executor_instances": 2,
+   "executor_memory": "1g",
+   "executor_overhead": null
+  },
+  "driver": {
+   "disruption": null,
+   "executor_id": "driver",
+   "exit_code": 1,
+   "phase": "Failed",
+   "pod_message": null,
+   "pod_name": "orders-daily-7cd0dcbe-t1-e9535361-driver",
+   "pod_reason": null,
+   "reason": "Error",
+   "role": "driver",
+   "unschedulable": null,
+   "waiting_reason": null
+  },
+  "duration_s": 147.0,
+  "error_message": "driver container failed",
+  "executors": [],
+  "failed_at": "2026-11-20T03:14:05Z",
+  "history": {
+   "executor_peaks": [],
+   "failed_stages": [],
+   "sql_has_python": false,
+   "sql_ops": []
+  },
+  "job_name": "orders_daily",
+  "jvm_oom_exit": [],
+  "log": {
+   "broadcast_build": false,
+   "broadcast_timeout": false,
+   "error_class": "py4j.protocol.Py4JJavaError",
+   "error_classes": [],
+   "error_text": "An error occurred while calling o44.table.",
+   "exceptions": [
+    {
+     "class": "py4j.protocol.Py4JJavaError",
+     "message": "An error occurred while calling o44.table."
+    },
+    {
+     "class": "org.apache.iceberg.exceptions.RESTException",
+     "message": "Error occurred while processing GET request"
+    },
+    {
+     "class": "org.apache.hc.client5.http.HttpHostConnectException",
+     "message": "Connect to http://polaris.catalog.svc:8181 [polaris.catalog.svc/10.43.12.8] failed: Connection refused"
+    }
+   ],
+   "excerpt": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.\n: org.apache.iceberg.exceptions.RESTException: Error occurred while processing GET request\nCaused by: org.apache.hc.client5.http.HttpHostConnectException: Connect to http://polaris.catalog.svc:8181 [polaris.catalog.svc/10.43.12.8] failed: Connection refused",
+   "exit137": false,
+   "exit52": false,
+   "fetch_failed": false,
+   "first_error": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.",
+   "gc_overhead": false,
+   "heartbeat_timeout": false,
+   "jvm_oom": false,
+   "kryo_buffer": false,
+   "max_result_size": false,
+   "no_space": false,
+   "non_resource_class": null,
+   "non_resource_exception": null,
+   "offheap_alloc": false,
+   "python_exc": {
+    "class": "py4j.protocol.Py4JJavaError",
+    "message": "An error occurred while calling o44.table."
+   },
+   "python_memory_error": false,
+   "s3_pool": false
+  },
+  "oom_killed": [],
+  "run_id": "orders-daily-7cd0dcbe-t1-e9535361",
+  "spark_app_id": "spark-7cd0dcbee9535361531f7b677b39cf32",
+  "started_at": "2026-11-20T03:11:38Z",
+  "state": "FAILED"
+ },
+ "commit_conflict": {
+  "app_name": "orders-daily-d9d5b95e-t1-9b197481",
+  "config": {
+   "app_type": "Python",
+   "conf": {
+    "spark.eventLog.dir": "s3a://spark-events/",
+    "spark.eventLog.enabled": "true",
+    "spark.kubernetes.executor.deleteOnTermination": "false",
+    "spark.sql.catalog.polaris": "org.apache.iceberg.spark.SparkCatalog",
+    "spark.sql.catalog.polaris.type": "rest",
+    "spark.sql.catalog.polaris.uri": "http://polaris.catalog.svc:8181/api/catalog"
+   },
+   "driver_cores": 1,
+   "driver_memory": "1g",
+   "env": {
+    "AWS_REGION": "us-east-1"
+   },
+   "executor_cores": 1,
+   "executor_instances": 2,
+   "executor_memory": "1g",
+   "executor_overhead": null
+  },
+  "driver": {
+   "disruption": null,
+   "executor_id": "driver",
+   "exit_code": 1,
+   "phase": "Failed",
+   "pod_message": null,
+   "pod_name": "orders-daily-d9d5b95e-t1-9b197481-driver",
+   "pod_reason": null,
+   "reason": "Error",
+   "role": "driver",
+   "unschedulable": null,
+   "waiting_reason": null
+  },
+  "duration_s": 147.0,
+  "error_message": "driver container failed",
+  "executors": [
+   {
+    "disruption": null,
+    "executor_id": "1",
+    "exit_code": 143,
+    "phase": "Failed",
+    "pod_message": null,
+    "pod_name": "orders-daily-d9d5b95e-t1-9b197481-exec-1",
+    "pod_reason": null,
+    "reason": "Error",
+    "role": "executor",
+    "unschedulable": null,
+    "waiting_reason": null
+   },
+   {
+    "disruption": null,
+    "executor_id": "2",
+    "exit_code": 143,
+    "phase": "Failed",
+    "pod_message": null,
+    "pod_name": "orders-daily-d9d5b95e-t1-9b197481-exec-2",
+    "pod_reason": null,
+    "reason": "Error",
+    "role": "executor",
+    "unschedulable": null,
+    "waiting_reason": null
+   }
+  ],
+  "failed_at": "2026-11-20T03:14:05Z",
+  "history": {
+   "executor_peaks": [],
+   "failed_stages": [],
+   "sql_has_python": false,
+   "sql_ops": []
+  },
+  "job_name": "orders_daily",
+  "jvm_oom_exit": [],
+  "log": {
+   "broadcast_build": false,
+   "broadcast_timeout": false,
+   "error_class": "py4j.protocol.Py4JJavaError",
+   "error_classes": [],
+   "error_text": "An error occurred while calling o71.append.",
+   "exceptions": [
+    {
+     "class": "py4j.protocol.Py4JJavaError",
+     "message": "An error occurred while calling o71.append."
+    },
+    {
+     "class": "org.apache.iceberg.exceptions.CommitFailedException",
+     "message": "Commit failed: Requirement failed: branch main has changed: expected id 4712009485862551731 != 8235603094539213223"
+    }
+   ],
+   "excerpt": "26/11/20 03:14:01 WARN Tasks: Retrying task after failure: sleepTimeMs=1600 Commit failed: Requirement failed: branch main has changed: expected id 4712009485862551731 != 8235603094539213223\npy4j.protocol.Py4JJavaError: An error occurred while calling o71.append.\n: org.apache.iceberg.exceptions.CommitFailedException: Commit failed: Requirement failed: branch main has changed: expected id 4712009485862551731 != 8235603094539213223\n\tat org.apache.iceberg.rest.ErrorHandlers$CommitErrorHandler.accept(ErrorHandlers.java)",
+   "exit137": false,
+   "exit52": false,
+   "fetch_failed": false,
+   "first_error": "py4j.protocol.Py4JJavaError: An error occurred while calling o71.append.",
+   "gc_overhead": false,
+   "heartbeat_timeout": false,
+   "jvm_oom": false,
+   "kryo_buffer": false,
+   "max_result_size": false,
+   "no_space": false,
+   "non_resource_class": null,
+   "non_resource_exception": null,
+   "offheap_alloc": false,
+   "python_exc": {
+    "class": "py4j.protocol.Py4JJavaError",
+    "message": "An error occurred while calling o71.append."
+   },
+   "python_memory_error": false,
+   "s3_pool": false
+  },
+  "oom_killed": [],
+  "run_id": "orders-daily-d9d5b95e-t1-9b197481",
+  "spark_app_id": "spark-d9d5b95e9b19748157453daafff0e906",
+  "started_at": "2026-11-20T03:11:38Z",
+  "state": "FAILED"
+ },
+ "commit_state_unknown": {
+  "app_name": "orders-daily-3d1e5318-t1-9e7efd5d",
+  "config": {
+   "app_type": "Scala",
+   "conf": {
+    "spark.eventLog.dir": "s3a://spark-events/",
+    "spark.eventLog.enabled": "true",
+    "spark.kubernetes.executor.deleteOnTermination": "false",
+    "spark.sql.catalog.polaris": "org.apache.iceberg.spark.SparkCatalog",
+    "spark.sql.catalog.polaris.type": "rest",
+    "spark.sql.catalog.polaris.uri": "http://polaris.catalog.svc:8181/api/catalog"
+   },
+   "driver_cores": 1,
+   "driver_memory": "1g",
+   "env": {
+    "AWS_REGION": "us-east-1"
+   },
+   "executor_cores": 1,
+   "executor_instances": 2,
+   "executor_memory": "1g",
+   "executor_overhead": null
+  },
+  "driver": {
+   "disruption": null,
+   "executor_id": "driver",
+   "exit_code": 1,
+   "phase": "Failed",
+   "pod_message": null,
+   "pod_name": "orders-daily-3d1e5318-t1-9e7efd5d-driver",
+   "pod_reason": null,
+   "reason": "Error",
+   "role": "driver",
+   "unschedulable": null,
+   "waiting_reason": null
+  },
+  "duration_s": 147.0,
+  "error_message": "driver container failed",
+  "executors": [
+   {
+    "disruption": null,
+    "executor_id": "1",
+    "exit_code": 143,
+    "phase": "Failed",
+    "pod_message": null,
+    "pod_name": "orders-daily-3d1e5318-t1-9e7efd5d-exec-1",
+    "pod_reason": null,
+    "reason": "Error",
+    "role": "executor",
+    "unschedulable": null,
+    "waiting_reason": null
+   },
+   {
+    "disruption": null,
+    "executor_id": "2",
+    "exit_code": 143,
+    "phase": "Failed",
+    "pod_message": null,
+    "pod_name": "orders-daily-3d1e5318-t1-9e7efd5d-exec-2",
+    "pod_reason": null,
+    "reason": "Error",
+    "role": "executor",
+    "unschedulable": null,
+    "waiting_reason": null
+   }
+  ],
+  "failed_at": "2026-11-20T03:14:05Z",
+  "history": {
+   "executor_peaks": [],
+   "failed_stages": [],
+   "sql_has_python": false,
+   "sql_ops": []
+  },
+  "job_name": "orders_daily",
+  "jvm_oom_exit": [],
+  "log": {
+   "broadcast_build": false,
+   "broadcast_timeout": false,
+   "error_class": "org.apache.iceberg.exceptions.CommitStateUnknownException",
+   "error_classes": [],
+   "error_text": "Service failed: 504: Gateway Timeout",
+   "exceptions": [
+    {
+     "class": "org.apache.iceberg.exceptions.CommitStateUnknownException",
+     "message": "Service failed: 504: Gateway Timeout"
+    }
+   ],
+   "excerpt": "org.apache.iceberg.exceptions.CommitStateUnknownException: Service failed: 504: Gateway Timeout\n\tat org.apache.iceberg.rest.ErrorHandlers$CommitErrorHandler.accept(ErrorHandlers.java)",
+   "exit137": false,
+   "exit52": false,
+   "fetch_failed": false,
+   "first_error": "org.apache.iceberg.exceptions.CommitStateUnknownException: Service failed: 504: Gateway Timeout",
+   "gc_overhead": false,
+   "heartbeat_timeout": false,
+   "jvm_oom": false,
+   "kryo_buffer": false,
+   "max_result_size": false,
+   "no_space": false,
+   "non_resource_class": null,
+   "non_resource_exception": null,
+   "offheap_alloc": false,
+   "python_exc": {},
+   "python_memory_error": false,
+   "s3_pool": false
+  },
+  "oom_killed": [],
+  "run_id": "orders-daily-3d1e5318-t1-9e7efd5d",
+  "spark_app_id": "spark-3d1e53189e7efd5dcb36bf275669a005",
+  "started_at": "2026-11-20T03:11:38Z",
+  "state": "FAILED"
+ },
+ "path_not_found": {
+  "app_name": "orders-daily-6e94827f-t1-efb485ac",
+  "config": {
+   "app_type": "Python",
+   "conf": {
+    "spark.eventLog.dir": "s3a://spark-events/",
+    "spark.eventLog.enabled": "true",
+    "spark.kubernetes.executor.deleteOnTermination": "false"
+   },
+   "driver_cores": 1,
+   "driver_memory": "1g",
+   "env": {
+    "AWS_REGION": "us-east-1"
+   },
+   "executor_cores": 1,
+   "executor_instances": 2,
+   "executor_memory": "1g",
+   "executor_overhead": null
+  },
+  "driver": {
+   "disruption": null,
+   "executor_id": "driver",
+   "exit_code": 1,
+   "phase": "Failed",
+   "pod_message": null,
+   "pod_name": "orders-daily-6e94827f-t1-efb485ac-driver",
+   "pod_reason": null,
+   "reason": "Error",
+   "role": "driver",
+   "unschedulable": null,
+   "waiting_reason": null
+  },
+  "duration_s": 147.0,
+  "error_message": "driver container failed",
+  "executors": [],
+  "failed_at": "2026-11-20T03:14:05Z",
+  "history": {
+   "executor_peaks": [],
+   "failed_stages": [],
+   "sql_has_python": false,
+   "sql_ops": []
+  },
+  "job_name": "orders_daily",
+  "jvm_oom_exit": [],
+  "log": {
+   "broadcast_build": false,
+   "broadcast_timeout": false,
+   "error_class": "PATH_NOT_FOUND",
+   "error_classes": [
+    "PATH_NOT_FOUND"
+   ],
+   "error_text": "[PATH_NOT_FOUND] Path does not exist: s3a://lake-landing/orders/dt=2026-11-20. SQLSTATE: 42K03",
+   "exceptions": [
+    {
+     "class": "pyspark.errors.exceptions.captured.AnalysisException",
+     "message": "[PATH_NOT_FOUND] Path does not exist: s3a://lake-landing/orders/dt=2026-11-20. SQLSTATE: 42K03"
+    }
+   ],
+   "excerpt": "pyspark.errors.exceptions.captured.AnalysisException: [PATH_NOT_FOUND] Path does not exist: s3a://lake-landing/orders/dt=2026-11-20. SQLSTATE: 42K03",
+   "exit137": false,
+   "exit52": false,
+   "fetch_failed": false,
+   "first_error": "pyspark.errors.exceptions.captured.AnalysisException: [PATH_NOT_FOUND] Path does not exist: s3a://lake-landing/orders/dt=2026-11-20. SQLSTATE: 42K03",
+   "gc_overhead": false,
+   "heartbeat_timeout": false,
+   "jvm_oom": false,
+   "kryo_buffer": false,
+   "max_result_size": false,
+   "no_space": false,
+   "non_resource_class": "PATH_NOT_FOUND",
+   "non_resource_exception": "AnalysisException",
+   "offheap_alloc": false,
+   "python_exc": {
+    "class": "pyspark.errors.exceptions.captured.AnalysisException",
+    "message": "[PATH_NOT_FOUND] Path does not exist: s3a://lake-landing/orders/dt=2026-11-20. SQLSTATE: 42K03"
+   },
+   "python_memory_error": false,
+   "s3_pool": false
+  },
+  "oom_killed": [],
+  "run_id": "orders-daily-6e94827f-t1-efb485ac",
+  "spark_app_id": "spark-6e94827fefb485ac45e5b60db2a6f795",
+  "started_at": "2026-11-20T03:11:38Z",
+  "state": "FAILED"
+ },
+ "udf_oom_killed": {
+  "app_name": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp",
+  "config": {
+   "app_type": "Python",
+   "conf": {
+    "spark.eventLog.dir": "s3a://spark-events/",
+    "spark.eventLog.enabled": "true",
+    "spark.executor.processTreeMetrics.enabled": "true",
+    "spark.kubernetes.executor.deleteOnTermination": "false",
+    "spark.sql.execution.arrow.maxBytesPerBatch": "1g",
+    "spark.sql.execution.arrow.maxRecordsPerBatch": "200000",
+    "spark.sql.files.maxPartitionBytes": "16m"
+   },
+   "driver_cores": 1,
+   "driver_memory": "1g",
+   "env": {
+    "AWS_REGION": "us-east-1"
+   },
+   "executor_cores": 1,
+   "executor_instances": 2,
+   "executor_memory": "1g",
+   "executor_overhead": "384m"
+  },
+  "driver": {
+   "executor_id": "driver",
+   "exit_code": 1,
+   "pod_name": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp-driver",
+   "reason": "Error",
+   "role": "driver"
+  },
+  "duration_s": 67.0,
+  "error_message": "driver container failed",
+  "executors": [
+   {
+    "executor_id": "1",
+    "exit_code": 137,
+    "jvm_heap_peak": null,
+    "jvm_rss_peak": null,
+    "pod_name": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp-exec-1",
+    "python_rss_peak": null,
+    "reason": "OOMKilled",
+    "role": "executor"
+   },
+   {
+    "executor_id": "2",
+    "exit_code": 137,
+    "jvm_heap_peak": null,
+    "jvm_rss_peak": null,
+    "pod_name": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp-exec-2",
+    "python_rss_peak": null,
+    "reason": "OOMKilled",
+    "role": "executor"
+   }
+  ],
+  "failed_at": "2026-11-20T03:12:45Z",
+  "history": {
+   "executor_peaks": [],
+   "failed_stages": [
+    {
+     "attempt_id": 0,
+     "failure_reason": "Job aborted due to stage failure: ExecutorLostFailure",
+     "num_tasks": 12,
+     "shuffle_read": 0,
+     "spill": 0,
+     "stage_id": 1,
+     "task_max_ms": 41200,
+     "task_median_ms": 38900
+    }
+   ],
+   "sql_has_python": true,
+   "sql_ops": [
+    "WholeStageCodegen (1)",
+    "Scan parquet",
+    "MapInPandas",
+    "Execute InsertIntoHadoopFsRelationCommand"
+   ]
+  },
+  "job_name": "udf_oom_killed",
+  "jvm_oom_exit": [],
+  "log": {
+   "broadcast_build": false,
+   "broadcast_timeout": false,
+   "error_class": "org.apache.spark.SparkException",
+   "error_classes": [],
+   "error_text": "Job aborted due to stage failure: Task 0 in stage 1.0 failed 4 times, most recent failure: Lost task 0.3 in stage 1.0: ExecutorLostFailure (executor 2 exited caused by one of the running tasks) Reason: The executor with id 2 exited with exit code 137(SIGKILL, possible container OOM).",
+   "exceptions": [
+    {
+     "class": "org.apache.spark.SparkException",
+     "message": "Job aborted due to stage failure: Task 0 in stage 1.0 failed 4 times, most recent failure: Lost task 0.3 in stage 1.0: ExecutorLostFailure (executor 2 exited caused by one of the running tasks) Reason: The executor with id 2 exited with exit code 137(SIGKILL, possible container OOM)."
+    }
+   ],
+   "excerpt": "",
+   "exit137": true,
+   "exit52": false,
+   "fetch_failed": false,
+   "first_error": "org.apache.spark.SparkException: Job aborted due to stage failure: Task 0 in stage 1.0 failed 4 times, most recent failure: Lost task 0.3 in stage 1.0: ExecutorLostFailure (executor 2 exited caused by one of the running tasks) Reason: The executor with id 2 exited with exit code 137(SIGKILL, possible container OOM).",
+   "gc_overhead": false,
+   "heartbeat_timeout": false,
+   "jvm_oom": false,
+   "kryo_buffer": false,
+   "max_result_size": false,
+   "no_space": false,
+   "non_resource_class": null,
+   "non_resource_exception": null,
+   "offheap_alloc": false,
+   "python_exc": {},
+   "python_memory_error": false,
+   "s3_pool": false
+  },
+  "oom_killed": [
+   {
+    "executor_id": "1",
+    "exit_code": 137,
+    "jvm_heap_peak": null,
+    "jvm_rss_peak": null,
+    "pod_name": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp-exec-1",
+    "python_rss_peak": null,
+    "reason": "OOMKilled",
+    "role": "executor"
+   },
+   {
+    "executor_id": "2",
+    "exit_code": 137,
+    "jvm_heap_peak": null,
+    "jvm_rss_peak": null,
+    "pod_name": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp-exec-2",
+    "python_rss_peak": null,
+    "reason": "OOMKilled",
+    "role": "executor"
+   }
+  ],
+  "run_id": "udf-oom-killed-0a1b2c3d-t1-x7k2m9qp",
+  "spark_app_id": "spark-3f9c1d2e4b5a4c6d8e7f0a1b2c3d4e5f",
+  "started_at": "2026-11-20T03:11:38Z",
+  "state": "FAILED"
+ }
+}

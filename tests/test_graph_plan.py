@@ -90,14 +90,25 @@ def test_facts_are_categories_and_counts_that_pass_the_allow_list():
     assert facts == {
         "other_writers_of_same_table_failed_just_before": "2_to_3",
         "upstream_job_for_same_interval": "failed",
-        "other_jobs_failing_on_shared_infrastructure": "catalog",
-        "outage_widespread": "yes" if 3 + 1 >= config.INFRA_MIN_JOBS else "no",
+        # a catalog that other jobs fail on says nothing about a commit conflict
+        "other_jobs_failing_on_shared_infrastructure": "none",
+        "outage_widespread": "no",
         "similar_failures_before": "more_than_3",
         "this_kind_of_change_after_similar_failures": "completed 1 of 2 times",
         "this_kind_of_change_on_neighbour_jobs_with_this_error": "completed 2 of 3 times"}
     assert unsafe_strings({"graph": facts}) == []
     for secret in ("feeder", "polaris", "worker-1"):
         assert secret not in str(facts)
+
+
+def test_an_outage_is_named_by_its_kind_for_an_error_type_that_says_it():
+    q3 = [{"kind": "catalog", "same_error_jobs": 3, "name": "lake@polaris:8181"},
+          {"kind": "k8s_node", "same_error_jobs": 2, "name": "worker-1"}]
+    got = context.facts(_ctx(error_code="catalog_unavailable", q3=q3), "retry")
+    assert got["other_jobs_failing_on_shared_infrastructure"] == "catalog"
+    assert got["outage_widespread"] == ("yes" if 3 + 1 >= config.INFRA_MIN_JOBS else "no")
+    got = context.facts(_ctx(error_code="pod_evicted", q3=q3), "retry")
+    assert got["other_jobs_failing_on_shared_infrastructure"] == "k8s_node"
 
 
 def test_a_question_that_could_not_be_asked_is_unknown_not_none():

@@ -24,6 +24,12 @@ INFRA_ERRORS = {
 }
 
 
+def says_down(infra: dict, error_code: str) -> bool:
+    """True when other jobs fail the same way on this resource and the error type is one
+    that says that kind of resource is down (INFRA_ERRORS)."""
+    return bool(infra["same_error_jobs"]) and error_code in INFRA_ERRORS.get(infra["kind"], ())
+
+
 def judgment_context(conn, *, run, ids, ev: dict, failure_id: int, cls: dict, as_of,
                      env: str, log=print) -> dict:
     """Record the failure's lineage and ask the six questions, as of `as_of`.
@@ -59,8 +65,7 @@ def judgment_context(conn, *, run, ids, ev: dict, failure_id: int, cls: dict, as
     ctx["q3"] = step("q3", lambda: queries.q3_shared_infra(
         conn, failure_id, as_of, config.INFRA_WINDOW_S))
     for infra in ctx["q3"] or []:
-        if (cls["error_code"] in INFRA_ERRORS.get(infra["kind"], ()) and infra["same_error_jobs"]
-                and ctx["infra_group"] is None):
+        if says_down(infra, cls["error_code"]) and ctx["infra_group"] is None:
             ctx["infra_group"] = step("infra incident", lambda i=infra: queries.group_by_infra(
                 conn, failure_id, as_of, config.INFRA_WINDOW_S, i))
             if ctx["infra_group"] and ctx["infra_group"]["incident_id"]:
@@ -133,6 +138,54 @@ def wait_note(ctx: dict, cls: dict) -> str | None:
     return f"upstream job {u['job']} {what}: its output is not there yet"
 
 
+# ---------------------------------------------------------------- asking and saying
+
+def ask(conn, failure_id: int, as_of) -> dict:
+    """Ask Q1-Q6 about one failure as of `as_of`."""
+    return {"q1": queries.q1_same_table_conflicts(conn, failure_id, as_of, config.INCIDENT_WINDOW_S),
+            "q2": queries.q2_upstream(conn, failure_id, as_of),
+            "q3": queries.q3_shared_infra(conn, failure_id, as_of, config.INFRA_WINDOW_S),
+            "q4": queries.q4_track_record(conn, failure_id, as_of, config.ENV),
+            "q5": queries.q5_incidents(conn, failure_id),
+            "q6": queries.q6_similar(conn, failure_id, as_of)}
+
+
+def describe(name: str, answers: dict, code: str = "") -> str:
+    """Say an answer in one line, for the console and the page."""
+    v = answers.get(name)
+    if v is None:
+        return "not asked"
+    if name == "q1":
+        return (f"{v['writers']} other writer(s) of a table it writes lost a commit in the "
+                f"last {config.INCIDENT_WINDOW_S}s: " + ", ".join(f["job"] for f in v["failures"])
+                if v["failures"] else "no other writer of its tables lost a commit just before")
+    if name == "q2":
+        if not v["upstream"]:
+            return "no upstream known"
+        return "; ".join(f"{u['job']} ({u['via']}): {u['state']}" for u in v["upstream"])
+    if name == "q3":
+        hit = [f"{i['kind']} {i['name']}: {i['same_error_jobs']} other job(s) failing the same way "
+               f"({i['users_known']} known users)" for i in v
+               if says_down(i, code)]
+        return "; ".join(hit) or "no shared resource is failing for other jobs"
+    if name == "q4":
+        parts = []
+        for scope in ("job", "neighbours", "overall"):
+            for action, c in sorted(v[scope].items()):
+                parts.append(f"{scope} {action}: {c['succeeded']} ok, "
+                             f"{c['failed_same'] + c['failed_other']} failed")
+        return "; ".join(parts) or f"nothing observed yet ({v['neighbour_jobs']} neighbour job(s))"
+    if name == "q5":
+        return "; ".join(f"incident {i['incident_id']} ({i['error_code']}, {i['members']} failures)"
+                         for i in v) or "not in an incident"
+    if name == "q6":
+        s = v["similar"]
+        return (f"{len(s)} earlier failure(s) with the same {len(v['signature'])} signals: "
+                + ", ".join(f"{x['job']}→{x['action'] or '?'}/{x['outcome'] or 'pending'}"
+                            for x in s[:4])) if s else "no earlier failure with the same signals"
+    return str(v)
+
+
 # ---------------------------------------------------------------- what a model may be told
 
 def _count(n: int) -> str:
@@ -179,9 +232,10 @@ def facts(ctx: dict | None, kind: str) -> dict | None:
     if q3 is None:
         infra, wide = "unknown", "unknown"
     else:
-        down = sorted({i["kind"] for i in q3 if i["same_error_jobs"]})
-        infra = "+".join(down) or "none"
-        wide = "yes" if any(i["same_error_jobs"] + 1 >= config.INFRA_MIN_JOBS for i in q3) else "no"
+        code = ctx.get("error_code") or ""
+        down = [i for i in q3 if says_down(i, code)]
+        infra = "+".join(sorted({i["kind"] for i in down})) or "none"
+        wide = "yes" if any(i["same_error_jobs"] + 1 >= config.INFRA_MIN_JOBS for i in down) else "no"
     if q6 is None:
         similar, similar_record = "unknown", "unknown"
     else:
