@@ -63,5 +63,6 @@ packages = [
 "remediator.sql" = ["*.sql"]
 # `remediator demo`: sample failures and a copy of the seeded rules, read from the wheel.
 "remediator.demo" = ["*.json"]
+"remediator.public_eval" = ["*.csv"]
 # `remediator graph demo`: the collector-output fixtures its scenario replays.
 "remediator.graph" = ["*.json"]

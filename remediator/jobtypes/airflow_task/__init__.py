@@ -214,7 +214,11 @@ def classify(ev: dict) -> dict:
     if _has(texts, "PermissionError", "[Errno 13]", "Permission denied"):
         return out("permission_denied", "file", "the task was refused access")
     # 3) Nothing listens at the address: the service is down or not up yet.
-    if _has(texts, "ConnectionRefusedError", "[Errno 111]", "Connection refused"):
+    # (reset, aborted and broken-pipe are the same trouble one step later: the service was
+    # there and went away; Python's own names and errnos 104 and 32)
+    if _has(texts, "ConnectionRefusedError", "[Errno 111]", "Connection refused",
+            "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+            "[Errno 104]", "[Errno 32]"):
         return out("service_unreachable", "connection_refused",
                    "a connection the task opened was refused")
     # 4) The other side accepted and did not answer in time.

@@ -74,6 +74,7 @@
   "max_result_size": false,
   "no_space": false,
   "node_lost": false,
+  "executor_lost_failure": false,
   "s3_pool": false,
   "kryo_buffer": false,
   "fetch_failed": false,

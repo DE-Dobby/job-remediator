@@ -522,6 +522,7 @@ def classify(ev: dict) -> dict:
         ("fetch_failed", "shuffle_fetch", "fetch_failed"),
         ("heartbeat_timeout", "executor_lost", "heartbeat_timeout"),
         ("node_lost", "executor_lost", "node_lost"),
+        ("executor_lost_failure", "executor_lost", "executor_lost_failure"),
     ):
         if log.get(flag):
             why.append(f"driver log signal: {flag}")

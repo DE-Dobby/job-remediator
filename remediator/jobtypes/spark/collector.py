@@ -481,6 +481,9 @@ def parse_log(log: str) -> dict:
         "kryo_buffer": in_msg("Kryo serialization failed"),
         "fetch_failed": in_class("FetchFailed") or in_msg("FetchFailed"),
         "heartbeat_timeout": in_msg("heartbeat timed out"),
+        # Spark's name for a task lost with its executor (TaskFailedReason): the reason
+        # that follows it says why, and the memory branches read that first
+        "executor_lost_failure": in_msg("ExecutorLostFailure"),
         "broadcast_timeout": bool(re.search(r"Could not execute broadcast in \d+ secs", log)),
         # Kernel and JVM exits leave no exception; only the driver's notice line.
         "exit137": "exit code 137" in log,

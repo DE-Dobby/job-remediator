@@ -149,3 +149,47 @@ def test_philly_and_google_loaders(tmp_path):
 def test_the_eval_command_is_registered(capsys):
     with pytest.raises(SystemExit):
         cli.main(["eval", "public"])                        # --dataset and --path are required
+
+
+# ------------------------------------------------------------------ catalog and corpus
+
+def test_catalog_expectations_and_the_exported_table(tmp_path):
+    from remediator.public_eval import catalog
+    assert catalog.expected_spark("PATH_NOT_FOUND") == ("source_missing", "as_is")
+    assert catalog.expected_spark("UNRESOLVED_COLUMN.WITH_SUGGESTION") == ("non_resource", "no")
+    line = catalog.synth_line({"name": "PATH_NOT_FOUND", "template": "Path does not exist: <path>."})
+    assert "[PATH_NOT_FOUND]" in line and "<" not in line
+    assert catalog.classify_java("CommitFailedException") == "commit_conflict"
+    assert catalog.classify_java("ConnectTimeoutException") == "network_transient"
+    assert catalog.classify_py("ConnectionResetError") == "service_unreachable"
+    rows = [{"id": "X", "expected": None, "got": "unknown", "rerun": "depends", "project": "airflow"},
+            {"id": "Y", "expected": "heap", "got": "heap", "rerun": "with_change", "project": "airflow"}]
+    csv_text = catalog.export_map(rows)
+    assert csv_text.splitlines()[0].startswith("project,id,our_type,rerun,provenance")
+    assert all("agent-judged" in l for l in csv_text.splitlines()[1:])
+
+
+def test_corpus_labels_the_cause_not_the_error():
+    from remediator.public_eval import corpus
+    assert corpus.label("Increase spark.executor.memory to 8g") == ("heap", "with_change")
+    assert corpus.label("see https://stackoverflow.com/questions/40337366/x") == (None, "unknown")
+    assert corpus.label("it was an OutOfMemoryError in the worker")[0] != "python_mem"
+    assert corpus.label("add the jar with --jars") == ("dependency_missing", "no")
+
+
+def test_corpus_items_are_read_split_by_time_and_scored(tmp_path):
+    from remediator.public_eval import corpus
+    rows = []
+    for i in range(8):
+        rows.append({"source": "stackoverflow", "id": f"so-{i}", "url": "u", "license": "CC BY-SA",
+                     "created": 1000 + i, "title": "t",
+                     "body_html": "<pre><code>java.net.NoRouteToHostException: No Route to Host</code></pre>",
+                     "answer_html": "<p>Add the dependency with --packages</p>"})
+    (tmp_path / "so.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    dev = corpus.report(str(tmp_path), "dev")
+    final = corpus.report(str(tmp_path), "final")
+    assert dev["items_in_split"] == 6 and final["items_in_split"] == 2
+    v = dev["sources"]["stackoverflow"]
+    assert v["labelled_by_rules"]["k"] == 6 and v["per_type"]["network_transient"]["called"] == 6
+    assert v["exact_type"]["k"] == 0                       # the cause says dependency, the error says network
+    assert "no human" in v["label_source"]

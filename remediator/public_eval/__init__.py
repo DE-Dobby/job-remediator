@@ -17,7 +17,7 @@ import sys
 
 from remediator.public_eval import evaluate, traces
 
-DATASETS = tuple(traces.LOADERS)
+DATASETS = (*traces.LOADERS, "catalog", "corpus")
 
 
 def add_arguments(p) -> None:
@@ -69,6 +69,12 @@ def hadoop_apps(attempts, split: str) -> set:
 
 def report(dataset: str, path: str, split: str = "dev", sample: int | None = None,
            judges: int = 0, llm_model: str = "", capped: bool = True) -> dict:
+    if dataset == "catalog":
+        from remediator.public_eval import catalog
+        return {"dataset": "catalog", **catalog.report(catalog.build(path))}
+    if dataset == "corpus":
+        from remediator.public_eval import corpus
+        return {"dataset": "corpus", "split": split, **corpus.report(path, split)}
     attempts = traces.LOADERS[dataset](path)
     if sample:
         attempts = _sample(attempts, sample)
@@ -99,6 +105,24 @@ def _fmt(s: dict | None) -> str:
 
 
 def render(r: dict) -> str:
+    if r["dataset"] == "catalog":
+        L = ["identifiers each project defines, against what the classifier recognises"]
+        for proj, v in r["projects"].items():
+            L.append(f"  {proj:<24} identifiers {v['identifiers']:>5}  typed {v['typed']:>3}  "
+                     f"recognised {_fmt(v['typed_recognised'])}  left unknown "
+                     f"{_fmt(v['typed_left_unknown'])}  no type in the taxonomy {v['no_type_exists']}"
+                     f"  not failures {v['not_failures']}")
+            L.append(f"  {'':<24} deterministic/by design as expected "
+                     f"{_fmt(v['deterministic_or_unknown_by_design'])}")
+            if v["typed_missed"]:
+                L.append(f"  {'':<24} missed: {'; '.join(v['typed_missed'][:6])}")
+        L.append("per type, over all identifiers:")
+        for t, v in r["types"].items():
+            L.append(f"  {t:<24} precision {_fmt(v['precision'])}  recall {_fmt(v['recall'])}")
+        return "\n".join(L)
+    if r["dataset"] == "corpus":
+        from remediator.public_eval import corpus
+        return corpus.render(r, _fmt)
     L = [f"dataset {r['dataset']}  split {r['split']}  attempts {r['attempts']}  "
          f"failed {r['failed_attempts']}  decision points {r['decision_points']}"]
     c = r.get("classification")

@@ -117,6 +117,12 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("network_transient", "connection_refused", "exc", ("Connection refused",)),
     ("network_transient", "socket_timeout", "exc", ("SocketTimeoutException",)),
     ("network_transient", "no_route", "exc", ("NoRouteToHostException",)),
+    # Hadoop's RPC client and name node (hadoop-common ConnectTimeoutException; HDFS HA
+    # StandbyException; SafeModeException while the name node starts): the next call,
+    # on the active node or later, goes through.
+    ("network_transient", "connect_timeout", "exc", ("ConnectTimeoutException",)),
+    ("network_transient", "name_node_standby", "exc", ("hadoop.ipc.StandbyException",)),
+    ("network_transient", "name_node_safe_mode", "exc", ("SafeModeException",)),
 )
 
 
