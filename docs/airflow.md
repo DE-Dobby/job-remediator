@@ -1,10 +1,11 @@
 # Airflow
 
-Three ways to use the remediator with Airflow:
+Four ways to use the remediator with Airflow:
 
 | Way | What it covers | DAG change |
 |---|---|---|
 | [`RemediatedSparkJob`](#in-the-dag) | SparkApplications: full evidence, overrides, hang handling | yes |
+| [`remediator spark-submit`](#spark-submit-run-by-the-task-itself) | a task that runs `spark-submit` itself (Standalone, `local[N]`, YARN): settings adjusted and kept, as for a SparkApplication | the spark-submit call |
 | [Cluster policy](#cluster-policy-no-dag-changes) | any task, judged as a plain task from its log; `observe` or `act` | no |
 | [`observe` command](#recording-only) | past failures in task logs; record only | no |
 
@@ -80,7 +81,84 @@ them cannot fire and no `adjust` rule has a current value to step from. Storage 
 (`s3://…`), result rows (`rows=[…]`) and anything shaped like a credential are removed
 while collecting, before the evidence is stored.
 
-This path is used by `observe` only.
+Written by hand, that log has no settings in it. For a task that calls `spark-submit`
+through the wrapper below it has them, and the path is a full one.
+
+### spark-submit run by the task itself
+
+A task that runs `spark-submit` in client mode (a Python `@task` calling `subprocess`,
+a `BashOperator`) gets the same decisions as a `RemediatedSparkJob` by calling the
+wrapper instead of the program:
+
+```python
+from airflow.sdk import get_current_context, task
+from remediator import spark_submit
+
+@task(retries=2, retry_policy=Remediate("orders_daily"))      # or cover the DAG by the cluster policy
+def load():
+    context = get_current_context()
+    res = spark_submit.submit("orders_daily", [
+        "--master", "spark://spark-master:7077", "--executor-memory", "2g",
+        "--conf", "spark.sql.shuffle.partitions=200", "/opt/jobs/orders.py",
+        "--date", context["ds"],
+    ], context=context)
+    if not res.ok:
+        raise RuntimeError(f"spark-submit exited with {res.rc}")
+```
+
+```sh
+# a BashOperator: Airflow's AIRFLOW_CTX_* variables name the run
+remediator spark-submit --job orders_daily -- \
+    --master local[4] --driver-memory 2g /opt/jobs/orders.py --date {{ ds }}
+```
+
+The wrapper exits with spark-submit's exit code, so the task fails as it did.
+
+What it does, in order:
+
+1. Reads the settings the ledger holds for this job and attempt (the ones kept from a run
+   that succeeded with them, and the ones the last failure was judged to need) and writes
+   them into the arguments: `executor.memory` replaces `--executor-memory`, `conf.<key>`
+   replaces that `--conf`, and so on. Everything else in the command line is left as it
+   is. A ledger that cannot be read never stops the job: it runs as given.
+2. Knows what it runs with: the arguments, `--properties-file` and `spark-defaults.conf`
+   (from `SPARK_CONF_DIR`, else `SPARK_HOME/conf`); a memory nobody set is taken as
+   Spark's default, 1g. The rules step from these values (1g to 1536m, 4g to 6g).
+3. Runs the program (`$SPARK_SUBMIT`, else `spark-submit`), echoing its output.
+4. Writes into the task log what the collector reads: `spark-submit <job>: conf {…}`
+   (the settings the attempt ran with; values of secret-looking keys are removed),
+   `spark| <line>` for the driver output that matters (INFO lines are dropped, except
+   commits and the application id; the last 400 lines), and
+   `spark-submit <job>: rc=<n> <s>s`.
+5. With a Spark REST base URL (`--history-url`, or `REMEDIATOR_HISTORY_URL` set in the
+   environment) it reads the History Server's record of a failed run, as the Kubernetes
+   collector does: failed stage shapes, executor peaks, the SQL plan, and whether the
+   run had reached its write ([re-run safety](rerun-safety.md#when-an-attempt-cannot-have-written)).
+   Without one that evidence stays empty and the write is "may have written".
+6. Records the attempt, so a setting that let a run succeed is kept for the next ones.
+
+Who judges the failure afterwards is Airflow's retry hook, as for any task: attach
+`Remediate("<job>")` to the task (`REMEDIATOR_SPARK_COLLECTOR=airflow_log` and the log
+directory, which defaults to Airflow's own `base_log_folder`), or let the
+[cluster policy](#cluster-policy-no-dag-changes) cover the DAG: it sees the wrapper's
+lines in the task log and judges that task as a Spark job under the wrapper's job name,
+not as a plain task. Re-run safety and the hold of a job nobody declared safe apply
+unchanged; declare the outputs under the `--job` name
+([rerun-safety.md](rerun-safety.md)).
+
+Which settings can be applied depends on where the driver runs:
+
+| Master | `executor.memory`, `cores`, `instances` | `*.memoryOverhead` | `driver.memory` |
+|---|---|---|---|
+| `local[N]` | `executor.memory` is applied to the driver, the only JVM; the others do not exist | refused (`blocked`): nothing to raise | applied |
+| `spark://` (Standalone) | applied | refused: no containers | applied |
+| `yarn` (client mode) | applied | executor: applied; driver: refused, it runs in the task | applied |
+
+A refused setting ends the run as an escalation; it is not re-run unchanged. Cluster
+deploy modes and Kubernetes masters pass through, but the driver output is not in the
+wrapper's pipe then, so only the exit code and the launcher's output are evidence.
+Tested with a fake `spark-submit` (and, where Spark is installed, by hand); not run
+against a real YARN or Standalone cluster.
 
 ### Reading the log over the REST API
 
@@ -335,3 +413,11 @@ that cannot reach Airflow, and several side judges at once; unit tests cover the
 - The task-log collector knows one job's conventions: the `spark| ` prefix, the
   `rc=<n>` line, exit code 3 and the Korean wording of its candidate-cap guard. Another
   job's task log gives the task's exception and the driver's exceptions, nothing more.
+  The wrapper writes the first two, so a job that uses it needs no conventions of its own.
+- A task that runs `spark-submit` without the wrapper is judged from its log only, with no
+  setting known: nothing is adjusted for it.
+- The wrapper cannot see settings that spark-submit takes from places it does not read
+  (`spark-env.sh`, a `SPARK_CONF_DIR` it does not know of). A value it thinks lower than
+  the real one makes a step too small, or lower than what the job had.
+- The driver output in the evidence is thin: INFO lines are dropped, only the last 400
+  kept lines are logged, and each is cut at 1000 characters.

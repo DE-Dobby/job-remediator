@@ -10,8 +10,11 @@ The rest is here.
 ## Scope
 
 - Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full;
-  Spark run by `spark-submit` inside an Airflow task from its task log only, and only
-  by `observe`; plain Airflow tasks from their task logs only, by `observe` or live
+  Spark run by `spark-submit` inside an Airflow task: from its task log, by `observe`,
+  or live through the [`remediator spark-submit` wrapper](airflow.md#spark-submit-run-by-the-task-itself)
+  (settings adjusted and kept, client mode on Standalone, `local[N]` and YARN; not run
+  against a real YARN or Standalone cluster, and no pod, node-capacity or hang
+  evidence); plain Airflow tasks from their task logs only, by `observe` or live
   through the [cluster policy](airflow.md#cluster-policy-no-dag-changes). Only
   `RemediatedSparkJob` submits SparkApplications and applies overrides.
 - Batch only. Rows carry `job_kind` (`batch` or `streaming`), but nothing handles

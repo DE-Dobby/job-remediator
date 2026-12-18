@@ -177,6 +177,7 @@ Extras, upgrades and what `db-init` does: [docs/install.md](docs/install.md).
 | Way | What it covers | DAG change |
 |---|---|---|
 | `RemediatedSparkJob` with `retry_policy=Remediate(...)` | SparkApplications: full evidence, settings adjusted, hung jobs stopped | yes ([`dags/spark_jobs.py`](dags/spark_jobs.py)) |
+| `remediator spark-submit` | a task that runs `spark-submit` itself (Standalone, `local[N]`, YARN): settings adjusted and kept | the spark-submit call |
 | Cluster policy | any task, judged from its task log; re-run as-is, later, or stopped | no |
 | `observe` command | past failures in task logs; records what the rules would decide | no |
 
@@ -252,7 +253,7 @@ Next:
 | [failure-types.md](docs/failure-types.md) | every error type, its evidence and its action |
 | [rerun-safety.md](docs/rerun-safety.md) | when a re-run is refused |
 | [hangs.md](docs/hangs.md) | how a job that hangs is detected, read and stopped |
-| [airflow.md](docs/airflow.md) | the cluster policy, task-log collection, `observe` |
+| [airflow.md](docs/airflow.md) | the cluster policy, `remediator spark-submit`, task-log collection, `observe` |
 | [jev.md](docs/jev.md) | the model scoring candidates in shadow mode, and what is sent to it |
 | [advice.md](docs/advice.md) | optional advice from a chat model on escalation, and what is sent to it |
 | [reproduction-jobs.md](docs/reproduction-jobs.md) | the jobs in `faults/` and what they did on the cluster |

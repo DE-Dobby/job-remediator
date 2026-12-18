@@ -45,12 +45,13 @@ from __future__ import annotations
 import datetime
 import fnmatch
 import logging
-import time
+import re
 
 from airflow.sdk import RetryDecision, RetryPolicy
 
 from remediator import config, core, jobtypes
-from remediator.adapters.airflow import run_identity, signal_of
+from remediator.adapters.airflow import (failure_logged, run_identity, signal_of,
+                                         use_airflow_log_dir)
 
 log = logging.getLogger(__name__)
 
@@ -108,11 +109,25 @@ def task_policy(task) -> None:
 
 
 def _use_airflow_log_dir() -> None:
-    """Read task logs where this Airflow writes them, unless a directory was set."""
-    if config.AIRFLOW_LOG_DIR or config.AIRFLOW_LOG_SOURCE != "dir":
-        return
-    from airflow.configuration import conf
-    config.AIRFLOW_LOG_DIR = conf.get("logging", "base_log_folder")
+    use_airflow_log_dir()
+
+
+# What remediator/spark_submit.py writes at the end of a run: the job is the name in it
+SPARK_SUBMIT = re.compile(r"^spark-submit (\S+): (?:rc=|conf )")
+
+
+def _spark_job(run: core.RunIdentity) -> str | None:
+    """Return the job name if the attempt ran spark-submit through the wrapper
+    (`remediator spark-submit`), else None."""
+    try:
+        from remediator.jobtypes import tasklog
+        for r in tasklog.read(tasklog.unit_name(run)):
+            m = SPARK_SUBMIT.match(str(r.get("event") or ""))
+            if m:
+                return m.group(1)
+    except Exception:                          # noqa: BLE001 - then it is a plain task
+        pass
+    return None
 
 
 class RemediateTask(RetryPolicy):
@@ -154,10 +169,18 @@ class RemediateTask(RetryPolicy):
             log.info("remediator: no run id; the task's own retry settings apply")
             return RetryDecision.default()
         _use_airflow_log_dir()
-        if not self._failure_logged(run):
+        if not failure_logged(run):
             log.info("remediator: the failure is not in the task log after %ss; not "
                      "judged, the task's own retry settings apply", config.POLICY_LOG_WAIT_S)
             return RetryDecision.default()
+        job = _spark_job(run)
+        if job:
+            # The task ran spark-submit through the wrapper: judge it as a Spark job
+            # from the same log, with the settings the wrapper logged
+            config.SPARK_COLLECTOR = ("airflow_api" if config.AIRFLOW_LOG_SOURCE == "api"
+                                      else "airflow_log")
+            run = run_identity(job, context, try_number, "spark", self.workflow_id,
+                               self.task_id)
         if self.mode != ACT:
             d = core.judge(run, log=log.info, jev_client=None, record_only=True,
                            signal=signal_of(exception))
@@ -176,21 +199,3 @@ class RemediateTask(RetryPolicy):
             return RetryDecision.fail(reason=d.reason)
         delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
         return RetryDecision.retry(delay=delay, reason=d.reason)
-
-    @staticmethod
-    def _failure_logged(run: core.RunIdentity) -> bool:
-        """Wait until the attempt's task log shows its failure.
-
-        The task runner logs the failure just before it asks this policy, but the log
-        file is written by another process (the supervisor), so the line can be a
-        moment behind.
-        """
-        jt = jobtypes.get(run.job_type)
-        deadline = time.monotonic() + config.POLICY_LOG_WAIT_S
-        while True:
-            app = jt.find(run)
-            if app and jt.collect(app).get("state") == "FAILED":
-                return True
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(POLL_S)

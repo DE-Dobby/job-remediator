@@ -450,7 +450,11 @@ def record_attempt(run: RunIdentity, settings: dict[str, str], succeeded: bool,
             ledger.tally_run(conn, ids, settings or {}, True)
         ledger.finish_attempt(conn, ids, run, _unit(name=name), "COMPLETED",
                               settings=settings or {})
-        ev = jt.collect(name)
+        try:
+            ev = jt.collect(name)
+        except JobNotFound:
+            # A task log is still being written by the task that is recording itself
+            return
         ledger.finish_attempt(conn, ids, run, _unit(ev), "COMPLETED", *jt.usage(ev))
     finally:
         conn.close()

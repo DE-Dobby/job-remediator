@@ -267,6 +267,8 @@ remediator/
   dbinit.py       db-init: the schema, migrations and seed applied to a Postgres
   sidejudge.py    the side judge: failures queued by a task in the async mode are
                   judged, stopped and re-run outside it (judge-pending)
+  spark_submit.py  `remediator spark-submit`: runs spark-submit from a task with the
+                  kept and adjusted settings applied, and logs what the collector reads
   cli.py          the `remediator` command: db-init / collect / classify / reclassify /
                   judge / declare-outputs / outcomes / overrides (list, clear) /
                   observe (record only) / cleanup / judge-pending / jev-eval

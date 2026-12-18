@@ -124,7 +124,7 @@ class SparkJobType:
         """Refuse a value whose executor could not fit on any node, even an empty one.
         Only the Kubernetes collector knows the nodes."""
         if source() is not collector:
-            return None
+            return airflow_log.blocked(cfg, path, value)
         capacity_mb = capacity.exceeds_node(cfg, path, value)
         if capacity_mb:
             return (f"{path}={value} exceeds the largest node's capacity "
@@ -159,6 +159,12 @@ class SparkJobType:
         if task is not None:
             if task.get("not_started"):
                 return answer("none", "not_started", "the task body never ran")
+            writes = ev.get("writes")
+            if (config.WRITE_EVIDENCE == "on" and isinstance(writes, dict)
+                    and writes.get("code") in collector.WRITE_WHY):
+                # the wrapper read the History Server after the run
+                verdict = {"none": "none", "finished": "some"}.get(writes.get("state"), "maybe")
+                return answer(verdict, writes["code"], collector.WRITE_WHY[writes["code"]])
             return answer("maybe", "no_evidence", "a task log does not show what the job wrote")
         driver = ev.get("driver")
         if driver is None and not ev.get("spark_app_id") and not ev.get("executors"):

@@ -22,6 +22,7 @@ CLI: REMEDIATOR_SPARK_COLLECTOR=airflow_log python -m remediator.cli collect <pa
 """
 from __future__ import annotations
 
+import json
 import re
 
 from remediator import config
@@ -33,6 +34,11 @@ from remediator.jobtypes.tasklog import (FAILED_EVENT, NOT_STARTED, failed_units
 SPARK_PREFIX = "spark| "
 # The task logs one line per spark-submit when it ends: "spark-submit <name>: rc=<n> <s>s"
 SUBMIT_RE = re.compile(r"^spark-submit (\S+): rc=(-?\d+|None) (\d+)s$")
+# The lines the wrapper (remediator/spark_submit.py) adds: the settings the attempt ran
+# with, and what the History Server said about it
+EXTRA_RE = re.compile(r"^spark-submit (\S+): (conf|history|writes) (\{.*\})$")
+SECRET_KEY = re.compile(r"(?i)password|passwd|secret|token|credential|access[-_.]?key|"
+                        r"api[-_.]?key|private[-_.]?key")
 
 
 def task_signals(records: list[dict]) -> dict:
@@ -48,15 +54,24 @@ def task_signals(records: list[dict]) -> dict:
         rc: the first non-zero spark-submit exit code, or None.
         spark_lines: how many driver output lines the task copied in.
         cut_lines: how many of them reach the 1000 characters they are cut at.
+        extras: what the spark-submit wrapper logged: conf, history, writes (dicts).
     """
     exc = message = server = None
     failed = not_started = False
     submits, spark, cut = [], 0, 0
+    extras: dict = {}
     for r in records:
         event = str(r.get("event") or "")
         if event.startswith(SPARK_PREFIX):
             spark += 1
             cut += len(event) - len(SPARK_PREFIX) >= 1000
+            continue
+        x = EXTRA_RE.match(event)
+        if x:
+            try:
+                extras[x.group(2)] = json.loads(x.group(3))     # the last attempt's wins
+            except ValueError:
+                pass
             continue
         m = SUBMIT_RE.match(event)
         if m:
@@ -81,7 +96,7 @@ def task_signals(records: list[dict]) -> dict:
     return {"failed": failed, "exception": exc, "message": message,
             "not_started": not_started, "server": server, "submits": submits,
             "rc": next((s["rc"] for s in submits if s["rc"] not in (0, None)), None),
-            "spark_lines": spark, "cut_lines": cut}
+            "spark_lines": spark, "cut_lines": cut, "extras": extras}
 
 
 def collect(app_name: str) -> dict:
@@ -103,7 +118,9 @@ def collect(app_name: str) -> dict:
     started, ended, duration = tasklog.span(records)
     driver_out = "\n".join(scrub(str(r["event"])[len(SPARK_PREFIX):]) for r in records
                            if str(r.get("event") or "").startswith(SPARK_PREFIX))
-    return {
+    extras = task.pop("extras")
+    hist = extras.get("history") if isinstance(extras.get("history"), dict) else {}
+    ev = {
         "app_name": app_name,
         # One Airflow deployment's task logs: the path is unique in it and never reused.
         "unit": {"cluster": config.SCHEDULER, "namespace": ident["dag_id"] or "",
@@ -117,19 +134,56 @@ def collect(app_name: str) -> dict:
         "failed_at": ended if task["failed"] else None,
         "started_at": started,
         "duration_s": duration,
-        # The submit command is not in the log, so no setting is known.
-        "config": {"app_type": "Python", "conf": {}, "env": {}},
+        # Only a task that ran its spark-submit through the wrapper logs what it ran with
+        "config": config_of(extras.get("conf")),
         "executors": [],
         "driver": None,
         "oom_killed": [],
         "jvm_oom_exit": [],
         "log": collector.parse_log(driver_out),
-        "history": {"failed_stages": [], "executor_peaks": [], "sql_ops": [],
-                    "sql_has_python": False},
+        "history": {"failed_stages": hist.get("failed_stages") or [],
+                    "executor_peaks": hist.get("executor_peaks") or [],
+                    "sql_ops": hist.get("sql_ops") or [],
+                    "sql_has_python": bool(hist.get("sql_has_python"))},
         "task": task,
         # Only a task that never ran points at something: the scheduler it could not reach.
         "resource": (tasklog.resource("endpoint", tasklog.endpoint(task["server"] or ""))
                      or tasklog.resource("service", "scheduler_api")) if task["not_started"]
         else None,
     }
+    if isinstance(extras.get("writes"), dict):
+        ev["writes"] = extras["writes"]
+    return ev
 
+
+def config_of(logged) -> dict:
+    """Return the configuration the attempt ran with: what the wrapper logged (redacted
+    again here, the log being only as safe as its writer), or nothing known."""
+    cfg = {"app_type": "Python", "conf": {}, "env": {}}
+    if not isinstance(logged, dict):
+        return cfg
+    cfg.update({k: v for k, v in logged.items() if k not in ("conf", "env")})
+    cfg["conf"] = {str(k): "<removed>" if SECRET_KEY.search(str(k)) else scrub(str(v))
+                   for k, v in (logged.get("conf") or {}).items()}
+    return cfg
+
+
+# Only YARN and Kubernetes have a memory overhead; a driver that runs in this process
+# (client mode) has none of its own
+NO_OVERHEAD = {"local": "local mode has no containers", "standalone": "standalone has no "
+               "containers"}
+
+
+def blocked(cfg: dict, path: str, value: str) -> str | None:
+    """Say why a setting cannot take effect where this task runs spark-submit, or None.
+
+    Applying it would re-run the job unchanged and spend an attempt.
+    """
+    kind = cfg.get("master_kind")
+    if not kind or not path.endswith(".memoryOverhead"):
+        return None
+    if kind in NO_OVERHEAD:
+        return f"{path} has no effect: {NO_OVERHEAD[kind]}, so there is no overhead to raise"
+    if path.startswith("driver.") and cfg.get("deploy_mode") == "client":
+        return f"{path} has no effect: the driver runs in the task (client mode)"
+    return None

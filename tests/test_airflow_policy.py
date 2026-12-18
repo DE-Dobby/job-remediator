@@ -319,7 +319,7 @@ def test_a_failure_that_reaches_the_log_a_moment_later_is_waited_for(recorded, l
             logdir("not_failed")                # the file exists, the failure is not in it
         if len(naps) == 3:
             logdir("permission_denied")
-    monkeypatch.setattr(policy.time, "sleep", nap)
+    monkeypatch.setattr(adapter.time, "sleep", nap)
     assert _evaluate("act").action == RetryAction.FAIL
     assert len(naps) == 3
 
@@ -375,3 +375,23 @@ def test_the_log_is_read_where_airflow_writes_it_unless_a_directory_is_set(
     monkeypatch.setattr(config, "AIRFLOW_LOG_SOURCE", "api")
     policy._use_airflow_log_dir()
     assert config.AIRFLOW_LOG_DIR == ""
+
+
+def test_a_task_that_ran_spark_submit_through_the_wrapper_is_judged_as_a_spark_job(
+        world, logdir, monkeypatch):
+    """The log has the wrapper's lines: the settings it ran with, the driver output and
+    the exit code. The policy reads them as the Spark job type does, so an `adjust`
+    has a value to step from; the job is the wrapper's name for it."""
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "allow")
+    monkeypatch.setattr(config, "SPARK_COLLECTOR", "kubernetes")
+    seen = []
+    judge = core.judge
+    monkeypatch.setattr(core, "judge", lambda run, **kw: seen.append(run) or judge(run, **kw))
+    logdir("wrapper_broadcast")
+    out = _evaluate("act")
+    [run] = seen
+    assert (run.job_type, run.job, run.task_id) == ("spark", "orders", "extract")
+    [d] = world["ledger"].decisions
+    assert (d["action"], out.action) == ("adjust", RetryAction.RETRY)
+    assert [(o["target_path"], o["value"]) for o in world["ledger"].overrides] == [
+        ("driver.memory", "1536m")]

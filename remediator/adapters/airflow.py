@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import time
 
 from airflow.sdk import RetryDecision, RetryPolicy
 from airflow.sdk.exceptions import AirflowTaskTimeout
@@ -84,6 +85,36 @@ def run_identity(job: str, context, try_number: int | None = None,
         interval_end=_iso(context.get("data_interval_end")))
 
 
+POLL_S = 0.2
+
+
+def use_airflow_log_dir() -> None:
+    """Read task logs where this Airflow writes them, unless a directory was set."""
+    if config.AIRFLOW_LOG_DIR or config.AIRFLOW_LOG_SOURCE != "dir":
+        return
+    from airflow.configuration import conf
+    config.AIRFLOW_LOG_DIR = conf.get("logging", "base_log_folder")
+
+
+def failure_logged(run: core.RunIdentity) -> bool:
+    """Wait until the attempt's task log shows its failure.
+
+    The task runner logs the failure just before it asks a retry policy, but the log
+    file is written by another process (the supervisor), so the line can be a moment
+    behind. Waits up to REMEDIATOR_POLICY_LOG_WAIT_S.
+    """
+    from remediator import jobtypes
+    jt = jobtypes.get(run.job_type)
+    deadline = time.monotonic() + config.POLICY_LOG_WAIT_S
+    while True:
+        app = jt.find(run)
+        if app and jt.collect(app).get("state") == "FAILED":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_S)
+
+
 def signal_of(exception) -> str | None:
     """Return the reason the core is told when Airflow, not the job, ended the attempt:
     'timeout' for a task that ran past its execution_timeout, None for a failure."""
@@ -126,6 +157,11 @@ class Remediate(RetryPolicy):
         run = run_identity(self.job, context, try_number, self.job_type, self.workflow_id,
                            self.task_id)
         try:
+            if self.job_type == "spark" and config.SPARK_COLLECTOR != "kubernetes":
+                # spark-submit run inside the task: its evidence is the task log
+                use_airflow_log_dir()
+                if (self.mode or config.JUDGE_MODE) != "async" and not failure_logged(run):
+                    raise SourceUnavailable("the failure is not in the task log yet")
             if (self.mode or config.JUDGE_MODE) == "async":
                 queue_id = sidejudge.enqueue(run, signal)
                 log.info("failure queued for the side judge (queue_id=%s)", queue_id)
