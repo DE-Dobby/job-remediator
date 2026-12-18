@@ -212,17 +212,35 @@ CODES = {"q1": "commit_conflict", "q2": "source_missing", "q3": "catalog_unavail
 
 def _jev_rows(conn) -> dict[int, list[dict]]:
     with conn.cursor() as cur:
-        cur.execute("""SELECT c.failure_id, c.kind, c.delay_s, j.score, j.status, j.latency_ms
+        cur.execute("""SELECT c.failure_id, c.kind, c.delay_s, j.score, j.status, j.latency_ms,
+                              j.context
                        FROM judgment j JOIN candidate c USING (candidate_id)
                        WHERE j.judge = 'jev' ORDER BY c.failure_id, c.position""")
         out: dict[int, list[dict]] = {}
-        for fid, kind, delay, score, status, ms in cur.fetchall():
+        for fid, kind, delay, score, status, ms, ctx in cur.fetchall():
             out.setdefault(fid, []).append(
                 {"candidate": kind + (f" {delay}s" if delay else ""),
                  "score": None if score is None else round(float(score), 2),
-                 "status": status, "latency_ms": ms})
+                 "status": status, "latency_ms": ms, "context": ctx})
     conn.commit()
     return out
+
+
+def without_graph(client, jrows: dict[int, list[dict]]) -> None:
+    """Ask Jev the same question again about every state that was scored, with the graph
+    facts taken out, and add the answer to each row as `score_without_graph`.
+
+    The states are the stored contexts, so the two scores differ only by the facts the
+    graph added. One extra call per scored state; a failed call leaves None.
+    """
+    for rows in jrows.values():
+        for r in rows:
+            state = {k: v for k, v in (r.get("context") or {}).items() if k != "graph"}
+            if r["status"] != jev.OK or not state:
+                r["score_without_graph"] = None
+                continue
+            a = client.score(state)
+            r["score_without_graph"] = round(a.score, 2) if a.status == jev.OK else None
 
 
 def jev_summary(rows: dict[int, list[dict]]) -> dict:
@@ -232,7 +250,11 @@ def jev_summary(rows: dict[int, list[dict]]) -> dict:
     by: dict[str, int] = {}
     for r in flat:
         by[r["status"]] = by.get(r["status"], 0) + 1
+    both = [(r["score"], r["score_without_graph"]) for r in flat
+            if r["score"] is not None and r.get("score_without_graph") is not None]
     return {"calls": len(flat), "by_status": by,
+            "compared": len(both),
+            "mean_abs_change": round(sum(abs(a - b) for a, b in both) / len(both), 3) if both else None,
             "score_min": min(scores) if scores else None,
             "score_max": max(scores) if scores else None,
             "score_mean": round(sum(scores) / len(scores), 3) if scores else None}
@@ -270,7 +292,7 @@ def scratch_schema(dsn: str | None, keep: bool = False, log=print):
 
 
 def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool = False,
-        out=print, quiet: bool = True) -> dict:
+        out=print, quiet: bool = True, compare: bool = False) -> dict:
     """Play the scenario, answer Q1-Q6, export the graph and say what happened.
 
     Args:
@@ -280,6 +302,8 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
         use_jev: score each failure's candidates with the real Jev API when JEV_API_KEY is set.
         keep: keep the schema afterwards, to look at it.
         quiet: do not print the judging log lines.
+        compare: with a live Jev, also score every state again without the graph facts
+            (one more call each) and show both.
 
     Returns:
         {"decisions", "answers", "jev", "mermaid", "html"}
@@ -315,21 +339,28 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
             result = {"answers": {name: context.ask(conn, fid, now) for name, fid in key.items()},
                       "key": key}
             jrows = _jev_rows(conn)
+            if compare and client:
+                without_graph(client, jrows)
             result["jev"] = jev_summary(jrows)
             result["decisions"] = [{
                 "scenario": r["scenario"], "job": r["job"], "attempt": r["attempt"],
                 "error": r["decision"].error_code, "action": r["decision"].action,
                 "delay_s": r["decision"].delay_s, "reason": r["decision"].reason,
                 "incident": r["decision"].incident_id, "alert": r["decision"].alert,
-                "jev": jrows.get(r["decision"].failure_id, [])} for r in sc.decisions]
+                "jev": [{k: v for k, v in j.items() if k != "context"}
+                        for j in jrows.get(r["decision"].failure_id, [])]}
+                for r in sc.decisions]
             graph = export.collect(conn)
             result["mermaid"] = export.to_mermaid(graph)
             sections = [("Decisions (the rule decides; Jev scores in shadow)",
                          [["scenario", "job", "error", "decision", "jev scores"]] + [
                              [d["scenario"], d["job"], d["error"],
                               d["action"] + (f" {d['delay_s']}s" if d["delay_s"] else ""),
-                              ", ".join(f"{j['candidate']}: {j['score'] if j['score'] is not None else j['status']}"
-                                        for j in d["jev"]) or "-"]
+                              ", ".join(
+                                  f"{j['candidate']}: {j['score'] if j['score'] is not None else j['status']}"
+                                  + (f" (without graph {j['score_without_graph']})"
+                                     if j.get("score_without_graph") is not None else "")
+                                  for j in d["jev"]) or "-"]
                              for d in result["decisions"]]),
                         ("The six questions", [["question", "failure", "answer"]] + [
                             [f"Q{n}", f"#{key['q' + n]}", context.describe(f"q{n}", result["answers"][f"q{n}"], CODES[f"q{n}"])]
@@ -363,6 +394,8 @@ def _print(result: dict, live: bool, out) -> None:
         if d["jev"]:
             out("      jev (shadow): " + ", ".join(
                 f"{j['candidate']} = {j['score'] if j['score'] is not None else j['status']}"
+                + (f" (without graph facts: {j['score_without_graph']})"
+                   if j.get("score_without_graph") is not None else "")
                 for j in d["jev"]))
     out("")
     names = {"q1": "Q1 same-table conflicts (writer_c)", "q2": "Q2 upstream (consumer)",
@@ -376,5 +409,9 @@ def _print(result: dict, live: bool, out) -> None:
         out(f"Jev (live, shadow): {j['calls']} judgment(s), by status {j['by_status']}"
             + (f", scores {j['score_min']}..{j['score_max']} (mean {j['score_mean']})"
                if j["score_mean"] is not None else ""))
+        if j["compared"]:
+            out(f"Re-scored without the graph facts: {j['compared']} state(s), mean absolute "
+                f"change {j['mean_abs_change']} (one scenario, one run: not a measurement of "
+                f"whether the facts help).")
     else:
         out("No JEV_API_KEY in the environment: rule decisions only, no Jev scores.")

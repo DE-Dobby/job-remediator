@@ -60,6 +60,9 @@ def add_parser(sub) -> None:
                                                          "answers.json here")
     d.add_argument("--no-jev", action="store_true", help="do not call Jev even with a key set")
     d.add_argument("--keep", action="store_true", help="keep the scratch schema afterwards")
+    d.add_argument("--compare", action="store_true",
+                   help="with a Jev key, score every state a second time without the graph "
+                        "facts (doubles the calls)")
     d.add_argument("--verbose", action="store_true", help="print every judging log line")
 
 
@@ -81,7 +84,7 @@ def run(args, out=print) -> int:
 def _run(args, out) -> int:
     if args.graph_cmd == "demo":
         demo.run(args.dsn, args.out_dir, use_jev=not args.no_jev, keep=args.keep, out=out,
-                 quiet=not args.verbose)
+                 quiet=not args.verbose, compare=args.compare)
         return 0
     conn = ledger.connect()
     try:

@@ -117,3 +117,15 @@ def test_the_demo_with_a_fake_jev_stores_scores_and_leaks_neither_names_nor_a_ke
     by_job = {(d["job"], d["attempt"]): d["action"] for d in result["decisions"]}
     assert by_job[("writer_c", 1)] == "retry_after" and by_job[("consumer", 1)] == "escalate"
     assert os.environ["JEV_API_KEY"]
+
+
+def test_compare_scores_every_state_again_without_the_graph_facts(monkeypatch, capsys):
+    fake = FakeJev(lambda state: 0.7 if "graph" in state else 0.5)
+    monkeypatch.setattr(jev, "from_env", lambda: fake)
+    result = demo.run(DSN, compare=True, quiet=True)
+    n = result["jev"]["calls"]
+    assert len(fake.states) == 2 * n and result["jev"]["compared"] == n
+    assert sum("graph" in s for s in fake.states) == n
+    assert result["jev"]["mean_abs_change"] == 0.2
+    assert "without the graph facts" in capsys.readouterr().out
+    assert all("context" not in j for d in result["decisions"] for j in d["jev"])
