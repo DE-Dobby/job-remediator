@@ -41,8 +41,8 @@ import datetime
 import fnmatch
 from typing import Callable
 
-from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger, model,
-                        rules, shadow)
+from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger,
+                        llm_judge, model, rules, shadow)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
@@ -738,6 +738,7 @@ def _stored_decision(run: RunIdentity) -> Decision | None:
 
 
 def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
+          llm_client="env",
           signal: str | None = None) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
@@ -761,6 +762,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         log: where to write progress lines.
         jev_client: the Jev client for shadow scoring; 'env' builds one from JEV_API_KEY
             (none if it is not set), None turns scoring off.
+        llm_client: the same for a local language model (llm_judge); 'env' builds one when
+            REMEDIATOR_JUDGES has 'llm' and REMEDIATOR_LLM_MODEL names a model.
         record_only: store the decision with mode 'observe' and write no override, even
             for 'adjust'. See observe().
         signal: why the scheduler ended the attempt, when the job did not fail by
@@ -869,7 +872,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             stored = ledger.store_candidates(conn, fid, cands) if cands else []
             chosen = stored[0]["candidate_id"] if stored else None
             client = jev.from_env() if jev_client == "env" else jev_client
-            if client is not None and any(c["eligible"] for c in stored):
+            lclient = llm_judge.from_env() if llm_client == "env" else llm_client
+            if (client is not None or lclient is not None) and any(c["eligible"] for c in stored):
                 evidence = jt.ranges(ev, cls) if hasattr(jt, "ranges") else None
                 ladders = {c["candidate_key"]: candidates.ladder(c) for c in cands}
 
@@ -884,6 +888,13 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 suggestion = shadow.score(
                     conn, ledger, client, stored, context_for, policy, as_of, log,
                     prompt_version=jev.GRAPH_PROMPT_VERSION if gctx else jev.PROMPT_VERSION)
+                if lclient is not None:
+                    # A local model, same question, same state; its scores are stored apart
+                    # and never decide (the suggestion above stays Jev's)
+                    shadow.score(
+                        conn, ledger, lclient, stored, context_for, policy, as_of, log,
+                        prompt_version=lclient.prompt_version(bool(gctx)),
+                        judge=llm_judge.JUDGE, budget_s=lclient.time_budget_s)
             if config.MODEL == "shadow" and stored:
                 # The small classifier, in shadow: its score and the features it was given
                 # are stored, nothing reads them (model.py)
@@ -1126,4 +1137,4 @@ def observe(run: RunIdentity, log=print) -> None:
     Raises:
         NoRunIdentity: if the scheduler gave no run id.
     """
-    judge(run, log, jev_client=None, record_only=True)
+    judge(run, log, jev_client=None, llm_client=None, record_only=True)

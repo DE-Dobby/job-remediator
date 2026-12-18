@@ -37,7 +37,7 @@ def db(monkeypatch, evidence):
                   "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
                   "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
                   "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql",
-                  "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql",
+                  "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql", "15-ops-migrate-llm-judge.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()

@@ -510,3 +510,46 @@ def test_the_key_comes_from_the_environment_only(monkeypatch, tmp_path):
     client = jev.from_env()
     assert client is not None and client.model == config.JEV_MODEL
     assert "from-env" not in repr(vars(client).get("model", "")) + client.endpoint
+
+
+# ---------------------------------------------------------------- a second judge: a local model
+
+class FakeLlm(FakeJev):
+    model = "llama-fake"
+
+    def prompt_version(self, graph):
+        return "v1-logprob-graph" if graph else "v1-logprob"
+    time_budget_s = 5
+
+
+def test_a_local_model_is_stored_next_to_jev_and_decides_nothing(world):
+    declare(world, "orders", "yes")
+    _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"},
+                            jev=FakeJev(0.4), llm=FakeLlm(0.8))
+    led = world["ledger"]
+    assert d.action == "retry_after"
+    rows = sorted((j["candidate_id"], j["judge"], j["judge_version"], j["prompt_version"],
+                   j["status"], j["score"]) for j in led.judgments)
+    assert rows == [(1, "jev", "jev-fake", "v2", "ok", 0.4), (1, "llm", "llama-fake", "v1-logprob", "ok", 0.8),
+                    (2, "jev", "jev-fake", "v2", "ok", 0.4), (2, "llm", "llama-fake", "v1-logprob", "ok", 0.8)]
+    assert led.decisions[0]["suggestion_id"] is None
+
+
+def test_the_local_model_alone_scores_and_gets_the_same_state(world):
+    declare(world, "orders", "yes")
+    jev_fake, llm = FakeJev(0.4), FakeLlm(0.8)
+    world["play"]("orders", "r1", {1: "commit_conflict"}, jev=jev_fake, llm=llm)
+    assert llm.states == jev_fake.states
+    only = FakeLlm(0.1)
+    world["play"]("orders", "r2", {1: "commit_conflict"}, jev=None, llm=only)
+    assert only.states and {j["judge"] for j in world["ledger"].judgments[-2:]} == {"llm"}
+
+
+@pytest.mark.parametrize("answer,status", [
+    (RuntimeError("down"), "error"), (jev.Answer(jev.TIMEOUT, latency_ms=20000), "timeout"),
+    (jev.Answer(jev.MALFORMED), "malformed")])
+def test_a_failed_local_model_leaves_the_rules_answer(world, answer, status):
+    _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=None, llm=FakeLlm(answer))
+    assert (d.retry, d.action) == (True, "retry_after")
+    assert {(j["judge"], j["status"], j["score"]) for j in world["ledger"].judgments} == {
+        ("llm", status, None)}

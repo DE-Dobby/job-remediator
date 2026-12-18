@@ -107,6 +107,11 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_MODEL          the small classifier: off (default) | shadow
     REMEDIATOR_MODEL_DIR / _MIN_OUTCOMES   where its file is kept; data needed per type
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
+    REMEDIATOR_JUDGES         shadow judges, comma list from: jev, llm (default: jev)
+    REMEDIATOR_LLM_URL / _MODEL / _SCORE / _TIMEOUT_S / _SEED   the local language-model
+                              judge (docs/judges.md): an Ollama-style server (default
+                              http://127.0.0.1:11434), a model tag, 'logprob' (default) or
+                              'selfreport', a time limit per call, a fixed seed
     REMEDIATOR_JEV_EVAL       the Jev evaluation set (default: <repo>/private/jev_eval.json)
 
 The Jev API key is the one exception: it is read from the process environment only
@@ -286,6 +291,15 @@ MODEL_MIN_OUTCOMES = int(get("REMEDIATOR_MODEL_MIN_OUTCOMES", "30"))
 JEV_MODEL = get("REMEDIATOR_JEV_MODEL", "jev-1.13.0")
 JEV_ENDPOINT = get("REMEDIATOR_JEV_ENDPOINT", "https://api.typesafe.ai/v1/systemone")
 JEV_TIMEOUT_S = float(get("REMEDIATOR_JEV_TIMEOUT_S", "3"))
+# Shadow judges besides the rule: 'jev' (default) and/or 'llm' (a local model, off until a
+# model is named). The small classifier has its own switch, REMEDIATOR_MODEL.
+JUDGES = tuple(j.strip().lower() for j in (get("REMEDIATOR_JUDGES", "jev") or "").split(",")
+               if j.strip())
+LLM_URL = get("REMEDIATOR_LLM_URL", "http://127.0.0.1:11434")
+LLM_MODEL = get("REMEDIATOR_LLM_MODEL", "")
+LLM_SCORE = (get("REMEDIATOR_LLM_SCORE", "logprob") or "logprob").strip().lower()
+LLM_TIMEOUT_S = float(get("REMEDIATOR_LLM_TIMEOUT_S", "20"))
+LLM_SEED = int(get("REMEDIATOR_LLM_SEED", "7"))
 # Labeled pairs built from a ledger. Kept outside the repository (private/ is ignored).
 JEV_EVAL_FILE = ROOT / pathlib.Path(get("REMEDIATOR_JEV_EVAL") or "private/jev_eval.json")
 

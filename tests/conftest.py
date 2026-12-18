@@ -637,7 +637,7 @@ def world(monkeypatch, evidence, ruleset):
     state = {"ledger": fake, "log": []}
 
     def play(job, run_key, script, blocked=None, jev=None, failed_at=None, mutate=None,
-             signals=None, **identity):
+             signals=None, llm=None, **identity):
         """Run attempts as a scheduler adapter would until success or a stop.
 
         signals: attempt number -> the signal that attempt is judged with ('timeout'),
@@ -660,7 +660,7 @@ def world(monkeypatch, evidence, ruleset):
             core.record_attempt(run, settings, ok, log=state["log"].append)
             if ok:
                 return jt, submitted, None
-            decision = core.judge(run, log=state["log"].append, jev_client=jev,
+            decision = core.judge(run, log=state["log"].append, jev_client=jev, llm_client=llm,
                                   signal=(signals or {}).get(attempt))
             core.stop_unit(run, log=state["log"].append)
             if not decision.retry:
