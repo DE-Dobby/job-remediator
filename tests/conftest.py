@@ -104,6 +104,14 @@ def no_live_jev(monkeypatch):
                         lambda *a, **k: pytest.fail("a test tried to call Jev over the network"))
 
 
+@pytest.fixture(autouse=True)
+def rerun_unknown_allowed(monkeypatch):
+    """The flows here test the mechanics of a re-run, on jobs nobody declared. The shipped
+    default holds such a job (test_rerun_safety.py, test_safe_defaults.py), so these tests
+    opt in to the old behaviour."""
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "allow")
+
+
 def _ts(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
 

@@ -93,8 +93,10 @@ def signal_of(exception) -> str | None:
 class Remediate(RetryPolicy):
     """Runs synchronously in the worker process before the next state is decided.
 
-    If judging itself raises, Airflow logs it and falls back to the task's normal
-    retry behaviour, so a broken remediator never decides a job's fate.
+    If judging itself raises (or the failure cannot be queued), the attempt is held:
+    the task fails and no run is made that nobody chose. A broken remediator does not
+    decide a job's fate by letting Airflow re-run it. REMEDIATOR_RERUN_UNKNOWN=allow
+    restores the old fallback, Airflow's own retry settings.
     """
 
     def __init__(self, job: str, job_type: str = "spark", workflow_id: str | None = None,
@@ -131,14 +133,21 @@ class Remediate(RetryPolicy):
                                                  f"{queue_id}); it decides whether to re-run")
             d = core.judge(run, log=log.info, signal=signal)
         except Exception as exc:
-            # Not judged: Airflow applies the task's own retry settings. The attempt's
-            # job must still not be running when that retry starts.
+            # Not judged. The attempt's job must still not be running when any retry
+            # starts.
             why = self._stop(run, asked := [])
             # A cluster that could not be asked says nothing about the job. One that
             # failed by itself has ended, so Airflow's retry may start; one Airflow
             # gave up waiting for (a timeout) may still run, and is not re-run.
             if why and (asked or signal):
                 return RetryDecision.fail(reason=f"not judged, and {why}")
+            if not config.rerun_unknown_allowed():
+                log.warning("not judged, held for a human (REMEDIATOR_RERUN_UNKNOWN=%s): "
+                            "%s: %s", config.RERUN_UNKNOWN, type(exc).__name__, exc)
+                return RetryDecision.fail(
+                    reason=f"not judged ({type(exc).__name__}: {exc}); no re-run is made "
+                           f"for a failure nobody judged (REMEDIATOR_RERUN_UNKNOWN="
+                           f"{config.RERUN_UNKNOWN})")
             if isinstance(exc, SourceUnavailable):
                 log.warning("not judged, the task's own retry settings apply: the "
                             "attempt's evidence could not be read (%s)", exc)

@@ -28,8 +28,9 @@ the timeout per request. What happens then depends on who asked:
   for, or its record, its pods or its driver log cannot be read (no answer in time, a
   refused request, no client), `judge` raises `SourceUnavailable`: no failure is
   stored and no decision is made, because "no answer" is neither "no such job" nor "no
-  executor was killed". The Airflow adapter logs it and the task falls back to
-  Airflow's own retry settings (`retries`, `retry_delay`). The one exception is a task
+  executor was killed". The Airflow adapter logs it and, by default, fails the task (held);
+  with `REMEDIATOR_RERUN_UNKNOWN=allow` it falls back to Airflow's own retry settings
+  (`retries`, `retry_delay`). The one exception is a task
   that ran past its `execution_timeout`: its job may still be running and nobody could
   look, so it is failed instead of re-run next to it. A driver pod that is gone or
   never started is an answer (an empty log), not an error; so is a History Server that

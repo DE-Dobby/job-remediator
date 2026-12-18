@@ -8,7 +8,35 @@ job's declared outputs (`config/job_outputs.yaml`, loaded with `make outputs`) a
 |---|---|
 | `yes` on every output | the re-run, as before |
 | `no` on any output | `escalate`, unless the attempt cannot have written anything |
-| `unknown`, or the job is not listed | `REMEDIATOR_RERUN_UNKNOWN`: `allow` (default) re-runs as before; any other value treats it like `no` |
+| `unknown`, or the job is not listed | `REMEDIATOR_RERUN_UNKNOWN`: `escalate` (default, also written `hold`) treats it like `no`; `allow` re-runs as before |
+
+## The default is to hold
+
+A re-run nobody declared safe is not made. Since this default, a job with no declared
+outputs is escalated after a failure that may have left a write, like a job declared
+`no`; the decision says `re-run refused: this job's outputs are not declared re-run
+safe`. The same hold applies, with the same setting, whenever it is not known that a
+re-run is safe:
+
+| Case | What happens by default | With `REMEDIATOR_RERUN_UNKNOWN=allow` |
+|---|---|---|
+| the job has no declared outputs | escalated | re-run |
+| the declaration cannot be read (ledger error) | read as `unknown`: escalated | re-run |
+| the judgment raises (`core.judge`, `RemediateTask` or `Remediate`) | the task fails; Airflow's own retry does not start | Airflow's own retry settings apply |
+| the failure cannot be queued for the side judge (async mode) | the task fails; no run is made | Airflow's own retry settings apply |
+| a declared output is `rerun_safe: no` | escalated | escalated: the setting never loosens a declared `no` |
+
+In every case an attempt that cannot have written anything (the driver never started,
+the submit was refused) is still re-run, and a job declared `yes` on every output is
+re-run as before. A task that is only observed (`REMEDIATOR_POLICY=observe`) is never
+held by this: observing does not change what Airflow does. A failure that no rule knows
+(`unknown`) is stored and the task keeps its own retries, as before.
+
+To go back to the old behaviour for everything that is not declared, set
+`REMEDIATOR_RERUN_UNKNOWN=allow` in the environment or `.env`. Prefer declaring the
+jobs that are safe (`config/job_outputs.yaml`, `make outputs`): that holds only the
+ones that are not. The Airflow reproduction stack (`infra/airflow/env.sh`) sets `allow`
+for itself, because its jobs write nothing and are not declared.
 
 ## When an attempt cannot have written
 
@@ -239,8 +267,8 @@ had committed. The check inside a whole judgment on the cluster is the Airflow r
 ## Limits
 
 - Every re-run is of the whole job. The rules refuse it only for a job somebody declared
-  `rerun_safe: "no"`; a job that is not listed is re-run as before unless
-  `REMEDIATOR_RERUN_UNKNOWN=escalate`. The declaration is written by hand and nothing
+  `rerun_safe: "no"` or did not declare anything: a job that is not listed is held
+  unless `REMEDIATOR_RERUN_UNKNOWN=allow`. The declaration is written by hand and nothing
   checks it against what the job does.
 - Only a write through Spark's own writers is seen. A job that writes any other way has
   to be declared `write_evidence: "off"` ([above](#a-job-that-writes-outside-spark));
@@ -272,7 +300,7 @@ had committed. The check inside a whole judgment on the cluster is the Airflow r
   YARN, where attempts share an application id, an earlier attempt's snapshot counts as
   this attempt's. A table branch is not told from `main`.
 - A job with no outputs cannot be declared safe (safe means every listed output says
-  `yes`). Under `REMEDIATOR_RERUN_UNKNOWN=escalate` it is now re-run when the attempt
+  `yes`). Under the default `REMEDIATOR_RERUN_UNKNOWN=escalate` it is re-run when the attempt
   shows no write, and escalated otherwise: the seven reproduction jobs end in Spark's
   `noop` sink, which is a write in the plan. `REMEDIATOR_NO_WRITE_ERRORS` is one list
   for all jobs.

@@ -130,10 +130,20 @@ class RemediateTask(RetryPolicy):
         self.task_id = task_id
 
     def evaluate(self, exception, try_number, max_tries, context=None):
-        """Judge the failure. Anything that goes wrong leaves the task to Airflow."""
+        """Judge the failure. Anything that goes wrong holds the attempt: the task fails
+        and no run is made that nobody chose. With REMEDIATOR_RERUN_UNKNOWN=allow it is
+        left to Airflow's own retry settings instead, and so is a task that is only
+        observed: observing never changes what Airflow does."""
         try:
             return self._evaluate(exception, try_number, context)
-        except Exception:                      # noqa: BLE001
+        except Exception as exc:               # noqa: BLE001
+            if self.mode == ACT and not config.rerun_unknown_allowed():
+                log.exception("remediator: not judged; held for a human "
+                              "(REMEDIATOR_RERUN_UNKNOWN=%s)", config.RERUN_UNKNOWN)
+                return RetryDecision.fail(
+                    reason=f"not judged ({type(exc).__name__}: {exc}); no re-run is made "
+                           f"for a failure nobody judged (REMEDIATOR_RERUN_UNKNOWN="
+                           f"{config.RERUN_UNKNOWN})")
             log.exception("remediator: not judged; the task's own retry settings apply")
             return RetryDecision.default()
 

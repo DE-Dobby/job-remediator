@@ -150,7 +150,7 @@ step back has completed.
 A step back is not tried
 
 - for a job that may not be re-run: its outputs are declared `rerun_safe: no`, or are
-  not declared and `REMEDIATOR_RERUN_UNKNOWN` is not `allow`
+  not declared and `REMEDIATOR_RERUN_UNKNOWN` is not `allow` (it is not, by default)
   ([re-run safety](rerun-safety.md)). The attempt could fail, and the run would stop;
 - when the original value is not known (overrides kept before migration 10), or the rule
   that set the value is gone;

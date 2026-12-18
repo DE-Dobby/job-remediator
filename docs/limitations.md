@@ -108,7 +108,7 @@ The rest is here.
     the run's attempts. Folding the value into the job and running
     `remediator overrides clear` ends that.
   - A job that may not be re-run (outputs declared unsafe, or undeclared with
-    `REMEDIATOR_RERUN_UNKNOWN` other than `allow`) is never re-tested: its overrides stay
+    `REMEDIATOR_RERUN_UNKNOWN` not set to `allow`, the default) is never re-tested: its overrides stay
     until someone clears them. So do overrides kept before migration 10, whose original
     value is not recorded; `remediator overrides list` shows them with original `-`.
   - A step back that fails for an unrelated reason (a throttled request, say) still

@@ -325,13 +325,29 @@ def test_a_failure_that_reaches_the_log_a_moment_later_is_waited_for(recorded, l
 
 
 @pytest.mark.parametrize("mode", ["observe", "act"])
-def test_a_judgment_that_fails_leaves_the_task_to_airflow(recorded, logdir, monkeypatch, mode):
+def test_a_judgment_that_fails_leaves_the_task_to_airflow_when_re_runs_are_allowed(
+        recorded, logdir, monkeypatch, mode):
     logdir("permission_denied")
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "allow")
 
     def down(run, **kw):
         raise ConnectionError("ledger down")
     monkeypatch.setattr(core, "judge", down)
     assert _evaluate(mode).action == RetryAction.DEFAULT
+
+
+def test_a_judgment_that_fails_holds_an_acting_task_and_leaves_an_observed_one(
+        recorded, logdir, monkeypatch):
+    """By default no re-run is made for a failure nobody judged; observing changes nothing."""
+    logdir("permission_denied")
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
+
+    def down(run, **kw):
+        raise ConnectionError("ledger down")
+    monkeypatch.setattr(core, "judge", down)
+    out = _evaluate("act")
+    assert out.action == RetryAction.FAIL and "ledger down" in out.reason
+    assert _evaluate("observe").action == RetryAction.DEFAULT
 
 
 @pytest.mark.parametrize("mode", ["observe", "act"])

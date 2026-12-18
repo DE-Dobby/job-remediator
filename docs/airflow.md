@@ -97,7 +97,8 @@ Spark, `REMEDIATOR_SPARK_COLLECTOR=airflow_api` says the same) with
   auth on `/api/v2`. A read-only account is enough.
 - A missing log (404) is "no such attempt", not an error; a timeout
   (`REMEDIATOR_AIRFLOW_API_TIMEOUT_S`, default 10) or a refusal ends the judgment with
-  an error and the scheduler's own retry settings apply.
+  an error. The task is then held, or with `REMEDIATOR_RERUN_UNKNOWN=allow` the
+  scheduler's own retry settings apply ([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)).
 
 Checked by hand against a local Airflow 3.3.2; the tests use a fake server.
 
@@ -209,10 +210,15 @@ Airflow decides the task's next state:
 | `observe` | the failure and the decision the rules would have made are stored (`decision.mode = 'observe'`, as [`observe`](#recording-only) stores them); Airflow's own retry settings decide |
 | `act` | the decision is followed: `escalate` fails the task without its remaining retries, `retry_after` replaces the task's `retry_delay` for that retry, `retry` re-runs it. A failure no rule knows (`unknown`) is stored and the task keeps its own retries |
 
-A task that cannot be judged keeps Airflow's own retry behaviour in either mode: no run
+A task that cannot be judged keeps Airflow's own retry behaviour in `observe` mode, and in
+`act` mode too when there is nothing to judge: no run
 id, no failure in the task log within `REMEDIATOR_POLICY_LOG_WAIT_S` (default 5), a
 ledger that does not answer within `REMEDIATOR_DB_CONNECT_TIMEOUT_S` (default 10), or
-any error in the policy. The policy itself never raises, so a DAG always loads. The
+any error in the policy. The policy itself never raises, so a DAG always loads. An error
+while judging in `act` mode is the exception to "keeps Airflow's own retry": by default
+the task fails, since no run should be made that nobody judged;
+`REMEDIATOR_RERUN_UNKNOWN=allow` restores the fallback
+([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)). The
 task log is read from Airflow's own `[logging] base_log_folder` unless
 `REMEDIATOR_AIRFLOW_LOG_DIR` or the REST API source is set.
 
@@ -304,9 +310,9 @@ can be asked to re-run. `--observe` needs neither.
 | worker slot during judgment | held | released at once |
 | who re-runs | Airflow's own retry (`retries`, `retry_delay`) | the side judge, by clearing the task; `REMEDIATOR_MAX_TRIES` is the cap and `retries` is not used |
 | between failure and re-run | the task is `up_for_retry` | the task and the DAG run are `failed` until cleared: failure callbacks and alerts fire for every failure, including ones that are re-run, and with `max_active_runs` the next run may start first |
-| when the remediator is down | the task's own retry settings | the same if the failure cannot be queued; a queued one waits for the side judge |
+| when the remediator is down | the task fails (held); `REMEDIATOR_RERUN_UNKNOWN=allow`: the task's own retry settings | the same if the failure cannot be queued; a queued one waits for the side judge |
 | a hung job | stopped right after it is read | keeps running until the side judge reads and stops it |
-| a cluster that does not answer | not judged, Airflow's own retry | judged later, when it answers |
+| a cluster that does not answer | not judged: held, or with `allow` Airflow's own retry | judged later, when it answers |
 
 The cluster policy (`RemediateTask`) judges in the task in either mode.
 

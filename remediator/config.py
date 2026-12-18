@@ -59,9 +59,13 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_HANG_IDLE_S    a job that ran past its deadline is hung, not slow, when no
                               task finished for this long
     REMEDIATOR_RERUN_UNKNOWN  what a rule does with a re-run of a job whose outputs are
-                              not declared (re-run safety 'unknown'): 'allow' (default)
-                              re-runs it, 'escalate' leaves it for a human like a job
-                              declared rerun_safe=no
+                              not declared (re-run safety 'unknown'): 'escalate'
+                              (default; 'hold' means the same) leaves it for a human
+                              like a job declared rerun_safe=no, 'allow' re-runs it.
+                              The same hold applies when the declaration cannot be
+                              read, when judging fails, and when the failure cannot be
+                              queued for the side judge: no run is made that nobody
+                              chose
     REMEDIATOR_NO_WRITE_ERRORS    error types, comma separated, that the owner states end
                               an attempt before anything is written; such a failure is
                               re-run even when the outputs are not re-run safe
@@ -192,10 +196,17 @@ MAX_RECURRENCES = int(get("REMEDIATOR_MAX_RECURRENCES", "3"))
 # A job the scheduler gave up waiting for: this long without a finished task is a stage
 # that does not move; less is a job that is slow. A placeholder, not a measured value.
 HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
-# Re-run safety on the rule path (docs/ontology.md, 2.3). 'allow' keeps a job nobody
-# declared running as before; only the exact word 'allow' allows, so a typo is the safe
-# side. Nothing is assumed write-free by its error type unless the owner lists it.
-RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "allow") or "allow").strip().lower()
+# Re-run safety on the rule path (docs/ontology.md, 2.3). A job nobody declared re-run
+# safe is held for a human by default; only the exact word 'allow' re-runs it (the old
+# default), so a typo is the safe side. Nothing is assumed write-free by its error type
+# unless the owner lists it.
+RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "escalate") or "escalate").strip().lower()
+
+
+def rerun_unknown_allowed() -> bool:
+    """True when the owner opted in to re-running jobs whose re-run safety is not known:
+    undeclared outputs, a declaration that cannot be read, a judgment that failed."""
+    return RERUN_UNKNOWN == "allow"
 NO_WRITE_ERRORS = tuple(c.strip() for c in (get("REMEDIATOR_NO_WRITE_ERRORS", "") or "").split(",")
                         if c.strip())
 

@@ -280,7 +280,7 @@ def _may_fail_once(conn, ids, log) -> bool:
     """
     safety = (_rerun_safety(conn, ids.job_id, ledger.now(conn), log) or {}).get(
         "rerun_safe", shadow.UNKNOWN)
-    return safety == "yes" or (safety != "no" and config.RERUN_UNKNOWN == "allow")
+    return safety == "yes" or (safety != "no" and config.rerun_unknown_allowed())
 
 
 def _stepdown(conn, ids, run: RunIdentity, rows: list[dict], log) -> dict | None:
@@ -488,8 +488,9 @@ def rerun_gate(safety: str, action: str, cls: dict, no_write: str | None,
 
         yes      re-run
         no       do not re-run, unless this attempt cannot have written anything
-        unknown  (an undeclared job included) REMEDIATOR_RERUN_UNKNOWN: 'allow' re-runs
-                 as before, anything else is treated like 'no'
+        unknown  (an undeclared job included, and a declaration that could not be read)
+                 REMEDIATOR_RERUN_UNKNOWN: anything but 'allow', the default 'escalate'
+                 included, is treated like 'no'; 'allow' re-runs
 
     "Cannot have written anything" is the job type's reading of the attempt (the driver
     pod never started, the task body never ran, the job failed before its write stage),

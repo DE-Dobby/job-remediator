@@ -156,22 +156,42 @@ def test_the_async_policy_queues_the_failure_and_fails_at_once(monkeypatch):
     assert len(queued) == 2
 
 
-def test_a_failure_that_cannot_be_queued_is_left_to_airflow(monkeypatch):
-    pytest.importorskip("airflow.sdk")
+def _queue_down(monkeypatch):
     import types
-
-    from remediator.adapters import airflow as adapter
 
     def down(run, signal):
         raise RuntimeError("ledger down")
     monkeypatch.setattr(sidejudge, "enqueue", down)
     monkeypatch.setattr(core, "stop_unit", lambda run, log: None)
-    ctx = {"run_id": "r1", "ti": types.SimpleNamespace(try_number=1, dag_id="d", task_id="t",
-                                                         map_index=-1)}
-    with pytest.raises(RuntimeError, match="ledger down"):
-        adapter.Remediate("orders", mode="async").evaluate(RuntimeError("x"), 1, 3, ctx)
+    return {"run_id": "r1", "ti": types.SimpleNamespace(try_number=1, dag_id="d", task_id="t",
+                                                          map_index=-1)}
+
+
+def test_a_failure_that_cannot_be_queued_is_held_by_default(monkeypatch):
+    """No judgment, no re-run: the task fails instead of Airflow's own retry starting."""
+    pytest.importorskip("airflow.sdk")
+    from airflow.sdk import RetryAction
+
+    from remediator.adapters import airflow as adapter
+
+    monkeypatch.setattr(adapter.config, "RERUN_UNKNOWN", "escalate")
+    ctx = _queue_down(monkeypatch)
+    out = adapter.Remediate("orders", mode="async").evaluate(RuntimeError("x"), 1, 3, ctx)
+    assert out.action == RetryAction.FAIL and "ledger down" in out.reason
     with pytest.raises(ValueError):
         adapter.Remediate("orders", mode="later")
+
+
+def test_a_failure_that_cannot_be_queued_is_left_to_airflow_when_re_runs_are_allowed(
+        monkeypatch):
+    pytest.importorskip("airflow.sdk")
+
+    from remediator.adapters import airflow as adapter
+
+    monkeypatch.setattr(adapter.config, "RERUN_UNKNOWN", "allow")
+    ctx = _queue_down(monkeypatch)
+    with pytest.raises(RuntimeError, match="ledger down"):
+        adapter.Remediate("orders", mode="async").evaluate(RuntimeError("x"), 1, 3, ctx)
 
 
 # ---------------------------------------------------------------- against a Postgres

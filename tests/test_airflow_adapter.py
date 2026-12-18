@@ -126,8 +126,9 @@ def test_no_rerun_next_to_a_job_that_could_not_be_stopped(monkeypatch):
 
 
 def test_a_judgment_that_fails_still_stops_the_job(monkeypatch):
-    """Airflow falls back to the task's own retries when the policy raises; that retry
+    """With re-runs allowed, Airflow falls back to the task's own retries when the policy raises; that retry
     must not start next to the hung job either."""
+    monkeypatch.setattr(adapter.config, "RERUN_UNKNOWN", "allow")
     policy, calls = _policy(monkeypatch, ConnectionError("ledger down"), True)
     with pytest.raises(ConnectionError):
         policy.evaluate(AirflowTaskTimeout(), 1, 2, {"run_id": "r1"})
@@ -137,9 +138,21 @@ def test_a_judgment_that_fails_still_stops_the_job(monkeypatch):
     assert out.action == RetryAction.FAIL and out.reason.startswith("not judged, and ")
 
 
+def test_a_judgment_that_fails_is_held_by_default(monkeypatch):
+    """Nothing was judged: the task fails, so no run is made that nobody chose."""
+    monkeypatch.setattr(adapter.config, "RERUN_UNKNOWN", "escalate")
+    for judge in (ConnectionError("ledger down"), SourceUnavailable("log of pod: 403")):
+        policy, calls = _policy(monkeypatch, judge, False)
+        out = policy.evaluate(RuntimeError("driver failed"), 1, 3, {"run_id": "r1"})
+        assert out.action == RetryAction.FAIL
+        assert str(judge) in out.reason and "no re-run is made" in out.reason
+        assert calls == [("judge", None), ("stop",)]            # the job is still stopped
+
+
 def test_a_cluster_that_does_not_answer_leaves_the_task_to_airflows_own_retry(monkeypatch):
-    """Nothing was judged, so nothing is decided: the policy raises and Airflow applies
-    the task's retries. The job failed by itself, so it has ended."""
+    """With re-runs allowed, nothing was judged, so nothing is decided: the policy raises
+    and Airflow applies the task's retries. The job failed by itself, so it has ended."""
+    monkeypatch.setattr(adapter.config, "RERUN_UNKNOWN", "allow")
     down = SourceUnavailable("SparkApplications in spark: GET ...: no answer")
     policy, calls = _policy(monkeypatch, down, down)
     with pytest.raises(SourceUnavailable):

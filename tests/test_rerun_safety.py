@@ -52,7 +52,12 @@ def test_an_unsafe_job_is_not_rerun_and_the_reason_says_why():
     assert "the rule's action was retry_after" in why
 
 
-def test_an_undeclared_job_is_rerun_by_default():
+def test_an_undeclared_job_is_held_by_default(monkeypatch):
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")       # the shipped default
+    assert rerun_gate("unknown", "adjust", CONFLICT, None)[1] == "not_declared_safe"
+
+
+def test_an_undeclared_job_is_rerun_when_the_owner_allows_it():
     assert rerun_gate("unknown", "adjust", CONFLICT, None) == (None, None, None)
 
 
@@ -193,7 +198,7 @@ def test_a_job_declared_safe_is_rerun(world):
         "retry", "retrying as-is", "yes", None)
 
 
-def test_an_undeclared_job_is_rerun_as_before_and_the_decision_says_unknown(world):
+def test_an_undeclared_job_is_rerun_when_allowed_and_the_decision_says_unknown(world):
     _, submitted, d = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
     assert d is None and len(submitted) == 2
     first = world["ledger"].decisions[0]

@@ -5,6 +5,10 @@ set -a
 . "$ROOT/.env"
 set +a
 
+# The reproduction jobs write nothing and are not declared (config/job_outputs.yaml), so
+# this stack opts in to re-running them. The default for anything else is to hold.
+export REMEDIATOR_RERUN_UNKNOWN="${REMEDIATOR_RERUN_UNKNOWN:-allow}"
+
 export AIRFLOW_HOME="$ROOT/.airflow"
 export AIRFLOW__CORE__DAGS_FOLDER="$ROOT/dags"
 # LocalExecutor runs tasks inside the scheduler process. SequentialExecutor was removed in 3.0.

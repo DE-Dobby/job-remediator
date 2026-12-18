@@ -163,7 +163,10 @@ How to enable it elsewhere, what each mode changes and what it cannot do:
   [`infra/sql/02-ops-seed.sql`](infra/sql/02-ops-seed.sql). Change steps, delays or
   actions with an `UPDATE`.
 - **Declared outputs**: [`config/job_outputs.yaml`](config/job_outputs.yaml) says which
-  tables a job writes and whether a re-run is safe; load it with `make outputs`.
+  tables a job writes and whether a re-run is safe; load it with `make outputs`. A job
+  that is not declared re-run safe is **held for a human, not re-run**; the same goes
+  when judging fails. `REMEDIATOR_RERUN_UNKNOWN=allow` opts back in
+  ([docs/rerun-safety.md](docs/rerun-safety.md#the-default-is-to-hold)).
 
 ## Roadmap
 
