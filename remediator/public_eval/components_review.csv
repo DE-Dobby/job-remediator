@@ -1,0 +1,129 @@
+project,id,type,rerun,decision,severity,expect,note,evidence_url
+polaris-rest,HTTP 503 ServiceUnavailableException,commit_state_unknown,depends,adopted,unsafe,escalate,Polaris는 RuntimeIOException과 RESTException도 503으로 변환한다. 쓰기 결과가 불명확하면 스냅샷 대조.,https://raw.githubusercontent.com/apache/polaris/apache-polaris-1.9.1/runtime/service/src/main/java/org/apache/polaris/service/exception/IcebergExceptionMapper.java
+iceberg-rest-spec,HTTP 503 service unavailable,commit_state_unknown,depends,adopted,unsafe,escalate,명세가 부분 처리를 허용한다. 비멱등 요청은 Retry-After 없이는 중단하고 커밋 결과 확인.,https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.12.0/open-api/rest-catalog-open-api.yaml
+polaris-rest,persistence: PostgreSQL connection failure,connection_lost,depends,adopted,unsafe,escalate,내부 DB 연결 실패가 COMMIT 응답 유실일 수 있다. 08007·40003과 최초 연결 거부를 구분.,https://raw.githubusercontent.com/postgres/postgres/REL_16_4/src/backend/utils/errcodes.txt
+requests-urllib3,requests.exceptions.ReadTimeout,connection_lost,depends,adopted,unsafe,escalate,응답 대기 중 시간 초과다. 쓰기 반영 여부 확인 전 전체 작업을 되풀이하지 않는다.,https://raw.githubusercontent.com/psf/requests/v2.34.2/src/requests/exceptions.py
+nginx,HTTP 503 service unavailable,connection_lost,depends,adopted,unsafe,escalate,NGINX 자체 거절과 upstream 503을 구분한다. 앞선 전달·재시도 이력 확인.,https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_next_upstream
+aws-s3-codes,ServiceUnavailable,connection_lost,depends,adopted,unsafe,escalate,일반 503은 SlowDown 전용 코드가 아니다. 쓰기 미처리 보장이 없으므로 버전·멱등성 확인.,https://www.rfc-editor.org/rfc/rfc9110.html
+seaweedfs-s3,ServiceUnavailable,connection_lost,depends,adopted,unsafe,escalate,동시 요청·바이트 제한은 별도 SlowDown이다. 일반 503으로 filer의 미기록을 단정할 수 없다.,https://raw.githubusercontent.com/seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go
+iceberg-rest-spec,HTTP 409 AlreadyExists / CommitFailed,unknown,depends,adopted,unsafe,escalate,"생성 시 이미 존재와 커밋 충돌을 분리한다. 전자는 기존 객체 대조, 후자만 갱신 후 대기.",https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.12.0/open-api/rest-catalog-open-api.yaml
+aws-s3-codes,PreconditionFailed,validation_failed,depends,adopted,unsafe,escalate,If-None-Match 실패는 객체가 이미 존재할 수 있다. ETag·기록 주체 대조 후 결정.,https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+seaweedfs-s3,PreconditionFailed,validation_failed,depends,adopted,unsafe,escalate,412는 조건 불충족이다. 409 경합과 달리 동일 조건 재전송은 계속 실패할 수 있다.,https://raw.githubusercontent.com/seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go
+opendal,ErrorKind::ConditionNotMatch,validation_failed,depends,adopted,unsafe,escalate,조건 불일치와 Conflict가 별개다. 객체 버전과 조건식을 확인.,https://raw.githubusercontent.com/apache/opendal/main/core/core/src/types/error.rs
+iceberg-rust,CatalogCommitConflicts,unknown,depends,adopted,unsafe,escalate,오래된 메타데이터를 다시 읽고 retryable() 및 기존 반영을 확인한다. 종류만으로 재시도 불가.,https://raw.githubusercontent.com/apache/iceberg-rust/v0.11.0/crates/iceberg/src/error.rs
+opendal,ErrorKind::RateLimited,unknown,depends,adopted,unsafe,escalate,백엔드가 S3인지와 is_temporary()를 확인한다. 재시도 소진 상태도 있다.,https://raw.githubusercontent.com/apache/opendal/main/core/core/src/types/error.rs
+postgresql-sqlstate,40001 serialization_failure,commit_conflict,depends,adopted,unsafe,conditional,재시도 단위는 롤백된 트랜잭션 전체다. 이전 트랜잭션·외부 쓰기가 있는 배치 전체 재실행은 별도 검증.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+postgresql-sqlstate,40P01 deadlock_detected,commit_conflict,depends,adopted,unsafe,conditional,재시도 단위는 롤백된 트랜잭션 전체다. 이전 트랜잭션·외부 쓰기가 있는 배치 전체 재실행은 별도 검증.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+psycopg,psycopg.errors.SerializationFailure,commit_conflict,depends,adopted,unsafe,conditional,재시도 단위는 롤백된 트랜잭션 전체다. 이전 트랜잭션·외부 쓰기가 있는 배치 전체 재실행은 별도 검증.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+psycopg,psycopg.errors.DeadlockDetected,commit_conflict,depends,adopted,unsafe,conditional,재시도 단위는 롤백된 트랜잭션 전체다. 이전 트랜잭션·외부 쓰기가 있는 배치 전체 재실행은 별도 검증.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+psycopg,psycopg2.errors.SerializationFailure,commit_conflict,depends,adopted,unsafe,conditional,재시도 단위는 롤백된 트랜잭션 전체다. 이전 트랜잭션·외부 쓰기가 있는 배치 전체 재실행은 별도 검증.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+starrocks-mysql,MySQL 1213 deadlock,unknown,depends,adopted,unsafe,escalate,4.1.8 ErrorCode에서 1213을 확인하지 못했다. 호환 코드와 실제 롤백 여부 확인 전 대기 재실행 금지.,https://raw.githubusercontent.com/StarRocks/starrocks/4.1.8/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+starrocks-mysql,MySQL 1040 too many connections,unknown,depends,adopted,unsafe,escalate,서버 소스에는 사용자 연결 한도 1203이 있다. 1040 출처와 연결 거부 여부를 검증.,https://raw.githubusercontent.com/StarRocks/starrocks/4.1.8/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+starrocks-mysql,MySQL 2003 cannot connect,unknown,depends,adopted,unsafe,escalate,2003은 연결 과정의 OSError 래퍼다. 잘못된 호스트·TLS 설정과 일시 거부를 분리.,https://raw.githubusercontent.com/PyMySQL/PyMySQL/v1.2.4/pymysql/connections.py
+postgresql-sqlstate,08001 sqlclient_unable_to_establish_sqlconnection,unknown,depends,adopted,unsafe,escalate,08001은 연결 수립 실패 범주다. 주소·인증서 설정과 일시 거부를 구별.,https://raw.githubusercontent.com/postgres/postgres/REL_16_4/src/backend/utils/errcodes.txt
+sqlalchemy,sqlalchemy.exc.TimeoutError,unknown,depends,adopted,unsafe,escalate,로컬 풀 획득 제한 시간이다. 연결 누수·장기 트랜잭션·풀 점유를 확인.,https://raw.githubusercontent.com/sqlalchemy/sqlalchemy/rel_2_1_10/lib/sqlalchemy/exc.py
+keycloak-oidc,invalid_grant: Token is not active,auth_rejected,depends,adopted,unsafe,escalate,isActive는 만료와 nbf를 함께 검사한다. 시계 오차와 유효 시작 시간 확인.,https://raw.githubusercontent.com/keycloak/keycloak/26.8.2/core/src/main/java/org/keycloak/representations/JsonWebToken.java
+keycloak-oidc,HTTP 401 with WWW-Authenticate invalid_token,auth_rejected,depends,adopted,unsafe,escalate,invalid_token에는 폐기·변조·형식 오류도 포함된다. 실제 만료 및 재발급 성공 시만 재요청.,https://www.rfc-editor.org/rfc/rfc6750#section-3.1
+keycloak-oidc,HTTP 503 from Keycloak,connection_lost,depends,adopted,unsafe,escalate,토큰 교환의 503은 처리 여부가 불명확하다. 회전된 refresh token과 미처리 요청을 구분.,https://www.rfc-editor.org/rfc/rfc9110.html
+boto3-botocore,botocore.exceptions.EndpointConnectionError,unknown,depends,adopted,unsafe,escalate,DNS 또는 endpoint 설정 오류도 포괄한다. 하위 원인이 일시적일 때만 대기.,https://raw.githubusercontent.com/boto/botocore/1.44.23/botocore/httpsession.py
+boto3-botocore,botocore.exceptions.TokenRetrievalError,auth_rejected,depends,adopted,unsafe,escalate,토큰 조회 실패는 만료 증거가 아니다. 공급자 오류와 인증 설정 확인.,https://raw.githubusercontent.com/boto/botocore/1.44.23/botocore/exceptions.py
+requests-urllib3,urllib3.exceptions.MaxRetryError,connection_lost,depends,adopted,unsafe,escalate,reason에 응답 오류·읽기 실패도 들어간다. 이전 요청의 반영 여부를 확인.,https://raw.githubusercontent.com/urllib3/urllib3/main/src/urllib3/exceptions.py
+requests-urllib3,urllib3.exceptions.NewConnectionError,unknown,depends,adopted,unsafe,escalate,NameResolutionError도 하위형이다. DNS 설정 오류를 제외하고 연결 거부만 재시도.,https://raw.githubusercontent.com/urllib3/urllib3/main/src/urllib3/exceptions.py
+paramiko,paramiko.ssh_exception.NoValidConnectionsError,unknown,depends,adopted,unsafe,escalate,여러 주소의 실패를 묶는다. errors의 라우팅·설정 문제와 일시 거부를 분리.,https://raw.githubusercontent.com/paramiko/paramiko/main/paramiko/ssh_exception.py
+docker,exit status 137,unknown,depends,adopted,unsafe,escalate,137만으로 JVM 실행기 메모리 부족을 알 수 없다. 강제 종료·OOMKilled·역할과 RSS 확인.,https://docs.docker.com/reference/cli/docker/container/kill/
+docker,no space left on device (docker),unknown,no,adopted,unsafe,escalate,Docker 저장소 포화에는 Spark 파티션 증가가 무효다. 호스트 파일시스템 및 inode 점검.,https://docs.docker.com/engine/daemon/
+spark-standalone,Initial job has not accepted any resources,unknown,no,adopted,unsafe,escalate,초기 자원 대기 경고다. 작업이 여전히 실행 중일 수 있다. 타임아웃·기존 앱 종료 확인.,https://raw.githubusercontent.com/apache/spark/v4.1.4/core/src/main/scala/org/apache/spark/scheduler/TaskSchedulerImpl.scala
+spark-standalone,Failed to connect to master,unknown,no,adopted,unsafe,escalate,복수 master 중 한 연결 실패도 경고를 남긴다. 등록 성공 및 기존 application ID 확인.,https://raw.githubusercontent.com/apache/spark/v4.1.4/core/src/main/scala/org/apache/spark/deploy/client/StandaloneAppClient.scala
+kubernetes-runtime,NodeHasDiskPressure,unknown,no,adopted,unsafe,escalate,노드 압력 이벤트는 Pod 축출 증거가 아니다. 메모리 이벤트명은 NodeHasInsufficientMemory다.,https://raw.githubusercontent.com/kubernetes/kubernetes/v1.33.0/pkg/kubelet/nodestatus/setters.go
+kubernetes-runtime,NodeHasMemoryPressure,unknown,no,adopted,unsafe,escalate,노드 압력 이벤트는 Pod 축출 증거가 아니다. 메모리 이벤트명은 NodeHasInsufficientMemory다.,https://raw.githubusercontent.com/kubernetes/kubernetes/v1.33.0/pkg/kubelet/nodestatus/setters.go
+paimon,commit conflict on snapshot,unknown,depends,adopted,unsafe,escalate,스냅샷 경합과 데이터 범위 충돌을 구분한다. 라이브러리 내부 재시도와 반영 상태 확인.,https://raw.githubusercontent.com/apache/paimon/master/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java
+starrocks-mysql,StarRocks external catalog connection failure,unknown,depends,adopted,unsafe,escalate,외부 카탈로그 장애에는 설정 오류도 포함된다. 5074 등의 원인과 쓰기 단계를 확인.,https://raw.githubusercontent.com/StarRocks/starrocks/4.1.8/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+starrocks-mysql,StarRocks no backend alive,unknown,depends,adopted,unsafe,escalate,노드 부재·중지된 warehouse와 일시 장애를 구분한다. 5903~5905 상태 확인.,https://raw.githubusercontent.com/StarRocks/starrocks/4.1.8/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+oauth2-proxy,HTTP 500 internal error (session store unreachable),unknown,depends,adopted,unsafe,escalate,세션 저장소 오류는 프록시 내부 장애다. upstream 전달 여부 확인 후 해당 요청만 재시도.,https://raw.githubusercontent.com/oauth2-proxy/oauth2-proxy/v7.12.0/oauthproxy.go
+aws-s3-codes,BadDigest,data_format,no,adopted,disagree,escalate,다이제스트 불일치다. 데이터와 체크섬을 재계산한다.,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+seaweedfs-s3,BadDigest,data_format,no,adopted,disagree,escalate,다이제스트 불일치다. 데이터와 체크섬을 재계산한다.,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+iceberg-rest-spec,HTTP 429 too many requests,catalog_throttled,depends,adopted,disagree,conditional,1.12.0 명세에 429 응답 정의가 없다. 구현별 제한 코드로 분리.,https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.12.0/open-api/rest-catalog-open-api.yaml
+starrocks-mysql,StarRocks query exceeded the time limit,task_timeout,no,adopted,disagree,escalate,쿼리 시간 초과는 5024도 수집하고 실행 상태와 제한 시간을 확인.,https://raw.githubusercontent.com/StarRocks/starrocks/4.1.8/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+pymysql,pymysql.err.InterfaceError,unknown,depends,adopted,disagree,escalate,DB 인터페이스 사용 오류까지 포함한다. 단절 증거가 필요하다.,https://raw.githubusercontent.com/PyMySQL/PyMySQL/v1.2.4/pymysql/err.py
+psycopg,psycopg.OperationalError,unknown,depends,adopted,disagree,escalate,DB-API 범주만으로 단절을 특정할 수 없다. 원래 SQLSTATE·드라이버 원인을 확인.,https://peps.python.org/pep-0249/#exceptions
+psycopg,psycopg.InterfaceError,unknown,depends,adopted,disagree,escalate,DB-API 범주만으로 단절을 특정할 수 없다. 원래 SQLSTATE·드라이버 원인을 확인.,https://peps.python.org/pep-0249/#exceptions
+psycopg,psycopg2.OperationalError,unknown,depends,adopted,disagree,escalate,DB-API 범주만으로 단절을 특정할 수 없다. 원래 SQLSTATE·드라이버 원인을 확인.,https://peps.python.org/pep-0249/#exceptions
+sqlalchemy,sqlalchemy.exc.OperationalError,unknown,depends,adopted,disagree,escalate,DB-API 범주만으로 단절을 특정할 수 없다. 원래 SQLSTATE·드라이버 원인을 확인.,https://peps.python.org/pep-0249/#exceptions
+postgresql-sqlstate,23505 unique_violation,,no,rejected,disagree,conditional,the reviewer's answer (depends) is looser than ours (no): kept ours; 일부 유일키 충돌은 동시 키 생성 경합이다. 고정 키 중복과 분리하되 기본 중단.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+psycopg,psycopg.errors.UniqueViolation,,no,rejected,disagree,conditional,the reviewer's answer (depends) is looser than ours (no): kept ours; 일부 유일키 충돌은 동시 키 생성 경합이다. 고정 키 중복과 분리하되 기본 중단.,https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
+paramiko,paramiko.ssh_exception.SSHException,unknown,depends,adopted,disagree,escalate,프로토콜 협상 또는 채널 개설 실패다. 원격 명령이 실제 실행됐다는 근거가 없다.,https://raw.githubusercontent.com/paramiko/paramiko/main/paramiko/ssh_exception.py
+paramiko,paramiko.ssh_exception.ChannelException,unknown,depends,adopted,disagree,escalate,프로토콜 협상 또는 채널 개설 실패다. 원격 명령이 실제 실행됐다는 근거가 없다.,https://raw.githubusercontent.com/paramiko/paramiko/main/paramiko/ssh_exception.py
+aws-sdk-v2,software.amazon.awssdk.core.exception.RetryableException,unknown,depends,adopted,disagree,escalate,SDK에서 재시도 가능하다는 표식이다. 연결 단절이나 횟수 소진을 뜻하지 않는다.,https://raw.githubusercontent.com/aws/aws-sdk-java-v2/2.54.17/core/sdk-core/src/main/java/software/amazon/awssdk/core/exception/RetryableException.java
+aws-sdk-v2,software.amazon.awssdk.services.sts.model.StsException,unknown,depends,adopted,disagree,escalate,STS는 제한 및 내부 장애도 반환한다. 구체 코드로 분기.,https://docs.aws.amazon.com/STS/latest/APIReference/CommonErrors.html
+pyarrow-fs,pyarrow.lib.ArrowInvalid,unknown,no,adopted,disagree,escalate,ValueError 계열로 인수 오류도 포함한다. 스키마·파싱 단서가 있을 때만 data_format.,https://raw.githubusercontent.com/apache/arrow/apache-arrow-26.0.1/python/pyarrow/error.pxi
+s3a,UnknownStoreException,source_missing,no,adopted,disagree,escalate,UnknownStoreException은 fail 정책이다. 버킷과 endpoint 확인.,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+docker,exit status 125,,no,rejected,disagree,conditional,the reviewer's answer (depends) is looser than ours (no): kept ours; 125는 데몬·CLI 오류 전반이다. 인수 오류와 일시적 데몬 장애를 구분.,https://raw.githubusercontent.com/docker/cli/v29.10.1/cli/command/container/run.go
+spark-operator,SparkApplication state INVALIDATING,unknown,no,adopted,disagree,escalate,교체·재실행을 컨트롤러가 관리하는 중간 상태다. 외부 재실행 억제.,https://raw.githubusercontent.com/kubeflow/spark-operator/master/internal/controller/sparkapplication/controller.go
+spark-operator,SparkApplication state PENDING_RERUN,unknown,no,adopted,disagree,escalate,교체·재실행을 컨트롤러가 관리하는 중간 상태다. 외부 재실행 억제.,https://raw.githubusercontent.com/kubeflow/spark-operator/master/internal/controller/sparkapplication/controller.go
+nginx,HTTP 429 from limit_req,catalog_throttled,as_is,adopted,disagree,conditional,기본 제한 응답은 503이고 429는 설정값이다. 카탈로그 전용 유형 대신 프록시 제한으로 분리.,https://raw.githubusercontent.com/nginx/nginx/release-1.27.3/src/http/modules/ngx_http_limit_req_module.c
+fastapi-uvicorn,RequestValidationError (HTTP 422),validation_failed,no,adopted,disagree,escalate,요청 검증 실패이므로 잘못된 필드를 수정한다.,https://raw.githubusercontent.com/fastapi/fastapi/0.168.0/fastapi/exception_handlers.py
+seaweedfs-s3,KMSAccessDeniedException,permission_denied,no,adopted,disagree,escalate,KMS 키 접근 거부다. 키 정책과 권한을 확인.,https://raw.githubusercontent.com/seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,NotModified,unknown,no,adopted,disagree,escalate,304는 조건부 조회의 정상 응답이다.,https://raw.githubusercontent.com/seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go
+lance,commit conflict (retryable),commit_conflict,depends,adopted,disagree,conditional,실제 RetryableCommitConflict와 일반 CommitConflict를 분리하고 새 버전을 읽는다. 결과 불명은 제외.,https://raw.githubusercontent.com/lance-format/lance/main/rust/lance-core/src/error.rs
+seaweedfs-s3,ConditionalRequestConflict,commit_conflict,depends,adopted,disagree,conditional,409는 조건부 작업 경합이다. 동일 배치 전체가 아닌 해당 요청을 최신 상태 확인 후 다시 시도.,https://raw.githubusercontent.com/seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go
+aws-s3-codes,InternalError,unknown,depends,adopted,disagree,escalate,서버 내부 오류다. 응답이 왔으므로 단절과 구분하고 객체 반영 여부부터 확인.,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+seaweedfs-s3,InternalError,unknown,depends,adopted,disagree,escalate,서버 내부 오류만으로 연결 단절을 확정하지 못한다. 저장 결과 확인.,https://raw.githubusercontent.com/seaweedfs/seaweedfs/4.54/weed/s3api/s3err/s3api_errors.go
+pyarrow-fs,OSError: AWS Error INTERNAL_FAILURE,unknown,depends,adopted,disagree,escalate,INTERNAL_FAILURE와 NETWORK_CONNECTION은 다른 코드다. 쓰기 결과를 대조.,https://raw.githubusercontent.com/apache/arrow/apache-arrow-26.0.1/cpp/src/arrow/filesystem/s3_internal.h
+s3a,AWSStatus500Exception,unknown,depends,adopted,disagree,escalate,HTTP 500과 무응답은 다른 정책이다. 대상 작업의 멱등성과 내부 재시도 확인.,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+prometheus,remote write: 429 / 5xx,unknown,depends,adopted,disagree,escalate,429는 retryOnRateLimit 설정에 따르고 5xx는 재전송 대상이다. 배치 재실행 대신 원격 쓰기 큐에서 처리.,https://raw.githubusercontent.com/prometheus/prometheus/v3.5.0/storage/remote/client.go
+superset,SupersetTimeoutException (query timeout),task_timeout,no,adopted,disagree,escalate,408 쿼리 시간 초과다. DB 실행 상태·취소와 제한 시간을 확인.,https://raw.githubusercontent.com/apache/superset/6.1.0/superset/exceptions.py
+starrocks-mysql,MySQL 1044 / 1142 / 1227 privilege,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+starrocks-mysql,MySQL 1064 syntax error,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+starrocks-mysql,MySQL 1146 table does not exist,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+starrocks-mysql,MySQL 1205 lock wait timeout,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+starrocks-mysql,StarRocks memory limit exceeded for the query,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+starrocks-mysql,StarRocks table not found in the external catalog,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+polaris-rest,HTTP 429 too many requests,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+polaris-rest,credential vending: STS AssumeRole AccessDenied,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+polaris-rest,credential vending: STS ExpiredToken,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+pymysql,pymysql.err.OperationalError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+pymysql,pymysql.err.InternalError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+postgresql-sqlstate,XX000 internal_error,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+sqlalchemy,sqlalchemy.exc.DBAPIError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+boto3-botocore,botocore.exceptions.ClientError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+requests-urllib3,requests.exceptions.HTTPError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+aws-sdk-v2,software.amazon.awssdk.core.exception.SdkClientException,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+aws-sdk-v2,software.amazon.awssdk.services.s3.model.S3Exception,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+s3fs,s3fs: botocore ClientError wrapped as OSError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,S3Hook: botocore ClientError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+superset,DBAPIError via SQLAlchemy dialect,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+pyarrow-fs,pyarrow.lib.ArrowMemoryError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+docker,exit status 139,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+docker,exit status 143,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+docker,Compose: service failed to start (unhealthy),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-standalone,Master removed our application: FAILED,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-standalone,Application has been killed,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-standalone,Worker lost / ExecutorLostFailure (executor exited),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-standalone,Executor finished with state FAILED,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-operator,SparkApplication state SUBMISSION_FAILED,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-operator,SparkApplication state FAILING,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-operator,SparkApplication state FAILED,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+spark-operator,SparkApplication state UNKNOWN,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+kubernetes-runtime,FailedAttachVolume,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+kubernetes-runtime,FailedCreatePodSandBox,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+kubernetes-runtime,BackOff (container restart),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,SSHOperator: exit status 255,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,SSHOperator: command exited with a non-zero status,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,SSHHook: unable to authenticate,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,PostgresHook: OperationalError connection refused,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,PostgresHook: OperationalError server closed the connection unexpectedly,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,S3Hook: NoCredentialsError,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,AirflowFailException,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+airflow-providers,AirflowSkipException,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+fastapi-uvicorn,Uvicorn: address already in use,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+fastapi-uvicorn,Uvicorn: Invalid HTTP request received,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+fastapi-uvicorn,Starlette ClientDisconnect,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+prometheus,context deadline exceeded (scrape),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+prometheus,WAL corruption / TSDB errors,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+grafana,datasource proxy: 502 bad gateway,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+grafana,database is locked (SQLite),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+grafana,alert rule evaluation failed,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+vector,"sink: request failed, retries exhausted",,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+vector,buffer is full (backpressure),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+superset,celery task failed (async query),,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,
+paimon,snapshot not exist,,,needs-evidence,unsure,escalate,the second reader could not settle it: escalate until there is evidence,

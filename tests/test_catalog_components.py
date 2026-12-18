@@ -27,7 +27,7 @@ def test_every_row_is_pinned_and_has_a_page_and_a_known_provenance():
     for r in _rows():
         assert r["version"], r
         assert r["evidence_url"].startswith("https://"), r
-        assert r["provenance"] in ("agent-judged", "needs-evidence"), r
+        assert r["provenance"] in ("codex-reviewed", "needs-evidence"), r
         assert r["rerun"] in ("as_is", "with_change", "no", "depends"), r
         assert (r["provenance"] == "needs-evidence") == (r["confidence"] == "low"), r
 

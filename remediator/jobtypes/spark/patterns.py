@@ -135,9 +135,12 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("auth_expired", "storage_token_expired", "exc", ("The provided token has expired",)),
 
     # --- REST catalog not answering
-    ("catalog_unavailable", "rest_503", "exc",
+    # (a 503 or 500 from the catalog may come after the commit was applied: the specification
+    # lets a server answer 503 for a partly processed request, and Polaris maps internal
+    # I/O errors to 503. The outcome is unknown, so a person compares snapshots.)
+    ("commit_state_unknown", "rest_503", "exc",
      ("iceberg.exceptions.ServiceUnavailableException",)),
-    ("catalog_unavailable", "rest_5xx", "exc", ("iceberg.exceptions.ServiceFailureException",)),
+    ("commit_state_unknown", "rest_5xx", "exc", ("iceberg.exceptions.ServiceFailureException",)),
     # (the bare RESTException is not read: it also stands for 405 and 406, and for a
     # response lost in the middle of a commit)
     ("catalog_unavailable", "rest_io", "exc", ("org.apache.hc.", "Timeout")),

@@ -28,6 +28,7 @@ from __future__ import annotations
 import builtins
 import collections
 import json
+import functools
 import os
 import re
 
@@ -62,8 +63,8 @@ JAVA = {
     "ValidationException": (None, "depends"),
     "NotAuthorizedException": ("auth_expired", "as_is"),
     "ForbiddenException": ("auth_expired", "depends"),
-    "ServiceUnavailableException": ("catalog_unavailable", "as_is"),
-    "ServiceFailureException": ("catalog_unavailable", "as_is"),
+    "ServiceUnavailableException": ("commit_state_unknown", "depends"),
+    "ServiceFailureException": ("commit_state_unknown", "depends"),
     "RESTException": ("catalog_unavailable", "as_is"),
     "NotFoundException": ("data_format", "no"),
     "UnknownHostException": ("network_transient", "as_is"),
@@ -232,6 +233,15 @@ def review() -> dict[tuple[str, str], dict]:
         return {(r["project"], r["id"]): r for r in csv.DictReader(f)}
 
 
+@functools.lru_cache(maxsize=1)
+def unsure() -> set[tuple[str, str]]:
+    """The entries the second reader could not settle (catalog_unsure.csv)."""
+    import csv
+    path = os.path.join(os.path.dirname(__file__), "catalog_unsure.csv")
+    with open(path, encoding="utf-8", newline="") as f:
+        return {(r["project"], r["id"]) for r in csv.DictReader(f)}
+
+
 def apply_review(rows: list[dict]) -> list[dict]:
     """Put the review into the rows: the settled expectation, and for every row how it was
     reviewed (`agreed`, `adopted`, `rejected`, or `needs-evidence` for the low-confidence
@@ -246,9 +256,11 @@ def apply_review(rows: list[dict]) -> list[dict]:
                 r["expected"], r["rerun"] = d["type"], d["rerun"]
             else:       # rejected: the reviewer's proposal was looser than the current answer
                 r["rerun"] = "depends" if r["rerun"] == "as_is" else r["rerun"]
-        elif r["rerun"] == "depends" and r["expected"] not in ("not_a_failure",):
-            # a low-confidence mapping nobody could settle: escalate until there is evidence
+        elif (r["project"], r["id"]) in unsure():
+            # the second reader could not settle it: escalate or depend until there is
+            # evidence, never a plain re-run
             r["review"] = "needs-evidence"
+            r["rerun"] = r["rerun"] if r["rerun"] == "no" else "depends"
     return rows
 
 

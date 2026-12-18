@@ -566,8 +566,28 @@ for comp, ident, why in (
     add(comp, ident, "commit_conflict" if "conflict" in ident else "source_missing", D, L, U[comp], why)
 
 
+def review() -> dict[tuple[str, str], dict]:
+    """The second reader's decisions (components_review.csv), per (project, id): `adopted`
+    (its type and re-run answer now stand), `rejected` (its answer was looser than ours, so
+    ours stays) or `needs-evidence` (it could not settle the entry). An entry it does not
+    list was agreed with. `severity` says whether it called the issue unsafe, and `expect`
+    whether the settled type escalates by default or keeps a conditional wait."""
+    path = os.path.join(os.path.dirname(__file__), "components_review.csv")
+    with open(path, encoding="utf-8", newline="") as f:
+        return {(r["project"], r["id"]): r for r in csv.DictReader(f)}
+
+
+def _plain_retry_types() -> set[str]:
+    """The error types whose rule re-runs as it is (a retry or a wait), from the bundled rules."""
+    from remediator.public_eval import judge
+    return {r["error_code"] for r in judge.ruleset()["rules"]
+            if r["action"] in ("retry", "retry_after")}
+
+
 def rows(seaweedfs_table: str | None = None) -> list[dict]:
-    """The catalog rows, in the columns of catalog_map.csv plus `version`."""
+    """The catalog rows, in the columns of catalog_map.csv plus `version`, with the review
+    applied: every row is `codex-reviewed` unless the reviewer could not settle it, in which
+    case it is `needs-evidence`, escalates, and never says a plain re-run is allowed."""
     out = []
     for comp, ident, typ, rerun, conf, page, why in E:
         out.append((comp, ident, typ, rerun, conf, page, why))
@@ -577,14 +597,39 @@ def rows(seaweedfs_table: str | None = None) -> list[dict]:
             "a request the client got wrong: the same request fails the same way"
             if (status or 400) < 500 else "a server error: the request may have run"))
         out.append((SW, code, typ, rerun, conf, U["sw"], why))
+    decided = review()
+    plain = _plain_retry_types()
     final = []
     for comp, ident, typ, rerun, conf, page, why in out:
-        prov = "needs-evidence" if conf == L else "agent-judged"
+        d = decided.get((comp, ident))
+        prov, rev = "codex-reviewed", "agreed"
+        if d and d["decision"] in ("adopted", "rejected"):
+            rev = d["decision"]
+            conf = M if conf == L else conf          # a second reader settled it
+            if rev == "adopted":
+                typ, rerun = d["type"], d["rerun"]
+            why = d["note"] or why
+            page = d["evidence_url"] or page
+        elif d:                                       # needs-evidence
+            rev, prov, conf = "needs-evidence", "needs-evidence", L
+            rerun = rerun if rerun == N else D
+            typ = "unknown" if (typ or "unknown") in plain else typ
+        elif conf == L:
+            prov, rev, rerun = "needs-evidence", "needs-evidence", (rerun if rerun == N else D)
         final.append({"project": comp, "version": V[comp], "id": ident, "our_type": typ,
                       "rerun": rerun, "provenance": prov, "confidence": conf, "reason": why,
-                      "classifier_says": "", "review": "needs-evidence" if conf == L else "",
-                      "evidence_url": page})
+                      "classifier_says": "", "review": rev, "evidence_url": page})
     return final
+
+
+def safety(rows_: list[dict] | None = None) -> dict:
+    """How many entries say stop (no/depends) while their type's rule still re-runs as it is,
+    and how many say a plain re-run is fine."""
+    plain = _plain_retry_types()
+    rs = rows_ if rows_ is not None else rows()
+    bad = [r for r in rs if r["rerun"] in (N, D) and (r["our_type"] or "unknown") in plain]
+    return {"entries": len(rs), "stop_but_type_reruns": len(bad),
+            "plain_rerun_allowed": sum(r["rerun"] == R for r in rs)}
 
 
 def classifier_says(row: dict) -> str:

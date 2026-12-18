@@ -178,3 +178,19 @@ looked at once after the settings are fixed.
   whose next run on the same commit succeeded. A bar for "a re-run helps", not a test of the
   classifier; a CI failure is not a batch failure, and runs that were run again are
   selected (a person chose to).
+
+### The second reader's pass over the component catalog
+
+`components_review.csv` holds what a second reader decided about the 346 component entries
+(41 unsafe, 32 disagreements, 55 it could not settle; 218 agreed). Unsafe entries are
+conservative now (a regression test each in `tests/test_components_review.py`); a
+disagreement is adopted unless its answer is looser than ours (3 were not: PostgreSQL unique
+violation, its psycopg twin, and Docker exit 125, all kept at `no`); an entry nobody could
+settle is `needs-evidence`: its only graph fix is an escalate, and its type is `unknown`
+rather than one whose rule re-runs. The reader's source URL is the entry's evidence URL.
+`catalog_unsure.csv` lists the 125 rows of the first catalog it could not settle; they are
+`needs-evidence` too, replacing the earlier stand-in (the low-confidence `depends` rows).
+`components.safety()` counts entries that say stop while their type's rule still re-runs.
+Because a 503 from a REST catalog may follow a commit that landed, the Spark job type now
+reads Iceberg's `ServiceUnavailableException` and `ServiceFailureException` as
+`commit_state_unknown` (escalate), as PyIceberg's already were.

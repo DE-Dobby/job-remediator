@@ -122,6 +122,10 @@ def fixes_of(row: dict, rules: dict[str, list[dict]]) -> list[dict]:
     only the settings to move; 'as_is' keeps the rule as it is.
     """
     code, rerun = row.get("our_type") or "", row["rerun"]
+    if row.get("provenance") == "needs-evidence":
+        # nobody could settle it: the only fix is a person's, and it is not known to be safe
+        return [{"action": "escalate", "knob": "", "direction": None, "delay_s": None,
+                 "retryable": "no" if rerun == "no" else "depends", "rerun_safety": "n/a"}]
     chosen = rules.get(code) or []
     out, seen = [], set()
     for r in chosen:

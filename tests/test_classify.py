@@ -236,7 +236,7 @@ def _with(ev, cls, message):
      "The provided token has expired. (Service: S3, Status Code: 400)",
      ("auth_expired", "storage_token_expired")),
     ("org.apache.iceberg.exceptions.ServiceUnavailableException", "Service unavailable",
-     ("catalog_unavailable", "rest_503")),
+     ("commit_state_unknown", "rest_503")),
     ("java.io.FileNotFoundException", "No such file or directory: s3a://lake/orders/dt=2026-11-20",
      ("source_missing", "path_not_found")),
     ("java.net.SocketException", "Connection reset", ("connection_lost", "connection_reset")),
