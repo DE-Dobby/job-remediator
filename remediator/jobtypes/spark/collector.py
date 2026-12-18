@@ -470,7 +470,13 @@ def parse_log(log: str) -> dict:
         "broadcast_build": in_msg("Not enough memory to build and broadcast",
                                   "Could not execute broadcast", "Cannot broadcast"),
         "max_result_size": in_msg("maxResultSize"),
-        "no_space": in_msg("No space left on device"),
+        # The JVM's and Hadoop's wording of a full disk: POSIX errno text, and the Windows
+        # one Hadoop passes on unchanged (ERROR_DISK_FULL: Hadoop on Windows, Loghub
+        # Hadoop's "disk full" runs).
+        "no_space": in_msg("No space left on device", "There is not enough space on the disk"),
+        # YARN gave up on the node the container ran on (ContainerExitStatus.ABORTED,
+        # exit status -100): the container was never told to stop, the machine is gone.
+        "node_lost": "released on a *lost* node" in log,
         "s3_pool": in_msg("Timeout waiting for connection from pool"),
         "kryo_buffer": in_msg("Kryo serialization failed"),
         "fetch_failed": in_class("FetchFailed") or in_msg("FetchFailed"),

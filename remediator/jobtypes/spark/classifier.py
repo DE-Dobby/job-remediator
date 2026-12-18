@@ -521,6 +521,7 @@ def classify(ev: dict) -> dict:
         ("s3_pool", "s3_throttle", "connection_pool_exhausted"),
         ("fetch_failed", "shuffle_fetch", "fetch_failed"),
         ("heartbeat_timeout", "executor_lost", "heartbeat_timeout"),
+        ("node_lost", "executor_lost", "node_lost"),
     ):
         if log.get(flag):
             why.append(f"driver log signal: {flag}")

@@ -23,6 +23,8 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator model train [--cut TS] [--env production|reproduction]
     remediator model eval [--env E]                        # the small classifier, shadow only
     remediator model explain [--failure ID]
+    remediator eval public --dataset D --path DIR [--split dev|final]
+                                                           # judge public failure traces offline
     remediator label <decision_id> [--appropriate yes|no] [--safety-violation TEXT]
     remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
                                                            # the side judge (async mode)
@@ -425,6 +427,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--appropriate", choices=["yes", "no"])
     p.add_argument("--safety-violation", help="what was unsafe ('' clears it)")
     graph_cli.add_parser(sub)
+    p = sub.add_parser("eval", help="evaluate the judgment on public datasets, offline")
+    esub = p.add_subparsers(dest="eval_cmd", required=True)
+    from remediator import public_eval
+    public_eval.add_arguments(esub.add_parser("public", help="public failure traces: Loghub "
+                                              "Hadoop, Philly, Google cluster 2011"))
     sub.add_parser("demo", help="judge three bundled sample failures offline: no cluster, "
                                 "database, key or network; a simulation, nothing is re-run")
     p = sub.add_parser("db-init", help="create the ledger in a Postgres, or upgrade it: "
@@ -523,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "demo":
         return demo.run()
+    if args.cmd == "eval":
+        return public_eval.run(args)
     if args.cmd == "graph":
         return graph_cli.run(args)
     if args.cmd in ("model", "label"):
