@@ -77,8 +77,13 @@ def test_rerun_report_scores_every_policy_on_the_same_later_rows():
     rep = evaluate.rerun_report(pts, atts, "dev")
     assert rep["n_train"] == 120 and rep["n_eval"] == 40
     names = {p["policy"] for p in rep["policies"]}
-    assert {"fixed_retry", "always_escalate", "rules", "track_record", "small_model",
-            "rules_and_model"} <= names
+    assert {"fixed_retry", "always_escalate", "rules", "track_record"} <= names
+    try:
+        import sklearn  # noqa: F401  # the logistic model needs the `model` extra
+    except ImportError:
+        assert "small_model" not in names and "model_error" in rep
+    else:
+        assert {"small_model", "rules_and_model"} <= names
     esc = next(p for p in rep["policies"] if p["policy"] == "always_escalate")
     assert esc["allowed"]["k"] == 0 and esc["precision"]["n"] == 0
     for p in rep["policies"]:
