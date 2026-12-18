@@ -134,13 +134,48 @@ The rest is here.
 ## Incidents and outcomes
 
 - Write-target grouping is for `commit_conflict` only, between jobs whose write targets
-  were declared by hand; nothing reads lineage. The 10-minute window, the confidence
+  were declared by hand or found by the graph's lineage ([below](#the-graph)). The 10-minute window, the confidence
   (1 − 1/members) and the 120s alternative delay are placeholders. The "alert" is a log
   line; where it should go is not decided.
 - Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
   output check, and the 6h observation window is a placeholder. Airflow try numbers
   keep counting after a clear (`generation` stays 0): seen on the cluster, where the
   side judge's clear started try 2.
+
+## The graph
+
+The graph ([ontology.md](ontology.md), 8.1) was built and tested on fixtures, unit tests,
+a real Postgres and one synthetic scenario. It has not run against a cluster, a live
+History Server, an Iceberg catalog or Airflow Assets.
+
+- The tables a job reads and writes are read from the History Server's plan text with
+  patterns written from how Iceberg's scans and writes and Spark's file commands print
+  (`graph/plan.py`). They were not checked against a live server of each Spark and Iceberg
+  version. A plan that does not match gives no edge, which is "not known"; an edge that is
+  wrong would group unrelated jobs or send a reader to the wrong upstream.
+- Catalog, object store and node names come from the Spark conf and the pod list. A job
+  that sets them elsewhere has no infrastructure edge. The grouping of an outage needs
+  the same name on both sides (`catalog@host:port`): two addresses of one service are two
+  resources.
+- Q2 finds an upstream run by the scheduler's dependency (same run id) or by a data
+  interval equal to the reader's, and knows a run only if the remediator saw it: a
+  producer outside it has no state and is reported as `missing`, which is a wait, not a
+  proof that it is late. A job with no data interval is not matched by dataset.
+- Dependencies and Assets are recorded when a failure is judged, so a DAG's structure is
+  known only for tasks that have failed at least once. In the asynchronous mode they ride
+  in the queue row. Only Assets with a `uri` are read; aliases are skipped.
+- An Iceberg snapshot is matched to a job by the Spark application id, which the ledger
+  keeps for failed attempts only: a table written only by jobs that never failed has no
+  writer from this source. OpenLineage jobs are matched by `<dag_id>.<task_id>` or by
+  label; the namespace-to-kind mapping is small and fixed.
+- The wait that replaces an immediate re-run (300s plus up to 60s), the 10-minute window of
+  an infrastructure incident and the confidences are placeholders. Nothing measured them.
+  The first failure of an outage is retried at once: there is no peer to see yet.
+- The graph facts sent to Jev are a new prompt version (`v2-graph`) that was not tuned on
+  any set: whether they improve its scores is unknown. The demo's scenario was written
+  with its answers in mind and shows what the code does, not that it helps.
+- Nothing expires `observed_at` edges, `failure_propagation` rows or the infrastructure
+  nodes.
 
 ## Ledger
 

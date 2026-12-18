@@ -25,6 +25,13 @@ What is sent comes from an allow-list:
 - what the same action did before (for this job, for other jobs with this error, in
   this run) as a count in words.
 
+With the graph on (`REMEDIATOR_GRAPH`, [ontology.md](ontology.md), 8.1) the state also has a
+`graph` part, categories and counts only: how many other writers of the table lost a commit
+just before, the state of the upstream job, which kinds of shared resource are failing for
+other jobs, how many failures look alike and what the same change led to after them. Such a
+state is stored under the prompt version `v2-graph`, apart from `v2`; it was not tuned on the
+evaluation set below.
+
 No log text, other configuration value or name of a job, table, pod or host is sent. A
 slow, failing or malformed answer is stored as such.
 

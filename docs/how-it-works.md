@@ -210,6 +210,17 @@ decide exactly as above; this records what a later judge needs:
   (`Decision.incident_id`, `Decision.alert`). The group never changes a decision.
 - **Jev in shadow mode.** A model scores the rule's answer and one alternative; the
   score is stored and nothing reads it ([jev.md](jev.md)).
+- **The graph.** While a failure is judged, its lineage is written (the tables its plan
+  read and wrote, the catalog, object store and node it used, the scheduler's task
+  dependencies and Assets) and six questions are asked as of that moment
+  ([ontology.md](ontology.md), 8.1): did other writers of the table just lose commits
+  (Q1), did an upstream run fail or not arrive (Q2), is a shared resource failing for
+  other jobs (Q3), what followed each action before (Q4), is the failure already in a
+  group (Q5), which failures look alike (Q6). Two things can change a decision, both
+  towards caution: a failed upstream run turns a re-run of a job that misses its input into
+  an escalation, and an outage or a late upstream turns an immediate re-run into a bounded
+  wait. An outage is one incident and one alert. The answers also go to Jev as
+  categories and counts. `REMEDIATOR_GRAPH=off` turns it off.
 
 ## Three parts
 
@@ -256,6 +267,10 @@ remediator/
   rules.py        rule engine: adjust (one lever, one step: fixed or relative), retry,
                   retry_after, escalate
   candidates.py   the concrete actions a failure could be answered with
+  graph/          the knowledge graph over the ledger: plan (tables out of a Spark plan),
+                  lineage (edges written at judgment time, OpenLineage and Iceberg
+                  loaders), queries (Q1-Q6), context (caution, wait, facts for a model),
+                  export (Mermaid, HTML), demo (a synthetic scenario), cli (`remediator graph`)
   shadow.py       what is sent to Jev (allow-list), scoring, thresholds
   jev.py          Jev client (typesafe.ai)
   advice.py       optional advice on escalation from an OpenAI-compatible chat endpoint
@@ -273,7 +288,7 @@ remediator/
                   kept and adjusted settings applied, and logs what the collector reads
   cli.py          the `remediator` command: db-init / collect / classify / reclassify /
                   judge / declare-outputs / outcomes / overrides (list, clear) /
-                  observe (record only) / cleanup / judge-pending / jev-eval
+                  observe (record only) / cleanup / judge-pending / jev-eval / graph
   jobtypes/       job-type boundary
     spark/          collector (Kubernetes; also reads and stops a job that is still
                     running), airflow_log (task log), classifier, patterns (failure

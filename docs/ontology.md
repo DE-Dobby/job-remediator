@@ -828,15 +828,22 @@ required:
 | # | Function | Used in judgment for |
 |---|---|---|
 | Q1 | `q1_same_table_conflicts` | context for Jev (how many other writers lost a commit just before); the grouping of `commit_conflict` reads the same edges, so a write found from a plan groups like a declared one |
-| Q2 | `q2_upstream`: the upstream job by DAG dependency (same run id) or by a dataset this job reads and another writes (same data interval), and that run's state: `succeeded`, `failed`, `running`, `missing` | **caution**: for an error type that is about the input (`REMEDIATOR_UPSTREAM_ERRORS`, default `source_missing`), a failed upstream turns the re-run into `escalate`; a late or running upstream adds a note and leaves the rule's wait as it is. Stores `propagated_from` |
-| Q3 | `q3_shared_infra`: other jobs failing on the same catalog, object store or node inside a window | **grouping**: an error type that says that kind of resource is down (`graph/context.INFRA_ERRORS`) puts the failures of different jobs in one suspected incident keyed `infra:<kind>:<name>`, so an outage is one alert |
+| Q2 | `q2_upstream`: the upstream job by DAG dependency (same run id) or by a dataset this job reads and another writes (same data interval), and that run's state: `succeeded`, `failed`, `running`, `missing` | **caution**: for an error type that is about the input (`REMEDIATOR_UPSTREAM_ERRORS`, default `source_missing`), a failed upstream turns the re-run into `escalate`; a late or running upstream adds a note, leaves a rule's wait as it is and turns a plain immediate retry into a wait (below). Stores `propagated_from` |
+| Q3 | `q3_shared_infra`: other jobs failing on the same catalog, object store or node inside a window | **grouping**: an error type that says that kind of resource is down (`graph/context.INFRA_ERRORS`) puts the failures of different jobs in one suspected incident keyed `infra:<kind>:<name>`, so an outage is one alert, and a plain immediate retry of a failure in it becomes a wait (below) |
 | Q4 | `q4_track_record`: what followed each action for this error type on this job, on its neighbours (jobs sharing a dataset or resource in the graph) and anywhere | context for Jev |
 | Q5 | `q5_incidents` | the incident id and alert of the decision (as before) |
 | Q6 | `q6_similar`: earlier failures with the same set of signal keys, and what followed | context for Jev |
 
-**Guardrails of 6.6 hold.** The graph can only add caution (the Q2 escalation) or context
-(a group, counts for a model). It adds no candidate, turns no escalation into a re-run,
-and changes no rule. A step of it that fails is logged and left out; a judgment never
+**Guardrails of 6.6 hold.** The graph can only add caution or context. The caution is of
+two kinds: a Q2 escalation, and a wait. When a failure belongs to an infrastructure
+incident (Q3), or its upstream run is late or still running (Q2), a rule's plain
+`retry` becomes `retry_after` with `REMEDIATOR_GRAPH_WAIT_S` (300) plus up to
+`REMEDIATOR_GRAPH_WAIT_JITTER_S` (60) seconds, fixed by the failure's identity so that the
+jobs of an outage do not all return in the same second and a repeated judgment gives the
+same number. It is the same re-run, later: the re-run gate (2.3) and the attempt and as-is
+caps still apply, and a rule that already waits keeps its own delay. The first job of an
+outage has no peer yet and is retried as the rule says. The graph adds no candidate,
+turns no escalation into a re-run, and changes no rule. A step of it that fails is logged and left out; a judgment never
 stops for it. `REMEDIATOR_GRAPH=off` turns all of it off.
 
 **What Jev is told.** The state gets a `graph` part (`graph/context.facts`), only

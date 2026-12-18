@@ -124,6 +124,26 @@ group; the full tables are in [docs/failure-types.md](docs/failure-types.md):
 | Plain Airflow tasks | `permission_denied`, `service_unreachable`, `http_read_timeout`, `freshness_not_met`, `validation_failed`, `upstream_failure_reported`, `remote_command_failed`, `task_timeout` | `escalate` or `retry_after` |
 | Hangs (timed-out attempts) | `hang_no_executors`, `hang_stuck_stage`, `hang_stuck_commit`, `timeout_unknown` | re-run once, or `escalate` |
 
+## The knowledge graph
+
+Failures are judged one at a time, but their causes are often shared: one table with several
+writers, a late upstream job, a catalog that is down. The graph records, while each failure
+is judged, which tables a job reads and writes, which catalog, object store and node it
+used and what it waits for, and asks six questions about them (docs/ontology.md, section 1).
+It can only add caution: an escalation when an upstream run failed, a bounded wait when a
+shared resource is failing, one incident and one alert for an outage.
+
+```sh
+remediator graph demo --dsn "host=localhost user=postgres"   # a scratch schema, dropped after
+remediator graph ask q3 --failure 42
+remediator graph export --format html --out graph.html
+```
+
+The demo replays a synthetic scenario through the real judgment code and needs a Postgres
+you may create a schema in; with `JEV_API_KEY` set it also shows live Jev scores next to the
+rule's decision. It shows what the code does; it is not evidence that it helps in
+production ([limitations](docs/limitations.md#the-graph)).
+
 ## Install and use
 
 Python 3.10 or newer, from a checkout (it is not on PyPI):
@@ -186,6 +206,9 @@ Done:
 - [x] First version of the knowledge graph ([docs/ontology.md](docs/ontology.md),
       section 8) as ledger tables: identity, one decision per failure with its outcome,
       incidents, and a model (Jev) scoring candidates in shadow mode
+- [x] The graph layer on top of it (section 8.1): lineage written at judgment time, the
+      six questions as code, an upstream failure or a shared outage changing a decision
+      towards caution, an export and a synthetic demo
 - [x] `remediator spark-submit`: settings adjusted and kept for a task that runs
       `spark-submit` itself
 - [x] Airflow 3.3 and 3.4, both tested in CI
@@ -202,9 +225,9 @@ Next:
       output allows it; a job left running by a worker that died
 - [ ] Re-run safety: run the Iceberg `commit_check` against a REST catalog (Polaris) and
       through a whole judgment on the cluster
-- [ ] Graph: run against the live Jev API, collect outcomes and human labels, set
-      thresholds from them and open `suggest` mode for one error type. Later: lineage
-      read from the jobs, upstream and infrastructure incidents, `auto` mode
+- [ ] Graph: collect outcomes and human labels on a real workload, set thresholds from
+      them and open `suggest` mode for one error type; check the plan patterns against a
+      live History Server. Later: `auto` mode
 - [ ] Use history further: learn from fixes of similar jobs
 - [ ] Hand failures no rule matches (`unknown`) to a model, suggest-only at first
 - [ ] More scheduler adapters (Dagster, Argo, Prefect) and job types (Kubernetes pods,
@@ -227,7 +250,7 @@ Next:
 | [reproduction-jobs.md](docs/reproduction-jobs.md) | the jobs in `faults/` and what they did on the cluster |
 | [testing.md](docs/testing.md) | tests, fixtures and CI |
 | [limitations.md](docs/limitations.md) | what it does not do and what was never verified |
-| [ontology.md](docs/ontology.md) | the design of the knowledge graph |
+| [ontology.md](docs/ontology.md) | the design of the knowledge graph, and what of it is built (8.1) |
 | [classifier.md](docs/classifier.md) | a small model trained on the ledger: design, and its shadow-only first version |
 
 ## Versions
