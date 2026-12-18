@@ -17,7 +17,7 @@ import sys
 
 from remediator.public_eval import evaluate, traces
 
-DATASETS = (*traces.LOADERS, "catalog", "corpus")
+DATASETS = (*traces.LOADERS, "catalog", "corpus", "loghub2", "ghalogs")
 
 
 def add_arguments(p) -> None:
@@ -72,6 +72,12 @@ def report(dataset: str, path: str, split: str = "dev", sample: int | None = Non
     if dataset == "catalog":
         from remediator.public_eval import catalog
         return {"dataset": "catalog", **catalog.report(catalog.build(path))}
+    if dataset == "loghub2":
+        from remediator.public_eval import loghub2
+        return {"dataset": "loghub2", "split": split, **loghub2.report(path, split)}
+    if dataset == "ghalogs":
+        from remediator.public_eval import ghalogs
+        return {"dataset": "ghalogs", "split": split, **ghalogs.report(path, split)}
     if dataset == "corpus":
         from remediator.public_eval import corpus
         return {"dataset": "corpus", "split": split, **corpus.report(path, split)}
@@ -122,6 +128,12 @@ def render(r: dict) -> str:
         for t, v in r["types"].items():
             L.append(f"  {t:<24} precision {_fmt(v['precision'])}  recall {_fmt(v['recall'])}")
         return "\n".join(L)
+    if r["dataset"] == "loghub2":
+        from remediator.public_eval import loghub2
+        return loghub2.render(r)
+    if r["dataset"] == "ghalogs":
+        from remediator.public_eval import ghalogs
+        return ghalogs.render(r)
     if r["dataset"] == "corpus":
         from remediator.public_eval import corpus
         return corpus.render(r, _fmt)

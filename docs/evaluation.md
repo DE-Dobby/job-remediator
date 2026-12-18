@@ -35,6 +35,16 @@ for i in $(seq 100 139); do curl -O https://storage.googleapis.com/clusterdata-2
 python -m remediator.public_eval.collect jira   --out $D/corpus
 python -m remediator.public_eval.collect so     --out $D/corpus   # stops at the anonymous daily quota
 python -m remediator.public_eval.collect github --out $D/corpus   # needs `gh` for its rate limit
+# Loghub-2.0 (Zenodo 8275861): one zip per system; Hadoop 4 MB, ZooKeeper 1 MB, Spark 230 MB
+mkdir -p $D/loghub2 && cd $D/loghub2
+for f in Hadoop Zookeeper Spark; do curl -L -o $f.zip "https://zenodo.org/records/8275861/files/$f.zip?download=1" && unzip -oq $f.zip -d $f; done
+# GHALogs (Zenodo 10154920): run metadata only (runs.json.gz is 1 GB, readable while partial;
+# the 142 GB of logs are not used); the repository file gives each repository's language
+mkdir -p $D/ghalogs && cd $D/ghalogs
+curl -L -o runs.json.gz "https://zenodo.org/records/10154920/files/runs.json.gz?download=1"
+curl -L -o repositories.json.gz "https://zenodo.org/records/10154920/files/repositories.json.gz?download=1"
+# not fetched: the Public Jira Dataset (Zenodo 5901804) is `restricted` (an access request),
+# Alibaba cluster-trace 2018 sits behind a form
 # catalog: pinned versions
 #   apache/spark v4.3.0  common/utils/src/main/resources/error/error-conditions.json   -> $D/projects/spark/
 #   apache/iceberg apache-iceberg-1.10.0  api/src/main/java/org/apache/iceberg/exceptions/*.java -> $D/projects/iceberg/
@@ -51,6 +61,8 @@ remediator eval public --dataset philly        --path $D/philly
 remediator eval public --dataset google-2011   --path $D/google-2011
 remediator eval public --dataset catalog       --path $D/projects
 remediator eval public --dataset corpus        --path $D/corpus
+remediator eval public --dataset loghub2       --path $D/loghub2           # template -> unknown rate
+remediator eval public --dataset ghalogs       --path $D/ghalogs           # did a re-run help
 remediator eval public ... --split final      # the held-out slice: look once, after the rules are settled
 remediator eval public ... --json             # the same, machine readable
 remediator eval public --dataset google-2011 --path $D/google-2011 --judges 60 --llm-model llama3.1:8b
@@ -115,3 +127,54 @@ plain re-run would help. Both are machine reading; no person labelled anything. 
 of the rules: sample, read, count agreement (the numbers are in the evaluation report, not
 here). Only identifiers and short keyword rules are in the repository; the collected text
 and every item's URL, licence and author credit stay in the data directory.
+
+## The catalog review, the exception graph and the components (second round)
+
+- **Review.** `catalog_review.csv` holds a second reader's answers (32 unsafe mappings, 97
+  disagreements, with a URL each). `catalog.apply_review()` applies them: an unsafe mapping
+  is made conservative (and gets a regression test in `tests/test_catalog_review.py`), a
+  disagreement is adopted only with a source and only when it does not loosen safety (11
+  were rejected, with the reason in the file), an unreviewed low-confidence row becomes
+  `needs-evidence` (escalate / depends). Provenance `codex-reviewed`; the evidence URL is a
+  column of `catalog_map.csv` and is carried into the graph. A new metric,
+  `rerun_allowed_where_the_answer_is_stop`, counts rows whose settled answer is no/depends
+  while the classifier's type still allows a re-run (it was 20 of 2,298, it is 7).
+- **Graph.** `remediator graph load-exceptions` turns every catalog row into an Exception
+  node with candidate fixes, evidence URLs and corpus occurrence counts (docs/ontology.md,
+  section 10); `remediator graph exception-coverage` is the per-project and version table.
+- **Components.** `catalog_components.csv` (written by `components.py`) holds 346 pinned
+  entries for the other components the stack runs on: S3 error codes, SeaweedFS (the codes
+  of its own error table), Polaris, the Iceberg REST error model, iceberg-rust and OpenDAL,
+  PostgreSQL SQLSTATEs with psycopg and SQLAlchemy, StarRocks over the MySQL protocol with
+  PyMySQL, Keycloak's OIDC errors, boto3/botocore, requests/urllib3, paramiko, the AWS SDK
+  v2, pyarrow filesystems, s3fs, S3A, Docker, Spark Standalone, the spark-operator
+  application states, Kubernetes, NGINX, OAuth2 Proxy, FastAPI/Uvicorn, Prometheus,
+  Grafana, Vector, Superset, Paimon and Lance. All `agent-judged` (or `needs-evidence`
+  where the author was not sure): a plain re-run is allowed only where the request was
+  refused before it ran (a throttle, a refused connection, an expired token); a broken
+  connection, a timeout and every 5xx that may have run are `depends` and end with a person.
+- **Rule changes** (all measured on dev, the classifier is the Spark job type and the
+  Airflow task type): auth 401/403, S3A access denied, OOM-named Spark conditions and
+  `INTERNAL_ERROR_*`, `FAILED_JDBC.CONNECTION`, Python `ConnectionError`/`TimeoutError`,
+  the PyIceberg vocabulary, `node_lost`/`host_unreachable` (escalate) instead of treating a
+  lost node as a retry, and an incident window per resource kind
+  (`config.window_for`: node 30 min, catalog and object store 10 min).
+
+## More sources, each with its own held-out
+
+The split is by a stable hash of the source's own unit (application for Hadoop traces,
+template for Loghub-2.0, repository for GHALogs; 35% held out), and `--split final` is
+looked at once after the settings are fixed.
+
+- **Loghub-2.0** (Hadoop, Spark, ZooKeeper; HDFS not fetched, 320 MB): the warning and
+  error lines of real logs, each judged alone. No cause label exists, so it measures
+  coverage, not accuracy: the share of those lines (and of their templates) the classifier
+  gives a type other than `unknown`, and the most frequent unknown templates, which are
+  the candidates for new patterns. A line judged alone is the hardest case for a
+  classifier written to read whole logs, and most warnings are not failures.
+- **GHALogs** (CI runs of public repositories): from run metadata only. A run keeps its last
+  attempt and the number of attempts; the share of runs run again that ended in success,
+  the share of runs never run again that did, and, for a first run that failed, the share
+  whose next run on the same commit succeeded. A bar for "a re-run helps", not a test of the
+  classifier; a CI failure is not a batch failure, and runs that were run again are
+  selected (a person chose to).
