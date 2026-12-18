@@ -133,8 +133,7 @@ def test_offheap_allocation(healthy):
     ("broadcast_timeout", "broadcast_timeout"),
     ("no_space", "disk_space"),
     ("s3_pool", "s3_throttle"),
-    ("fetch_failed", "shuffle_fetch"),
-    ("heartbeat_timeout", "executor_lost"),
+        ("heartbeat_timeout", "executor_lost"),
 ])
 def test_non_memory_signals(healthy, flag, code):
     healthy["log"][flag] = True
@@ -182,7 +181,10 @@ def test_named_types(evidence, ruleset, fixture):
 def test_every_seeded_named_type_has_a_fixture(ruleset):
     seeded = {s[0] for s in patterns.SIGNATURES} | {
         "image_pull", "pod_unschedulable", "quota_exceeded", "pod_evicted"}
-    assert seeded == {code for code, _, _ in NAMED.values()}
+    # permission_denied, auth_rejected, connection_lost, hdfs_safemode and the two memory
+    # settings are read by name too, and tested in test_named_modes and
+    # test_spark_conditions_read_by_name
+    assert seeded - {"permission_denied", "auth_rejected", "connection_lost", "hdfs_safemode", "host_unreachable",                     "heap", "driver"} == {code for code, _, _ in NAMED.values()}
     assert all(ruleset(code)[1] for code in seeded)
 
 
@@ -227,17 +229,20 @@ def _with(ev, cls, message):
      "Found conflicting files that can contain records matching true",
      ("commit_conflict", "validation_conflict")),
     ("org.apache.iceberg.exceptions.ForbiddenException", "Forbidden: not allowed",
-     ("auth_expired", "rest_403")),
+     ("permission_denied", "rest_403")),
+    ("org.apache.iceberg.exceptions.NotAuthorizedException", "Not authorized: Unauthorized",
+     ("auth_rejected", "rest_401")),
     ("software.amazon.awssdk.services.s3.model.S3Exception",
      "The provided token has expired. (Service: S3, Status Code: 400)",
      ("auth_expired", "storage_token_expired")),
     ("org.apache.iceberg.exceptions.ServiceUnavailableException", "Service unavailable",
      ("catalog_unavailable", "rest_503")),
-    ("org.apache.iceberg.exceptions.NotFoundException", "File does not exist: s3a://w/t/d.parquet",
-     ("data_format", "missing_data_file")),
     ("java.io.FileNotFoundException", "No such file or directory: s3a://lake/orders/dt=2026-11-20",
      ("source_missing", "path_not_found")),
-    ("java.net.SocketException", "Connection reset", ("network_transient", "connection_reset")),
+    ("java.net.SocketException", "Connection reset", ("connection_lost", "connection_reset")),
+    ("java.net.SocketTimeoutException", "Read timed out", ("connection_lost", "socket_timeout")),
+    ("org.apache.hadoop.hdfs.server.namenode.SafeModeException",
+     "Cannot create file. Name node is in safe mode.", ("hdfs_safemode", "name_node_safe_mode")),
     ("io.fabric8.kubernetes.client.KubernetesClientException",
      'pods "x-exec-1" is forbidden: exceeded quota: spark-quota, requested: limits.memory=1433Mi',
      ("quota_exceeded", "executor")),
@@ -260,7 +265,7 @@ def test_a_lost_local_file_is_not_a_missing_source(healthy):
     assert classify(ev)["error_code"] == "unknown"
 
 
-@pytest.mark.parametrize("fixture", ["commit_conflict", "network_unknown_host",
+@pytest.mark.parametrize("fixture", ["commit_conflict", "network_connection_refused",
                                      "path_not_found", "class_not_found"])
 def test_a_memory_signal_wins_over_every_named_type(evidence, fixture):
     """A dying executor leaves resets, lost files and failed commits behind it."""
@@ -287,9 +292,41 @@ def test_catalog_error_is_not_read_as_a_bare_network_error(evidence):
 
 
 def test_network_error_next_to_a_fetch_failure_keeps_the_shuffle_lever(evidence):
-    ev = evidence("network_unknown_host")
+    ev = evidence("network_connection_refused")
     ev["log"]["fetch_failed"] = True
+    ev["log"]["exceptions"].append({"class": "org.apache.spark.shuffle.FetchFailedException",
+                                    "message": "Failed to connect to host-1/10.0.0.5:7337"})
     assert classify(ev)["error_code"] == "shuffle_fetch"
+
+
+# ---------------------------------------------------------------- cross-review (docs/evaluation.md)
+# Each of these was read as a plain retry or a setting to move; the review found the
+# request may have landed, or that the setting cannot help. They are read, and escalate.
+
+@pytest.mark.parametrize("cls,message", [
+    ("java.net.UnknownHostException", "source-db.data.svc.cluster.local"),
+    ("java.net.NoRouteToHostException", "No route to host"),
+    ("org.apache.hadoop.ipc.StandbyException", "Operation category READ is not supported in state standby"),
+    ("org.apache.iceberg.exceptions.RESTException", "Error occurred while processing GET request"),
+])
+def test_names_the_review_found_unsafe_to_retry_are_not_read_as_transient(healthy, cls, message):
+    assert classify(_with(healthy, cls, message))["error_code"] not in (
+        "network_transient", "catalog_unavailable")
+
+
+def test_a_fetch_failure_without_a_failed_transfer_keeps_no_shuffle_lever(healthy):
+    """A block that is gone is not brought back by more fetch retries."""
+    ev = _with(healthy, "org.apache.spark.shuffle.FetchFailedException",
+               "Missing an output location for shuffle 3")
+    ev["log"]["fetch_failed"] = True
+    assert classify(ev)["error_code"] != "shuffle_fetch"
+
+
+@pytest.mark.parametrize("flag", ["node_lost", "executor_lost_failure"])
+def test_a_lost_executor_alone_does_not_move_the_network_timeout(healthy, flag):
+    """Only a heartbeat timeout says a longer timeout would have helped."""
+    healthy["log"][flag] = True
+    assert classify(healthy)["error_code"] != "executor_lost"
 
 
 def test_eviction_is_not_read_as_a_container_oom(evidence):
@@ -354,3 +391,20 @@ def test_pod_signal_reads_why_a_pod_never_ran():
     sig = collector.pod_signal(pod({"phase": "Succeeded", "containerStatuses": [
         {"state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]}))
     assert (sig["exit_code"], sig["pod_reason"], sig["disruption"]) == (0, None, None)
+
+
+@pytest.mark.parametrize("condition,expected", [
+    ("CANNOT_LOAD_FUNCTION_CLASS", ("dependency_missing", "class_not_found")),
+    ("AVRO_DATA_SOURCE_NOT_ENABLED", ("dependency_missing", "library_not_loaded")),
+    ("MALFORMED_VARIANT", ("data_format", "bad_input")),
+    ("INVALID_VARIANT_FROM_PARQUET.MISSING_FIELD", ("data_format", "bad_input")),
+    ("INVALID_EXECUTOR_MEMORY.CONFIG_MEMORY", ("heap", "invalid_executor_memory")),
+    ("INVALID_DRIVER_MEMORY.SYSTEM_MEMORY", ("driver", "invalid_driver_memory")),
+])
+def test_spark_conditions_read_by_name(healthy, condition, expected):
+    """Conditions the catalog review settled: the condition's own name says what to do."""
+    from remediator.jobtypes.spark import collector
+    text = (f"org.apache.spark.SparkException: [{condition}] something about it\n")
+    healthy["log"] = {**healthy["log"], **collector.parse_log(text), "excerpt": text}
+    got = classify(healthy)
+    assert (got["error_code"], got["failure_mode"]) == expected

@@ -16,6 +16,8 @@ wording. The first matching line wins:
                                 server"; the task body never ran
     permission_denied           PermissionError, "[Errno 13] Permission denied"
     service_unreachable         ConnectionRefusedError, "[Errno 111] Connection refused"
+    connection_lost             ConnectionResetError, BrokenPipeError, ConnectionError,
+                                TimeoutError: the other side may have acted; a human decides
     http_read_timeout           ReadTimeout / "Read timed out", or the task SDK's
                                 API_SERVER_ERROR with exception_type ReadTimeout
 
@@ -48,6 +50,11 @@ EXIT_RE = re.compile(r"(?:return code|exit code|exit status|returncode)[ =:]+(-?
 ERRNO_RE = re.compile(r"\[Errno (\d+)\]")
 # Exception class names that may be stored as a signal: Python's own and Airflow's.
 EXCEPTIONS = ("PermissionError", "ConnectionRefusedError", "ConnectionError", "TimeoutError",
+              "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+              "CommitFailedException", "CommitStateUnknownException", "ServiceUnavailableError",
+              "ServerError", "AuthorizationExpiredError", "UnauthorizedError", "ForbiddenError",
+              "TooManyRequestsError", "RESTError", "NotInstalledError", "ModuleNotFoundError",
+              "ImportError",
               "ReadTimeout", "ConnectTimeout", "URLError", "HTTPError", "FileNotFoundError",
               "OSError", "RuntimeError", "ValueError", "KeyError", "AirflowRuntimeError",
               "AirflowException", "AirflowTaskTimeout", "AirflowSensorTimeout",
@@ -59,6 +66,17 @@ ERRNOS = (2, 13, 104, 110, 111, 113)
 # (exception class names, lower-case phrases). A class matches by its last name part;
 # a phrase matches anywhere in "class: message" of the failure or one of its causes.
 VOCABULARY = {
+    # PyIceberg's REST client (pyiceberg.exceptions) and the Python import errors.
+    "commit_conflict": (("CommitFailedException",), ()),
+    # A 5xx on a catalog call: the task log does not say whether it was a read or a
+    # commit, and a commit may have landed, so these are read as an unknown outcome.
+    "commit_state_unknown": (("CommitStateUnknownException", "ServiceUnavailableError",
+                              "ServerError"), ()),
+    "auth_expired": (("AuthorizationExpiredError",), ()),
+    "auth_rejected": (("UnauthorizedError",), ()),
+    "catalog_throttled": (("TooManyRequestsError",), ()),
+    "dependency_missing": (("ModuleNotFoundError", "ImportError", "NotInstalledError",
+                            "AirflowOptionalProviderFeatureException"), ()),
     "upstream_failure_reported": (
         ("UpstreamTaskFailed", "UpstreamFailed", "UpstreamFailure", "UpstreamTaskFailure"),
         ("upstream task", "upstream_failed", "upstream failed", "upstream failure",
@@ -70,7 +88,7 @@ VOCABULARY = {
          "lag exceeded", "lag threshold", "is lagging", "data is older than", "is too old",
          "is behind by", "no new data", "latest partition is older")),
     "validation_failed": (
-        ("ValidationError", "DataValidationError", "DataQualityError", "DataQualityCheckFailed",
+        ("ValidationError", "ValidationException", "ParamValidationError", "DataValidationError", "DataQualityError", "DataQualityCheckFailed",
          "ExpectationValidationError", "SchemaValidationError", "CheckFailure"),
         ("data quality", "validation failed", "validation check", "data validation",
          "tests have failed", "test failed", "expectations failed", "expectation failed",
@@ -80,7 +98,7 @@ VOCABULARY = {
         ("ssh operator error", "ssh command failed", "remote command failed",
          "remote command exited")),
     "task_timeout": (
-        ("AirflowTaskTimeout", "AirflowSensorTimeout", "TimeoutExpired"),
+        ("AirflowTaskTimeout", "AirflowSensorTimeout", "TimeoutExpired", "TaskDeferralTimeout"),
         ("timeout, pid", "sensor has timed out", "exceeded execution_timeout")),
 }
 UPSTREAM_NAMES = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
@@ -216,9 +234,7 @@ def classify(ev: dict) -> dict:
     # 3) Nothing listens at the address: the service is down or not up yet.
     # (reset, aborted and broken-pipe are the same trouble one step later: the service was
     # there and went away; Python's own names and errnos 104 and 32)
-    if _has(texts, "ConnectionRefusedError", "[Errno 111]", "Connection refused",
-            "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
-            "[Errno 104]", "[Errno 32]"):
+    if _has(texts, "ConnectionRefusedError", "[Errno 111]", "Connection refused"):
         return out("service_unreachable", "connection_refused",
                    "a connection the task opened was refused")
     # 4) The other side accepted and did not answer in time.
@@ -227,6 +243,27 @@ def classify(ev: dict) -> dict:
         return out("http_read_timeout",
                    "scheduler_api" if "API_SERVER_ERROR" in hit else "http",
                    "a request the task sent was not answered in time")
+    # 4b) A connection that was made and then broke, or a timeout that is no HTTP read
+    # timeout: the other side may have done what was asked. Recognised, and left to a
+    # human, because a re-run of a write can write twice.
+    hit = _has(texts, "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+               "[Errno 104]", "[Errno 32]", "ConnectionError", "TimeoutError")
+    if hit:
+        return out("connection_lost", "connection_broke",
+                   "a connection broke or timed out after it was made: the other side may have acted")
+    # 4c) PyIceberg's REST client. Credentials: a 403 is a permission, a 401 may be wrong
+    # credentials, only a 419 says expired.
+    if _has(texts, "ForbiddenError"):
+        return out("permission_denied", "forbidden", "the catalog refused the request (403)")
+    for code, mode, line in (
+            ("commit_conflict", "commit_failed", "the table's metadata changed under the commit"),
+            ("commit_state_unknown", "rest_outcome_unknown",
+             "the catalog's answer to a request is missing or a 5xx: a commit may have landed"),
+            ("auth_expired", "rest_419", "the catalog says the authorization expired"),
+            ("auth_rejected", "rest_401", "the catalog rejected the credentials (401)"),
+            ("catalog_throttled", "rest_429", "the catalog asked for a lower request rate")):
+        if _by_vocabulary(texts, code):
+            return out(code, mode, line)
     # 5) The task's own wording: a closed vocabulary of exception classes and phrases.
     # The upstream report first: its message names the failed task and may say anything.
     hit = _by_vocabulary(texts, "upstream_failure_reported")
@@ -252,6 +289,8 @@ def classify(ev: dict) -> dict:
                    "an ssh command exited non-zero" + (f" ({code})" if code else ""))
     if _by_vocabulary(texts, "task_timeout"):
         return out("task_timeout", "deadline", "the task ran past its deadline")
+    if _by_vocabulary(texts, "dependency_missing"):
+        return out("dependency_missing", "python_import", "a module or optional feature is missing")
     why.append("no signal matched any rule")
     why.extend(f"last error line: {line[:160]}" for line in (task.get("error_lines") or [])[-3:])
     return {"error_code": "unknown", "failure_mode": None, "evidence": why,

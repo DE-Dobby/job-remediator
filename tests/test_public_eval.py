@@ -13,10 +13,12 @@ def A(group, n, outcome, end, text="", label=None, machine="m1", dataset="hadoop
 
 
 def test_yarn_wording_of_a_lost_node_and_a_full_disk_is_classified():
-    assert judge.judge("Container released on a *lost* node")["error_code"] == "executor_lost"
+    # a lost node alone is not read as an executor timeout: the old process may still write
+    assert judge.judge("Container released on a *lost* node")["error_code"] == "node_lost"
+    assert judge.judge("Container released on a *lost* node")["allow"] is False
     assert judge.judge("Error: java.io.IOException: There is not enough space on the disk"
                        )["error_code"] == "disk_space"
-    assert judge.judge("java.net.NoRouteToHostException: No Route to Host from a to b"
+    assert judge.judge("java.net.ConnectException: Connection refused"
                        )["error_code"] == "network_transient"
     assert judge.judge("something odd")["error_code"] == "unknown"
     assert judge.judge("something odd")["allow"] is False
@@ -31,17 +33,18 @@ def test_google_eviction_is_pod_evicted_and_a_plain_failure_is_unknown():
 
 def test_classification_counts_unmappable_labels_and_never_hides_them():
     rows = evaluate.classify([
-        A("a/1", 0, "failed", 1, "Container released on a *lost* node", "machine_down"),
+        A("a/1", 0, "failed", 1, "org.apache.hadoop.net.ConnectTimeoutException: 20000 millis timeout",
+          "machine_down"),
         A("a/2", 0, "failed", 2, "java.io.IOException: There is not enough space on the disk",
           "machine_down"),                                  # wrong type for the label
         A("a/3", 0, "failed", 3, "nothing known", "disk_full"),
-        A("a/4", 0, "failed", 4, "Container released on a *lost* node", "normal"),
+        A("a/4", 0, "failed", 4, "org.apache.hadoop.net.ConnectTimeoutException: x", "normal"),
         A("a/5", 0, "success", 5, "", "disk_full")])        # not a failure: not judged
     rep = evaluate.classification_report(rows)
     assert (rep["n_failed"], rep["n_mapped"], rep["excluded"]) == (4, 3, {"normal": 1})
     assert rep["accuracy_over_mapped"]["k"] == 1 and rep["accuracy_over_mapped"]["n"] == 3
     assert rep["unknown_rate"]["k"] == 1
-    assert rep["per_type_precision"]["executor_lost"]["p"] == 1.0
+    assert rep["per_type_precision"]["network_transient"]["p"] == 1.0
     assert rep["per_type_precision"]["disk_space"]["p"] == 0.0
     assert rep["per_label"]["disk_full"]["recall"]["k"] == 0
 
@@ -57,7 +60,7 @@ def test_decision_points_skip_a_failure_with_no_next_attempt_and_a_killed_next()
 
 def test_the_rules_answer_stops_at_the_products_retry_cap():
     from remediator import config
-    atts = [A("t", i, "failed", 10 + i, "java.net.NoRouteToHostException: x") for i in range(5)]
+    atts = [A("t", i, "failed", 10 + i, "java.net.ConnectException: Connection refused") for i in range(5)]
     atts.append(A("t", 5, "success", 99))
     allow = [p["allow"] for p in evaluate.decision_points(atts)]
     assert allow == [i < config.MAX_ASIS_RETRIES for i in range(5)]
@@ -67,7 +70,7 @@ def test_rerun_report_scores_every_policy_on_the_same_later_rows():
     atts = []
     for i in range(200):
         ok = i % 2 == 0
-        atts += [A(f"t{i}", 0, "failed", 100 + i, "java.net.NoRouteToHostException: x",
+        atts += [A(f"t{i}", 0, "failed", 100 + i, "java.net.ConnectException: Connection refused",
                    machine=f"m{i % 3}"),
                  A(f"t{i}", 1, "success" if ok else "failed", 100 + i + 5, machine=f"m{i % 3}")]
     pts = evaluate.decision_points(atts)
@@ -161,12 +164,14 @@ def test_catalog_expectations_and_the_exported_table(tmp_path):
     assert "[PATH_NOT_FOUND]" in line and "<" not in line
     assert catalog.classify_java("CommitFailedException") == "commit_conflict"
     assert catalog.classify_java("ConnectTimeoutException") == "network_transient"
-    assert catalog.classify_py("ConnectionResetError") == "service_unreachable"
+    assert catalog.classify_py("ConnectionResetError") == "connection_lost"
+    assert catalog.classify_py("ConnectionRefusedError") == "service_unreachable"
     rows = [{"id": "X", "expected": None, "got": "unknown", "rerun": "depends", "project": "airflow"},
             {"id": "Y", "expected": "heap", "got": "heap", "rerun": "with_change", "project": "airflow"}]
     csv_text = catalog.export_map(rows)
     assert csv_text.splitlines()[0].startswith("project,id,our_type,rerun,provenance")
-    assert all("agent-judged" in l for l in csv_text.splitlines()[1:])
+    assert csv_text.splitlines()[0].endswith("review,evidence_url")
+    assert all("agent-judged" in l for l in csv_text.splitlines()[1:])   # no review applied here
 
 
 def test_corpus_labels_the_cause_not_the_error():
@@ -183,7 +188,7 @@ def test_corpus_items_are_read_split_by_time_and_scored(tmp_path):
     for i in range(8):
         rows.append({"source": "stackoverflow", "id": f"so-{i}", "url": "u", "license": "CC BY-SA",
                      "created": 1000 + i, "title": "t",
-                     "body_html": "<pre><code>java.net.NoRouteToHostException: No Route to Host</code></pre>",
+                     "body_html": "<pre><code>java.net.ConnectException: Connection refused</code></pre>",
                      "answer_html": "<p>Add the dependency with --packages</p>"})
     (tmp_path / "so.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     dev = corpus.report(str(tmp_path), "dev")

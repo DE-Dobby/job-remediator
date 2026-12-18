@@ -310,7 +310,7 @@ def test_the_upstream_task_is_read_from_the_message():
 def test_every_vocabulary_type_has_a_rule_in_the_seed(ruleset):
     for code in airflow_task.VOCABULARY:
         retryable, rows = ruleset(code)
-        assert rows and rows[0]["action"] in ("escalate", "retry_after")
+        assert rows and rows[0]["action"] in ("escalate", "retry_after", "retry")
 
 
 @pytest.mark.parametrize("cls,message,code", [

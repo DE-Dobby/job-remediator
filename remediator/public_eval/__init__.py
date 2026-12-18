@@ -114,6 +114,8 @@ def render(r: dict) -> str:
                      f"  not failures {v['not_failures']}")
             L.append(f"  {'':<24} deterministic/by design as expected "
                      f"{_fmt(v['deterministic_or_unknown_by_design'])}")
+            L.append(f"  {'':<24} a re-run still allowed where the answer is no/depends "
+                     f"{_fmt(v['rerun_allowed_where_the_answer_is_stop'])}")
             if v["typed_missed"]:
                 L.append(f"  {'':<24} missed: {'; '.join(v['typed_missed'][:6])}")
         L.append("per type, over all identifiers:")

@@ -113,10 +113,10 @@ ERROR_CLASS = {
     "skew_agg": "java.lang.OutOfMemoryError",
     "udf_oom_killed": "org.apache.spark.SparkException",
     "udf_pyspark_memory": "numpy.core._exceptions._ArrayMemoryError",
-    "auth_expired": "org.apache.iceberg.exceptions.NotAuthorizedException",      # was py4j
+    "auth_expired": "software.amazon.awssdk.services.s3.model.S3Exception",           # was py4j
     "catalog_unavailable": "org.apache.iceberg.exceptions.RESTException",        # was py4j
     "commit_conflict": COMMIT_FAILED,                                            # was py4j
-    "network_unknown_host": "org.postgresql.util.PSQLException",                 # was py4j
+    "network_connection_refused": "org.postgresql.util.PSQLException",                 # was py4j
     "commit_state_unknown": "org.apache.iceberg.exceptions.CommitStateUnknownException",
     "class_not_found": "java.lang.RuntimeException",
     "executor_evicted": "org.apache.spark.shuffle.FetchFailedException",

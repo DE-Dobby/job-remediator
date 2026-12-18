@@ -277,8 +277,11 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('auth_expired',         1, 'retry',       NULL, 1),
   ('catalog_unavailable',  1, 'retry',       NULL, NULL),
   ('network_transient',    1, 'retry',       NULL, NULL),
-  -- The usual cause at night is an upstream job that has not finished writing.
-  ('source_missing',       1, 'retry_after', 600,  NULL),
+  -- The path may be late (an upstream job has not finished writing) or wrong (a typo, a
+  -- stale cache, a replaced source): the error text does not say which, so a human looks.
+  -- Whether to wait is known only from the upstream run (graph Q2), and the graph never
+  -- turns an escalation into a re-run (docs/ontology.md, 6.6).
+  ('source_missing',       1, 'escalate',    NULL, NULL),
   ('data_format',          1, 'escalate',    NULL, NULL),
   ('dependency_missing',   1, 'escalate',    NULL, NULL),
   -- The kubelet already retried the pull with back-off before this was collected.
@@ -289,7 +292,9 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('pod_unschedulable',    1, 'escalate',    NULL, NULL),
   -- Quota frees up when other jobs in the namespace finish.
   ('quota_exceeded',       1, 'retry_after', 300,  NULL),
-  ('pod_evicted',          1, 'retry',       NULL, NULL)
+  -- Node pressure that evicted the pod may still be there, and the old process may still
+  -- be writing: wait before the re-run (the re-run safety check still applies).
+  ('pod_evicted',          1, 'retry_after', 120,  NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 -- Failures an Airflow task log shows about the task itself (the airflow_log collector).
@@ -477,3 +482,55 @@ WHERE error_code = 'commit_conflict' AND priority = 1 AND allowed_delays IS NULL
 UPDATE remediation_rules SET jitter_s = 60
 WHERE error_code = 'commit_conflict' AND priority = 1 AND action = 'retry_after'
   AND jitter_s IS NULL;
+
+-- Jitter for the evicted pods' wait, so a node's pods do not all come back at once.
+UPDATE remediation_rules SET jitter_s = 60
+WHERE error_code = 'pod_evicted' AND priority = 1 AND action = 'retry_after'
+  AND jitter_s IS NULL;
+
+-- Conservative kinds added by the cross-review of the exception catalog
+-- (docs/evaluation.md): names that were read as 'retry' although the request may have
+-- landed, or the credentials may simply be wrong. Each is recognised, and each is a
+-- human's, except the two whose second try is known to be a different one.
+INSERT INTO error_types (error_code, name, detect_summary, retryable, provenance) VALUES
+  -- A connection broke after it was made (Python ConnectionResetError, BrokenPipeError,
+  -- ConnectionAbortedError, TimeoutError; java.net.SocketTimeoutException, "Connection
+  -- reset"): the other side may have done what was asked. Retrying a write can write twice.
+  ('connection_lost',     'a connection broke or timed out after it was made',
+   'ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ConnectionError, TimeoutError, SocketTimeoutException or "Connection reset"',
+   false, 'by_name'),
+  -- Iceberg REST: a 401 is also what wrong credentials get; refreshing is the token
+  -- library's job and is not visible in the logs. 403 is permission_denied.
+  ('auth_rejected',       'the service rejected the credentials',
+   'NotAuthorizedException or NotAuthorizedError / UnauthorizedError (HTTP 401) in the log',
+   false, 'by_name'),
+  -- YARN: "Container released on a *lost* node" (ContainerExitStatus.ABORTED); Kubernetes:
+  -- NodeNotReady, NodeLost. The node is gone from the cluster's view, and the old process
+  -- may still be running and writing on it: a human checks that it is gone first.
+  ('node_lost',           'the node the work ran on was lost',
+   '"Container released on a *lost* node" in the log',
+   false, 'by_name'),
+  -- java.net.UnknownHostException, NoRouteToHostException. Hadoop's S3A treats both as
+  -- fail-fast: a name or a route to fix, not a moment to wait out.
+  ('host_unreachable',    'a host name does not resolve or has no route',
+   'UnknownHostException or NoRouteToHostException in the log',
+   false, 'by_name'),
+  -- PyIceberg: TooManyRequestsError (HTTP 429). The request was refused before it ran.
+  ('catalog_throttled',   'the REST catalog asked for a lower request rate',
+   'TooManyRequestsError (HTTP 429) in the task log',
+   true, 'by_name'),
+  -- HDFS: org.apache.hadoop.hdfs.server.namenode.SafeModeException; the name node is
+  -- read-only until enough blocks are reported.
+  ('hdfs_safemode',       'the HDFS name node is in safe mode',
+   'SafeModeException in the log',
+   true, 'by_name')
+ON CONFLICT (error_code) DO NOTHING;
+
+INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
+  ('connection_lost',     1, 'escalate',    NULL, NULL),
+  ('node_lost',           1, 'escalate',    NULL, NULL),
+  ('host_unreachable',    1, 'escalate',    NULL, NULL),
+  ('auth_rejected',       1, 'escalate',    NULL, NULL),
+  ('catalog_throttled',   1, 'retry_after', 120,  2),
+  ('hdfs_safemode',       1, 'retry_after', 300,  2)
+ON CONFLICT (error_code, priority) DO NOTHING;

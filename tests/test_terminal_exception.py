@@ -16,7 +16,7 @@ UNKNOWN_HOST = ("py4j.protocol.Py4JJavaError: An error occurred while calling o6
                 ": org.apache.spark.SparkException: Job aborted due to stage failure: "
                 "Task 3 failed\n"
                 "\tat org.apache.spark.scheduler.DAGScheduler.abortStage(DAGScheduler.scala:2898)\n"
-                "Caused by: java.net.UnknownHostException: minio.storage.svc\n"
+                "Caused by: java.net.ConnectException: Connection refused (Connection refused)\n"
                 "\tat java.net.InetAddress.getAllByName0(InetAddress.java:1281)\n")
 COMMIT_FAILED = ("py4j.protocol.Py4JJavaError: An error occurred while calling o68.overwritePartitions.\n"
                  ": org.apache.iceberg.exceptions.CommitFailedException: Cannot commit "
@@ -39,13 +39,13 @@ def test_a_class_probed_earlier_does_not_name_a_commit_conflict(healthy):
 
 
 def test_a_commit_retried_earlier_does_not_name_a_network_failure(healthy):
-    assert _classify(healthy, RETRIED + UNKNOWN_HOST) == ("network_transient", "unknown_host")
+    assert _classify(healthy, RETRIED + UNKNOWN_HOST) == ("network_transient", "connection_refused")
 
 
 def test_the_cause_under_the_terminal_exception_is_read():
     chain = collector.parse_log(UNKNOWN_HOST)["failing_chain"]
     assert [e["class"] for e in chain] == ["org.apache.spark.SparkException",
-                                           "java.net.UnknownHostException"]
+                                           "java.net.ConnectException"]
 
 
 def test_without_a_terminal_exception_every_exception_is_read(healthy):

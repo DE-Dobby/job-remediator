@@ -40,5 +40,5 @@ def test_jitter_is_bounded_deterministic_and_optional():
 
 
 def test_a_rule_without_jitter_keeps_its_exact_delay(world):
-    _, _, d = world["play"]("orders_daily", "r1", {1: "path_not_found"})
-    assert d.delay_s == 600
+    _, _, d = world["play"]("orders_daily", "r1", {1: "quota_exceeded"})
+    assert d.delay_s == 300

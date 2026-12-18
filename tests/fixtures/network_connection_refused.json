@@ -52,8 +52,8 @@
     "message": "The connection attempt failed."
    },
    {
-    "class": "java.net.UnknownHostException",
-    "message": "source-db.data.svc.cluster.local"
+    "class": "java.net.ConnectException",
+    "message": "Connection refused (Connection refused)"
    }
   ],
   "error_classes": [],
@@ -82,7 +82,7 @@
   "non_resource_class": null,
   "non_resource_exception": null,
   "first_error": "py4j.protocol.Py4JJavaError: An error occurred while calling o39.jdbc.",
-  "excerpt": "py4j.protocol.Py4JJavaError: An error occurred while calling o39.jdbc.\n: org.postgresql.util.PSQLException: The connection attempt failed.\nCaused by: java.net.UnknownHostException: source-db.data.svc.cluster.local"
+  "excerpt": "py4j.protocol.Py4JJavaError: An error occurred while calling o39.jdbc.\n: org.postgresql.util.PSQLException: The connection attempt failed.\nCaused by: java.net.ConnectException: Connection refused (Connection refused)"
  },
  "history": {
   "failed_stages": [],

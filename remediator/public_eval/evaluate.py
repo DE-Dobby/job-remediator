@@ -19,8 +19,9 @@ from remediator.public_eval import judge as J
 # one fails), so network_transient counts as a right answer for it; 'disk_full' is
 # disk_space only.
 LABEL_MAP = {
-    "machine_down": {"executor_lost", "network_transient", "shuffle_fetch"},
-    "network_disconnection": {"network_transient"},
+    "machine_down": {"executor_lost", "network_transient", "shuffle_fetch", "node_lost",
+                     "host_unreachable", "connection_lost"},
+    "network_disconnection": {"network_transient", "host_unreachable", "connection_lost"},
     "disk_full": {"disk_space"},
 }
 EXCLUDED = {"normal": "no injected fault: an attempt failing here has no known cause"}

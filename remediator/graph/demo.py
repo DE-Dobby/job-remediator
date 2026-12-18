@@ -431,6 +431,13 @@ def scratch_schema(dsn: str | None, keep: bool = False, log=print):
     ledger.connect = lambda: psycopg2.connect(**params, options=f"-c search_path={schema}")
     try:
         dbinit.init(admin)
+        # The shipped rule escalates a missing input path. The demo's scenario B shows
+        # what the graph says about a late upstream, which matters to an operator who
+        # waits for late input, so the demo's scratch ledger is set up that way.
+        with admin.cursor() as cur:
+            cur.execute("UPDATE remediation_rules SET action = 'retry_after', delay_s = 600 "
+                        "WHERE error_code = 'source_missing'")
+        admin.commit()
         yield admin, schema
     finally:
         ledger.connect = saved

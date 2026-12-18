@@ -55,6 +55,14 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("dependency_missing", "binary_incompatible", "exc", ("AbstractMethodError",)),
     ("dependency_missing", "binary_incompatible", "exc", ("IncompatibleClassChangeError",)),
     ("dependency_missing", "binary_incompatible", "exc", ("UnsupportedClassVersionError",)),
+    # Spark's own conditions for a class, plugin or format library that is not there
+    ("dependency_missing", "class_not_found", "err", ("CANNOT_LOAD_CATALOG.PLUGIN_CLASS_NOT_FOUND",)),
+    ("dependency_missing", "class_not_found", "err", ("CANNOT_LOAD_FUNCTION_CLASS",)),
+    ("dependency_missing", "class_not_found", "err", ("CANNOT_LOAD_PROTOBUF_CLASS",)),
+    ("dependency_missing", "class_not_found", "err", ("UDT_CLASS_NOT_FOUND",)),
+    ("dependency_missing", "library_not_loaded", "err", ("AVRO_DATA_SOURCE_NOT_ENABLED",)),
+    ("dependency_missing", "library_not_loaded", "err", ("AVRO_NOT_LOADED_SQL_FUNCTIONS_UNUSABLE",)),
+    ("dependency_missing", "library_not_loaded", "err", ("PROTOBUF_NOT_LOADED_SQL_FUNCTIONS_UNUSABLE",)),
     ("dependency_missing", "python_import", "py", ("ModuleNotFoundError",)),
     ("dependency_missing", "python_import", "py", ("ImportError",)),
 
@@ -71,12 +79,32 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("data_format", "corrupt_file", "exc", ("ParquetDecodingException",)),
     ("data_format", "corrupt_file", "exc", ("is not a Parquet file",)),
     ("data_format", "corrupt_file", "exc", ("org.apache.orc.FileFormatException",)),
-    # Table metadata points at a file that is gone. Waiting does not bring it back.
-    ("data_format", "missing_data_file", "exc",
-     ("org.apache.iceberg.exceptions.NotFoundException",)),
+    # Input whose format, schema or stored integrity is wrong: the same data fails the same way
+    ("data_format", "bad_input", "err", ("AVRO_INCOMPATIBLE_READ_TYPE",)),
+    ("data_format", "bad_input", "err", ("CANNOT_PARSE_JSON_FIELD",)),
+    ("data_format", "bad_input", "err", ("CANNOT_PARSE_PROTOBUF_DESCRIPTOR",)),
+    ("data_format", "bad_input", "err", ("MALFORMED_CSV_RECORD",)),
+    ("data_format", "bad_input", "err", ("MALFORMED_PROTOBUF_MESSAGE",)),
+    ("data_format", "bad_input", "err", ("MALFORMED_VARIANT",)),
+    ("data_format", "bad_input", "err", ("INVALID_VARIANT_FROM_PARQUET",)),
+    ("data_format", "bad_input", "err", ("PARQUET_TYPE_ILLEGAL",)),
+    ("data_format", "bad_input", "err", ("PARQUET_TYPE_NOT_RECOGNIZED",)),
+    ("data_format", "bad_input", "err", ("CHECKPOINT_FILE_CHECKSUM_VERIFICATION_FAILED",)),
+    ("data_format", "bad_input", "err", ("STATE_STORE_ROW_CHECKSUM_VERIFICATION_FAILED",)),
+    # (Iceberg's NotFoundException is not read: a missing file does not show a corrupt one;
+    # check the path and the metadata)
+
+    ("heap", "oom_condition", "err", ("AGGREGATE_OUT_OF_MEMORY",)),
+    ("heap", "oom_condition", "err", ("POINTER_ARRAY_OUT_OF_MEMORY",)),
+    ("heap", "oom_condition", "err", ("CANNOT_LOAD_STATE_STORE.HDFS_STORE_PROVIDER_OUT_OF_MEMORY",)),
+    ("data_format", "bad_input", "err", ("PARQUET_CONVERSION_FAILURE",)),
+    # A memory setting below the minimum, said by the condition itself: deterministic
+    ("heap", "invalid_executor_memory", "err", ("INVALID_EXECUTOR_MEMORY",)),
+    ("driver", "invalid_driver_memory", "err", ("INVALID_DRIVER_MEMORY",)),
 
     # --- data source: the input is not there (yet)
     ("source_missing", "path_not_found", "err", ("PATH_NOT_FOUND",)),
+    ("source_missing", "path_not_found", "err", ("LOAD_DATA_PATH_NOT_EXISTS",)),
     ("source_missing", "path_not_found", "exc", ("Input path does not exist",)),
     # Only with a URI: a FileNotFoundException on a local path is a lost shuffle or
     # spill file, the consequence of a dead executor.
@@ -95,9 +123,14 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("s3_slowdown", "throttled_503", "exc", ("Please reduce your request rate",)),
     ("s3_slowdown", "throttled_503", "exc", ("Status Code: 503",)),
 
+    # S3A does not retry an access-denied: the permission is to be fixed
+    ("permission_denied", "s3a_access_denied", "exc", ("AccessDeniedException",)),
+
     # --- credentials that ran out
-    ("auth_expired", "rest_401", "exc", ("iceberg.exceptions.NotAuthorizedException",)),
-    ("auth_expired", "rest_403", "exc", ("iceberg.exceptions.ForbiddenException",)),
+    # 401 is also what wrong credentials get and a refresh is not visible in a log, so a
+    # human decides; 403 is a permission, which a second try does not change.
+    ("auth_rejected", "rest_401", "exc", ("iceberg.exceptions.NotAuthorizedException",)),
+    ("permission_denied", "rest_403", "exc", ("iceberg.exceptions.ForbiddenException",)),
     ("auth_expired", "storage_token_expired", "exc", ("ExpiredToken",)),
     ("auth_expired", "storage_token_expired", "exc", ("The provided token has expired",)),
 
@@ -105,24 +138,28 @@ SIGNATURES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("catalog_unavailable", "rest_503", "exc",
      ("iceberg.exceptions.ServiceUnavailableException",)),
     ("catalog_unavailable", "rest_5xx", "exc", ("iceberg.exceptions.ServiceFailureException",)),
-    ("catalog_unavailable", "rest_io", "exc", ("iceberg.exceptions.RESTException",)),
+    # (the bare RESTException is not read: it also stands for 405 and 406, and for a
+    # response lost in the middle of a commit)
     ("catalog_unavailable", "rest_io", "exc", ("org.apache.hc.", "Timeout")),
     ("catalog_unavailable", "rest_io", "exc", ("HttpHostConnectException",)),
     ("catalog_unavailable", "rest_io", "exc", ("NoHttpResponseException",)),
 
     # --- network
-    ("network_transient", "unknown_host", "exc", ("UnknownHostException",)),
-    ("network_transient", "connection_reset", "exc", ("Connection reset",)),
+    # Not read as transient: S3A fails these at once (a host name or a route that is
+    # wrong), so the name says to look, not to wait. A reset or a timeout after the
+    # connection was made may have reached the other side: a write could be done twice.
+    ("host_unreachable", "unknown_host", "exc", ("UnknownHostException",)),
+    ("host_unreachable", "no_route", "exc", ("NoRouteToHostException",)),
+    ("connection_lost", "connection_reset", "exc", ("Connection reset",)),
     ("network_transient", "connection_refused", "exc", ("java.net.ConnectException",)),
     ("network_transient", "connection_refused", "exc", ("Connection refused",)),
-    ("network_transient", "socket_timeout", "exc", ("SocketTimeoutException",)),
-    ("network_transient", "no_route", "exc", ("NoRouteToHostException",)),
+    ("connection_lost", "socket_timeout", "exc", ("SocketTimeoutException",)),
     # Hadoop's RPC client and name node (hadoop-common ConnectTimeoutException; HDFS HA
-    # StandbyException; SafeModeException while the name node starts): the next call,
-    # on the active node or later, goes through.
+    # StandbyException is the HA address or failover setting to look at, not read; a
+    # SafeModeException is read-only until the name node leaves safe mode: wait for it.
+    # A connect timeout never reached the other side.
     ("network_transient", "connect_timeout", "exc", ("ConnectTimeoutException",)),
-    ("network_transient", "name_node_standby", "exc", ("hadoop.ipc.StandbyException",)),
-    ("network_transient", "name_node_safe_mode", "exc", ("SafeModeException",)),
+    ("hdfs_safemode", "name_node_safe_mode", "exc", ("SafeModeException",)),
 )
 
 

@@ -38,6 +38,7 @@ def db(monkeypatch, evidence):
                   "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
                   "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql",
                   "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql", "15-ops-migrate-llm-judge.sql",
+                  "16-ops-migrate-conservative-rules.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -199,14 +200,14 @@ def test_a_job_declared_unsafe_is_not_rerun_unless_nothing_was_written(db):
          "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.events",
                       "write_mode": "append", "rerun_safe": "no"}]}])["opened"] == 1
     db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
-    submitted, refused = db["play"]("appender", "r1", {1: "executor_evicted", 2: None})
+    submitted, refused = db["play"]("appender", "r1", {1: "network_connection_refused", 2: None})
     assert (refused.action, len(submitted)) == ("escalate", 1)
     assert refused.reason.startswith("re-run refused: an output of this job is declared rerun_safe=no")
     _, adjust = db["play"]("appender", "r2", {1: "skew_agg"})
     assert adjust.action == "escalate"
     _, allowed = db["play"]("appender", "r3", {1: "quota_exceeded"})   # never submitted
     assert allowed.action == "retry_after" and "nothing was written" in allowed.reason
-    _, undeclared = db["play"]("other", "r1", {1: "executor_evicted"})
+    _, undeclared = db["play"]("other", "r1", {1: "network_connection_refused"})
     assert undeclared.action == "retry"
     assert db["q"]("""SELECT f.action, d.action, d.rerun_safe, d.rerun_refused, o.status,
                              f.decision, f.decision_reason = d.reason, d.candidate_id IS NULL

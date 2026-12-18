@@ -91,9 +91,9 @@ JAVA = {
     "ClassCastException": ("non_resource", "no"),
 }
 # Iceberg exceptions that are not failures of a run (a normal answer to a question)
-JAVA_NOT_FAILURES = {"AlreadyExistsException", "NamespaceNotEmptyException", "CleanableFailure",
-                     "DuplicateWAPCommitException", "CherrypickAncestorCommitException",
-                     "BadRequestException", "UnprocessableEntityException", "RuntimeIOException"}
+# (the review found the rest of the former list real failures: a request the caller did not
+# handle, or a check that stops a change from being applied twice)
+JAVA_NOT_FAILURES = {"CleanableFailure"}
 
 PY = {
     "AirflowTaskTimeout": ("task_timeout", "no"), "AirflowSensorTimeout": ("task_timeout", "no"),
@@ -125,7 +125,14 @@ PY_NOT_FAILURES = {"AirflowSkipException", "AirflowRescheduleException", "Airflo
                    "StopIteration", "StopAsyncIteration", "GeneratorExit", "KeyboardInterrupt",
                    "SystemExit", "BaseExceptionGroup", "ExceptionGroup", "Warning",
                    "AirflowClearedException", "AirflowProviderDeprecationWarning",
-                   "RemovedInAirflow4Warning", "RemovedInAirflow3Warning"}
+                   "RemovedInAirflow4Warning", "RemovedInAirflow3Warning",
+                   # warnings are warnings unless a configuration promotes them to errors
+                   "BytesWarning", "DeprecationWarning", "EncodingWarning", "FutureWarning",
+                   "ImportWarning", "PendingDeprecationWarning", "ResourceWarning",
+                   "RuntimeWarning", "SyntaxWarning", "UnicodeWarning", "UserWarning",
+                   # control signals and records of Airflow, not failures of a run
+                   "AirflowClusterPolicySkipDag", "DownstreamTasksSkipped",
+                   "DagRunTriggerException", "FileSyntaxError", "ErrorType"}
 
 K8S = {"OOMKilled": ("jvm_overhead", "with_change"), "Evicted": ("pod_evicted", "as_is"),
        "ImagePullBackOff": ("image_pull", "no"), "ErrImagePull": ("image_pull", "no"),
@@ -214,6 +221,37 @@ def _row(ident: str, expected: str | None, got: str, rerun: str, project: str) -
     return {"id": ident, "expected": expected, "got": got, "rerun": rerun, "project": project}
 
 
+def review() -> dict[tuple[str, str], dict]:
+    """The cross-review's decisions (catalog_review.csv): per (project, id) the type and
+    re-run answer that were settled, whether the reviewer's proposal was adopted or
+    rejected, why, and the reviewer's source URL. Rows the review does not list were
+    agreed with."""
+    import csv
+    path = os.path.join(os.path.dirname(__file__), "catalog_review.csv")
+    with open(path, encoding="utf-8", newline="") as f:
+        return {(r["project"], r["id"]): r for r in csv.DictReader(f)}
+
+
+def apply_review(rows: list[dict]) -> list[dict]:
+    """Put the review into the rows: the settled expectation, and for every row how it was
+    reviewed (`agreed`, `adopted`, `rejected`, or `needs-evidence` for the low-confidence
+    ones nobody could settle) with the reviewer's URL."""
+    decided = review()
+    for r in rows:
+        d = decided.get((r["project"], r["id"]))
+        r["review"], r["evidence"] = "agreed", ""
+        if d:
+            r["review"], r["evidence"] = d["decision"], d["evidence_url"]
+            if d["decision"] == "adopted":
+                r["expected"], r["rerun"] = d["type"], d["rerun"]
+            else:       # rejected: the reviewer's proposal was looser than the current answer
+                r["rerun"] = "depends" if r["rerun"] == "as_is" else r["rerun"]
+        elif r["rerun"] == "depends" and r["expected"] not in ("not_a_failure",):
+            # a low-confidence mapping nobody could settle: escalate until there is evidence
+            r["review"] = "needs-evidence"
+    return rows
+
+
 def build(path: str) -> list[dict]:
     """Every identifier of every project, with the expected type and the classifier's."""
     rows: list[dict] = []
@@ -254,7 +292,7 @@ def build(path: str) -> list[dict]:
     for n in S3A_HADOOP:
         exp, rerun = JAVA.get(n, (None, "depends"))
         rows.append(_row(n, exp, classify_java(n), rerun, "hadoop-s3a-jvm"))
-    return rows
+    return apply_review(rows)
 
 
 def _k8s(reason: str) -> str:
@@ -274,6 +312,12 @@ def _k8s(reason: str) -> str:
     return JOB_TYPE.classify(ev)["error_code"]
 
 
+def _allows(code: str) -> bool:
+    """True when the bundled rules re-run (retry, retry_after or adjust) for this type."""
+    rs = [r for r in J.ruleset()["rules"] if r["error_code"] == code]
+    return bool(rs) and rs[0]["action"] != "escalate"
+
+
 def report(rows: list[dict]) -> dict:
     """Coverage per project and, over all of them, precision and recall per type."""
     from remediator.public_eval.evaluate import share
@@ -284,8 +328,16 @@ def report(rows: list[dict]) -> dict:
     for proj, rs in by.items():
         typed = [r for r in rs if r["expected"] not in (None, "not_a_failure", "unknown", "non_resource")]
         gaps = [r for r in rs if r["expected"] is None]
+        # The safety side: of the identifiers whose settled answer is "a re-run will not
+        # help, or only after a check" (no / depends), how many does the rule for the type
+        # the classifier gives still allow a re-run of?
+        stop = [r for r in rs if r["rerun"] in ("no", "depends")
+                and r["expected"] != "not_a_failure"]
         out["projects"][proj] = {
             "identifiers": len(rs),
+            "stop_answers": len(stop),
+            "rerun_allowed_where_the_answer_is_stop": share(
+                sum(_allows(r["got"]) for r in stop), len(stop)),
             "not_failures": sum(r["expected"] == "not_a_failure" for r in rs),
             "no_type_exists": len(gaps),
             "typed": len(typed),
@@ -324,18 +376,22 @@ def export_map(rows: list[dict]) -> str:
     """The expected mapping as CSV for another reader to check.
 
     Columns: project, id, our_type (empty: the taxonomy has none yet), rerun, provenance,
-    confidence, reason, classifier_says. Every entry is `agent-judged`: written by the
-    agent from the project's source and documentation and its own knowledge, not copied
-    from a published mapping; the project and version are in PINS and in docs. Where the
-    agent was unsure it chose the conservative answer (no blind re-run: 'no' or 'depends',
-    and never 'as_is' for anything that may already have written output).
+    confidence, reason, classifier_says, review, evidence_url. An entry was first written
+    by the agent from the project's source and documentation and its own knowledge, not
+    copied from a published mapping (the project and version are in PINS and in docs);
+    where unsure it chose the conservative answer (no blind re-run: 'no' or 'depends',
+    and never 'as_is' for anything that may already have written output). `review` says
+    what a second reader did with it: `agreed`, `adopted` (the reviewer's proposal now
+    stands) or `rejected` (it was looser and was not taken), with the reviewer's source
+    in evidence_url; `needs-evidence` marks a low-confidence entry nobody could settle.
+    Provenance is `codex-reviewed` for the first three, `needs-evidence` for the last.
     """
     import csv
     import io
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["project", "id", "our_type", "rerun", "provenance", "confidence", "reason",
-                "classifier_says"])
+                "classifier_says", "review", "evidence_url"])
     for r in rows:
         exp = r["expected"] or ""
         conf = _CONF.get(r["rerun"], "low") if exp not in ("", "unknown", "non_resource") \
@@ -345,7 +401,10 @@ def export_map(rows: list[dict]) -> str:
             why = f"a Spark error condition whose name states its cause: {exp}"
         if exp == "":
             why = "no type in the taxonomy yet; escalate until one exists"
-        w.writerow([r["project"], r["id"], exp, r["rerun"], "agent-judged", conf, why, r["got"]])
+        review_ = r.get("review", "")
+        prov = {"needs-evidence": "needs-evidence", "": "agent-judged"}.get(review_, "codex-reviewed")
+        w.writerow([r["project"], r["id"], exp, r["rerun"], prov, conf, why, r["got"], review_,
+                    r.get("evidence", "")])
     return buf.getvalue()
 
 

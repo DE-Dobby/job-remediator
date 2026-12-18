@@ -161,7 +161,7 @@ def test_a_plain_task_whose_body_never_ran_wrote_nothing(logdir, fixture, why):
 # ---------------------------------------------------------------- the flow
 
 @pytest.mark.parametrize("fixture, rule_action", [
-    ("commit_conflict", "retry_after"), ("executor_evicted", "retry"), ("skew_agg", "adjust")])
+    ("commit_conflict", "retry_after"), ("network_connection_refused", "retry"), ("skew_agg", "adjust")])
 def test_a_job_declared_unsafe_is_escalated_instead_of_rerun(world, fixture, rule_action):
     declare(world, "orders", "no")
     _, submitted, d = world["play"]("orders", "r1", {1: fixture, 2: None})
@@ -185,13 +185,13 @@ def test_a_job_declared_unsafe_is_escalated_instead_of_rerun(world, fixture, rul
 def test_one_unsafe_output_among_safe_ones_decides(world):
     declare(world, "orders", "yes")
     declare(world, "orders", "no", dataset="lake.sales.audit")
-    _, _, d = world["play"]("orders", "r1", {1: "executor_evicted"})
+    _, _, d = world["play"]("orders", "r1", {1: "network_connection_refused"})
     assert d.action == "escalate" and last(world)["rerun_refused"] == "declared_unsafe"
 
 
 def test_a_job_declared_safe_is_rerun(world):
     declare(world, "orders", "yes")
-    _, _, d = world["play"]("orders", "r1", {1: "executor_evicted", 2: None})
+    _, _, d = world["play"]("orders", "r1", {1: "network_connection_refused", 2: None})
     assert d is None
     first = world["ledger"].decisions[0]
     assert (first["action"], first["reason"], first["rerun_safe"], first["rerun_refused"]) == (
@@ -256,7 +256,7 @@ def test_a_rule_that_escalates_keeps_its_own_reason(world, fixture):
 def test_another_stop_condition_is_said_first(world):
     """At the attempt cap the reason is the cap: no re-run was left to refuse."""
     declare(world, "orders", "no")
-    script = {1: "quota_exceeded", 2: "quota_exceeded", 3: "executor_evicted"}
+    script = {1: "quota_exceeded", 2: "quota_exceeded", 3: "network_connection_refused"}
     _, _, d = world["play"]("orders", "r1", script)
     assert d.action == "escalate" and "maximum of 3 attempts" in d.reason
     assert last(world)["rerun_refused"] is None
@@ -268,12 +268,12 @@ def test_safety_that_cannot_be_read_is_taken_as_unknown(world, monkeypatch):
     def broken(conn, job_id, at):
         raise RuntimeError("relation job_output does not exist")
     monkeypatch.setattr(world["ledger"], "rerun_safety", broken)
-    _, _, d = world["play"]("orders", "r1", {1: "executor_evicted"})
+    _, _, d = world["play"]("orders", "r1", {1: "network_connection_refused"})
     assert d.action == "retry"
     assert last(world)["rerun_safe"] is None                      # not seen, not guessed
     assert any("could not read re-run safety" in line for line in world["log"])
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
-    _, _, d = world["play"]("orders", "r2", {1: "executor_evicted"})
+    _, _, d = world["play"]("orders", "r2", {1: "network_connection_refused"})
     assert d.action == "escalate" and last(world)["rerun_refused"] == "not_declared_safe"
 
 
@@ -358,7 +358,7 @@ def test_an_unsafe_job_that_may_have_written_is_escalated_and_the_ledger_says_wh
 
 def test_evidence_that_was_not_collected_refuses_as_before(world):
     declare(world, "orders", "no")
-    _, _, d = world["play"]("orders", "r1", {1: "executor_evicted"})
+    _, _, d = world["play"]("orders", "r1", {1: "network_connection_refused"})
     assert d.action == "escalate" and "what the attempt ran was not collected" in d.reason
     assert last(world)["rerun_evidence"] == "no_evidence"
 

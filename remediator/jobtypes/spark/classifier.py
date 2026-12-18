@@ -494,6 +494,10 @@ def classify(ev: dict) -> dict:
     res = named("dependency_missing", "data_format", "source_missing", "commit_state_unknown")
     if res:
         return res
+    # A memory setting below Spark's minimum: the condition's own text names the setting.
+    res = named("heap", "driver")
+    if res:
+        return res
 
     # 9) A pod was evicted or preempted. After the deterministic causes (an evicted
     #    executor is replaced; it rarely is why the job failed) and before the log
@@ -508,7 +512,8 @@ def classify(ev: dict) -> dict:
                    else "executor_evicted")
 
     # 10) Transient causes named by an exception.
-    res = named("commit_conflict", "s3_slowdown", "auth_expired", "catalog_unavailable")
+    res = named("commit_conflict", "s3_slowdown", "auth_expired", "auth_rejected",
+                "permission_denied", "catalog_unavailable")
     if res:
         return res
 
@@ -519,18 +524,26 @@ def classify(ev: dict) -> dict:
         ("broadcast_timeout", "broadcast_timeout", "broadcast_wait"),
         ("no_space", "disk_space", "local_disk_full"),
         ("s3_pool", "s3_throttle", "connection_pool_exhausted"),
+        # A fetch failure is a transfer problem only when the transfer failed; a block
+        # that is gone (its executor died, its disk is gone) is not helped by more
+        # fetch retries. A lost executor or node alone does not say the old process is
+        # gone, nor that waiting longer would have helped: only a heartbeat timeout does.
         ("fetch_failed", "shuffle_fetch", "fetch_failed"),
         ("heartbeat_timeout", "executor_lost", "heartbeat_timeout"),
-        ("node_lost", "executor_lost", "node_lost"),
-        ("executor_lost_failure", "executor_lost", "executor_lost_failure"),
+        # the node is gone from the cluster's view; the old process may still be writing
+        ("node_lost", "node_lost", "released_on_lost_node"),
     ):
+        if flag == "fetch_failed" and not _transfer_failed(log):
+            why.append("a fetch failure without a failed transfer: more fetch retries "
+                       "would not bring the block back")
+            continue
         if log.get(flag):
             why.append(f"driver log signal: {flag}")
             return out(code, mode)
 
     # 12) A bare network error. Last of the retry kinds: when a fetch failure or a
     #     heartbeat timeout is also there, the reset is their echo.
-    res = named("network_transient")
+    res = named("network_transient", "hdfs_safemode", "connection_lost", "host_unreachable")
     if res:
         return res
 
@@ -551,6 +564,16 @@ def classify(ev: dict) -> dict:
     for e in (log.get("exceptions") or [])[:5]:
         why.append(f"exception {e['class']}: {e['message'][:160]}")
     return out("unknown", None)
+
+
+_TRANSFER_WORDS = ("Failed to connect to", "Connection reset by peer", "Connection refused",
+                   "Connection closed", "Failed to send RPC")
+
+
+def _transfer_failed(log: dict) -> bool:
+    """True when a fetch failure's exception says the transfer itself failed."""
+    return any(w in (e.get("message") or "") for e in (log.get("exceptions") or [])
+               for w in _TRANSFER_WORDS)
 
 
 def _mib(v) -> int:

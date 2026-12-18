@@ -39,17 +39,17 @@ NAMED = {
     "commit_conflict": ("commit_conflict", "commit_failed", "retry_after"),
     "commit_state_unknown": ("commit_state_unknown", "commit_state_unknown", "escalate"),
     "s3_slowdown": ("s3_slowdown", "throttled_503", "retry_after"),
-    "auth_expired": ("auth_expired", "rest_401", "retry"),
+    "auth_expired": ("auth_expired", "storage_token_expired", "retry"),
     "catalog_unavailable": ("catalog_unavailable", "rest_io", "retry"),
-    "network_unknown_host": ("network_transient", "unknown_host", "retry"),
-    "path_not_found": ("source_missing", "path_not_found", "retry_after"),
+    "network_connection_refused": ("network_transient", "connection_refused", "retry"),
+    "path_not_found": ("source_missing", "path_not_found", "escalate"),
     "schema_mismatch": ("data_format", "schema_mismatch", "escalate"),
     "class_not_found": ("dependency_missing", "class_not_found", "escalate"),
     "python_module_not_found": ("dependency_missing", "python_import", "escalate"),
     "image_pull_backoff": ("image_pull", "driver_image", "escalate"),
     "driver_unschedulable": ("pod_unschedulable", "driver_pending", "escalate"),
     "quota_exceeded": ("quota_exceeded", "submission", "retry_after"),
-    "executor_evicted": ("pod_evicted", "executor_evicted", "retry"),
+    "executor_evicted": ("pod_evicted", "executor_evicted", "retry_after"),
 }
 
 

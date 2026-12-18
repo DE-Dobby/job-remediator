@@ -20,6 +20,17 @@ pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set"
 UTC = datetime.timezone.utc
 
 
+@pytest.fixture(autouse=True)
+def _an_operator_who_waits_for_late_input(db):
+    """The shipped rule escalates a missing input path (a typo looks the same as a late
+    upstream). These tests are about the graph's reading of a late upstream, which only
+    matters where the operator has set the rule back to wait."""
+    with db["conn"].cursor() as cur:
+        cur.execute("UPDATE remediation_rules SET action = 'retry_after', delay_s = 600 "
+                    "WHERE error_code = 'source_missing'")
+    db["conn"].commit()
+
+
 def _at(minutes_ago: float) -> str:
     t = datetime.datetime.now(UTC) - datetime.timedelta(minutes=minutes_ago)
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")

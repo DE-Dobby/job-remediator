@@ -285,9 +285,9 @@ def test_retry_decision(world):
 
 
 def test_retry_after_carries_the_rules_delay(world):
-    _, _, d = world["play"]("orders_daily", "r1", {1: "path_not_found"})
-    assert d == core.Decision(True, "retrying as-is after 600s", "source_missing", 1, None,
-                              "retry_after", 600, decision_id=1)
+    _, _, d = world["play"]("orders_daily", "r1", {1: "quota_exceeded"})
+    assert d == core.Decision(True, "retrying as-is after 300s", "quota_exceeded", 1, None,
+                              "retry_after", 300, decision_id=1)
 
 
 def test_a_rules_retry_cap_escalates_the_second_time(world):

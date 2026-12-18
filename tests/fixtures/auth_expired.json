@@ -78,8 +78,8 @@
     "message": "An error occurred while calling o44.table."
    },
    {
-    "class": "org.apache.iceberg.exceptions.NotAuthorizedException",
-    "message": "Not authorized: Unauthorized"
+    "class": "software.amazon.awssdk.services.s3.model.S3Exception",
+    "message": "The provided token has expired. (Service: S3, Status Code: 400)"
    }
   ],
   "error_classes": [],
@@ -108,7 +108,7 @@
   "non_resource_class": null,
   "non_resource_exception": null,
   "first_error": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.",
-  "excerpt": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.\n: org.apache.iceberg.exceptions.NotAuthorizedException: Not authorized: Unauthorized\n\tat org.apache.iceberg.rest.ErrorHandlers$DefaultErrorHandler.accept(ErrorHandlers.java)"
+  "excerpt": "py4j.protocol.Py4JJavaError: An error occurred while calling o44.table.\n: software.amazon.awssdk.services.s3.model.S3Exception: The provided token has expired. (Service: S3, Status Code: 400)"
  },
  "history": {
   "failed_stages": [],

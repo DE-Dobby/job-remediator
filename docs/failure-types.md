@@ -54,15 +54,28 @@ every memory branch, in this order:
 | `pod_unschedulable` | driver (or every executor) Pending, `PodScheduled=False` / `Unschedulable` | `escalate` |
 | `quota_exceeded` | `exceeded quota` in the CR error message or the driver log | `retry_after` 300s |
 | `dependency_missing` | `ClassNotFoundException`, `NoClassDefFoundError`, `NoSuchMethodError`, Python `ModuleNotFoundError` / `ImportError` | `escalate` |
-| `data_format` | `FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH`, `CANNOT_READ_FILE_FOOTER`, `CANNOT_MERGE_SCHEMAS`, `ParquetDecodingException`, Iceberg `NotFoundException` | `escalate` |
-| `source_missing` | `PATH_NOT_FOUND`, `FAILED_READ_FILE.FILE_NOT_EXIST`, `FileNotFoundException` on a URI | `retry_after` 600s |
+| `data_format` | `FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH`, `CANNOT_READ_FILE_FOOTER`, `CANNOT_MERGE_SCHEMAS`, `ParquetDecodingException`, the `MALFORMED_*` and `PARQUET_TYPE_*` conditions (Iceberg `NotFoundException` is no longer read: a missing file does not show a corrupt one) | `escalate` |
+| `source_missing` | `PATH_NOT_FOUND`, `LOAD_DATA_PATH_NOT_EXISTS`, `FAILED_READ_FILE.FILE_NOT_EXIST`, `FileNotFoundException` on a URI | `escalate` (was `retry_after` 600s: a typo looks the same as a late upstream; set the rule back with an `UPDATE` where waiting is right) |
 | `commit_state_unknown` | Iceberg `CommitStateUnknownException` | `escalate` (a re-run could commit twice) |
-| `pod_evicted` | pod `status.reason=Evicted`, or a `DisruptionTarget` condition (preemption) | `retry` |
+| `pod_evicted` | pod `status.reason=Evicted`, or a `DisruptionTarget` condition (preemption) | `retry_after` 120s (was `retry`: node pressure may persist) |
 | `commit_conflict` | Iceberg `CommitFailedException`, `ValidationException` naming conflicting files | `retry_after` 240–300s |
 | `s3_slowdown` | S3A `AWSServiceThrottledException`, `SlowDown`, `Status Code: 503` | `retry_after` 120s |
-| `auth_expired` | Iceberg REST `NotAuthorizedException` (401), `ForbiddenException` (403), S3 `ExpiredToken` | `retry`, once |
-| `catalog_unavailable` | Iceberg REST `ServiceUnavailableException`, `ServiceFailureException`, `RESTException`, HttpClient connect/timeout | `retry` |
-| `network_transient` | `UnknownHostException`, connection reset/refused, socket timeout, and no fetch failure | `retry` |
+| `auth_expired` | S3 `ExpiredToken` / "The provided token has expired", PyIceberg `AuthorizationExpiredError` (419) | `retry`, once |
+| `catalog_unavailable` | Iceberg REST `ServiceUnavailableException`, `ServiceFailureException`, HttpClient connect/timeout (the bare `RESTException` is no longer read: it also stands for 405/406 and a response lost in a commit) | `retry` |
+| `network_transient` | `java.net.ConnectException` (connection refused), Hadoop `ConnectTimeoutException`, and no fetch failure | `retry` |
+| `connection_lost` | a connection that broke after it was made, or timed out: `SocketTimeoutException`, "Connection reset", Python `ConnectionResetError`, `BrokenPipeError`, `ConnectionError`, `TimeoutError` | `escalate` (the other side may have acted; a re-run of a write can write twice) |
+| `host_unreachable` | `UnknownHostException`, `NoRouteToHostException` | `escalate` (S3A fails these at once: a name or a route to fix) |
+| `node_lost` | YARN "Container released on a *lost* node" | `escalate` (the old process may still be writing) |
+| `auth_rejected` | Iceberg REST `NotAuthorizedException` (401), PyIceberg `UnauthorizedError` | `escalate` (401 also means wrong credentials) |
+| `permission_denied` (REST) | Iceberg REST `ForbiddenException` (403), PyIceberg `ForbiddenError`, S3A `AccessDeniedException` | `escalate` |
+| `catalog_throttled` | PyIceberg `TooManyRequestsError` (429: refused before it ran) | `retry_after` 120s, twice |
+| `hdfs_safemode` | `SafeModeException` | `retry_after` 300s, twice |
+
+A fetch failure is `shuffle_fetch` only when the transfer itself failed ("Failed to
+connect to", "Connection reset by peer"), and an executor loss is `executor_lost` only
+with a heartbeat timeout: a lost block or a bare `ExecutorLostFailure` is not helped by a
+larger `maxRetries` or `network.timeout`. `INVALID_EXECUTOR_MEMORY` and
+`INVALID_DRIVER_MEMORY` (their own text names the setting) are `heap` and `driver`.
 
 ## Other `adjust` types
 
