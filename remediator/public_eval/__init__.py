@@ -30,6 +30,14 @@ def add_arguments(p) -> None:
     p.add_argument("--sample", type=int, default=None,
                    help="google-2011/philly: keep this many randomly chosen tasks or jobs "
                         "that have a failed attempt, plus the rest of their attempts (seeded)")
+    p.add_argument("--judges", type=int, default=0, metavar="N",
+                   help="also score a balanced sample of N decision points with Jev (needs "
+                        "JEV_API_KEY in the environment; one call each) and with a local "
+                        "model (--llm-model); default 0: none")
+    p.add_argument("--llm-model", default="", help="a local chat model tag, e.g. llama3.1")
+    p.add_argument("--uncapped", action="store_true",
+                   help="score the rules without the product's retry limits (MAX_ASIS_RETRIES, "
+                        "MAX_TRIES)")
     p.add_argument("--json", action="store_true", help="print the report as JSON")
 
 
@@ -59,7 +67,8 @@ def hadoop_apps(attempts, split: str) -> set:
     return final if split == "final" else every - final
 
 
-def report(dataset: str, path: str, split: str = "dev", sample: int | None = None) -> dict:
+def report(dataset: str, path: str, split: str = "dev", sample: int | None = None,
+           judges: int = 0, llm_model: str = "", capped: bool = True) -> dict:
     attempts = traces.LOADERS[dataset](path)
     if sample:
         attempts = _sample(attempts, sample)
@@ -71,9 +80,14 @@ def report(dataset: str, path: str, split: str = "dev", sample: int | None = Non
         rows = evaluate.classify(sel)
         out["classification"] = {"apps": len(part), **evaluate.classification_report(rows)}
         out["grouping"] = [evaluate.grouping_report(sel, w) for w in (None, 1800, 600)]
-    pts = evaluate.decision_points(attempts)
+    pts = evaluate.decision_points(attempts, capped=capped)
     out["decision_points"] = len(pts)
     out["rerun"] = evaluate.rerun_report(pts, attempts, split)
+    if judges:
+        from remediator import jev, llm_judge
+        from remediator.public_eval import judges as J
+        out["judges"] = J.compare(pts, attempts, split, judges, jev.from_env(),
+                                  llm_judge.LlmClient(llm_model) if llm_model else None)
     return out
 
 
@@ -115,6 +129,18 @@ def render(r: dict) -> str:
     if rr.get("auc"):
         L.append("  ranking (AUC of next-success): " + ", ".join(
             f"{k} {v['auc']}" for k, v in rr["auc"].items()))
+    j = r.get("judges")
+    if j:
+        L += ["", f"judges on a balanced sample: {j['n']} points, {j['positives']} next-succeeded; "
+              f"failed calls {j['failed_calls']}"]
+        for name, v in j["scorers"].items():
+            L.append(f"  {name:<13} n={v['n']} AUC {v['auc']}  top-half precision "
+                     f"{_fmt(v['top_half_precision'])}")
+    if rr.get("model_chosen"):
+        L.append(f"  small model = {rr['model_chosen']} (tail {rr['model_tail']})")
+    if rr.get("top10"):
+        L.append("  precision of the best-scored 10%: " + ", ".join(
+            f"{k} {_fmt(v)}" for k, v in rr["top10"].items()))
     for code, v in rr.get("by_error_type", {}).items():
         L.append(f"  type {code:<22} n={v['n']} next succeeded {_fmt(v['next_succeeded'])} "
                  f"rules allow={v['rule_allows']}")
@@ -122,6 +148,7 @@ def render(r: dict) -> str:
 
 
 def run(args) -> int:
-    r = report(args.dataset, args.path, args.split, args.sample)
+    r = report(args.dataset, args.path, args.split, args.sample, args.judges, args.llm_model,
+               not args.uncapped)
     print(json.dumps(r, indent=1, default=str) if args.json else render(r))
     return 0

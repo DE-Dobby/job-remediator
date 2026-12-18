@@ -100,8 +100,10 @@ def cap(action: str) -> int:
     return config.MAX_ASIS_RETRIES if action in ("retry", "retry_after") else config.MAX_TRIES - 1
 
 
-def decision_points(attempts, ruleset=None) -> list[dict]:
+def decision_points(attempts, ruleset=None, capped: bool = True) -> list[dict]:
     """One point per failed attempt that has a later attempt of the same group.
+
+    capped=False leaves out the product's retry limits (see cap): the rules' raw answer.
 
     outcome: 1 if that next attempt succeeded, 0 if it failed (or was an attempt that
     ended the group's trace in a failure), None-excluded: a next attempt that was killed
@@ -126,7 +128,7 @@ def decision_points(attempts, ruleset=None) -> list[dict]:
                 continue
             j = J.judge_attempt(a, ruleset)
             j["allow_raw"] = j["allow"]
-            j["allow"] = j["allow"] and a.n < cap(j["action"])
+            j["allow"] = j["allow"] and (not capped or a.n < cap(j["action"]))
             nj = J.judge_attempt(nxt, ruleset) if nxt.outcome == "failed" else None
             pts.append({"a": a, "next": nxt, "t": a.end, "y": int(nxt.outcome == "success"),
                         "same": nj is not None and nj["error_code"] == j["error_code"],
@@ -149,11 +151,13 @@ class Track:
     """What the remediator would know about a machine and an error type at time t: the
     outcomes of earlier attempts that had already ended. Built once, queried causally."""
 
-    def __init__(self, attempts):
-        self.by_machine = collections.defaultdict(list)     # machine -> [(end, failed)]
+    def __init__(self, attempts, key=None):
+        """`key(attempt)` names what the history is kept for: the machine by default."""
+        self.key = key or (lambda a: a.machine)
+        self.by_machine = collections.defaultdict(list)     # key -> [(end, failed)]
         for a in sorted(attempts, key=lambda x: x.end):
-            if a.outcome != "killed" and a.machine:
-                self.by_machine[a.machine].append((a.end, a.outcome == "failed"))
+            if a.outcome != "killed" and self.key(a):
+                self.by_machine[self.key(a)].append((a.end, a.outcome == "failed"))
         self.ends = {m: [e for e, _ in v] for m, v in self.by_machine.items()}
 
     def machine(self, m, t, window=None) -> tuple[int, int]:
@@ -184,19 +188,27 @@ def mode_of(p: dict) -> str:
     return f"{(a.meta or {}).get('end_event', 'ended')}:{bucket}"
 
 
-def features(p: dict, track: Track, seen: collections.Counter) -> dict:
+def submitter(a) -> str | None:
+    """Whose earlier attempts are the 'job' history: the Hadoop application, the Google
+    job, the Philly user (a recurring submitter, as a recurring job is to the product)."""
+    return (a.meta or {}).get("user") or a.app
+
+
+def features(p: dict, track: Track, seen: collections.Counter, jobs: Track | None = None) -> dict:
     """The model's features of a point, from what was known before the failure ended.
 
     They are the product model's feature shape (model.features), filled from a trace:
     kind=retry; error_code and failure_mode are the rules' classification; job_kind a
     coarse workload class; `attempt` the attempt number; `incident_members` the failures
     on the same machine in the last hour; job_value.* the machine's track record
-    (outcomes, smoothed failure-free rate); others_error_action.* the track record of
+    (outcomes, smoothed failure-free rate); job_action.* the same for the submitter's earlier
+    attempts (Hadoop application, Google job, Philly user); others_error_action.* the track record of
     this error type so far.
     """
     a = p["a"]
     nm, nf = track.machine(a.machine, a.end)
     hn, hf = track.machine(a.machine, a.end, 3600)
+    jn, jf = (jobs or Track([], submitter)).machine(submitter(a), a.end)
     m = a.meta or {}
     kind = (f"gpu{_bucket(m.get('gpus', 0), (2, 5, 9))}" if a.dataset == "philly"
             else f"prio{_bucket(m.get('priority', 0), (1, 2, 9, 10))}" if a.dataset == "google"
@@ -211,16 +223,16 @@ def features(p: dict, track: Track, seen: collections.Counter) -> dict:
                     "job_value.n": nm, "job_value.rate": round((nm - nf + 1) / (nm + 2), 4),
                     "others_error_action.n": n,
                     "others_error_action.rate": round((s + 1) / (n + 2), 4),
-                    "job_action.n": a.n, "job_action.rate": 0.5},
+                    "job_action.n": jn, "job_action.rate": round((jn - jf + 1) / (jn + 2), 4)},
             "signals": []}
 
 
-def rows_for(pts: list[dict], track: Track) -> list[dict]:
+def rows_for(pts: list[dict], track: Track, jobs: Track | None = None) -> list[dict]:
     """Model rows for pts, in time order, error-type counts built only from earlier rows."""
     seen: collections.Counter = collections.Counter()
     rows = []
     for p in pts:
-        rows.append({"features": features(p, track, seen), "label": p["y"], "p": p})
+        rows.append({"features": features(p, track, seen, jobs), "label": p["y"], "p": p})
         seen[(p["error_code"], "n")] += 1
         seen[(p["error_code"], "s")] += p["y"]
     return rows
@@ -239,6 +251,36 @@ def _policy_row(name: str, sel: list[dict], allow: list[bool], total_ok: int) ->
             "recall_of_successes": share(won, total_ok)}
 
 
+def fit_chosen(rows: list[dict]) -> tuple[dict | None, str, dict]:
+    """The product's choice between the counts and the logistic model (model.train): fit
+    both on the first 70% of the training rows, keep the logistic one only if its Brier
+    score on the last 30% beats the counts by more than 0.005, then refit it on all of
+    them. Returns (logistic or None for 'the counts are the model', chosen, tail scores)."""
+    cut = int(len(rows) * 0.7)
+    head, tail = rows[:cut], rows[cut:]
+    y = [r["label"] for r in tail]
+    if len({r["label"] for r in head}) < 2 or len(set(y)) < 2:
+        return None, "baseline", {"n": len(tail)}
+    base = model.fit_baseline(head)
+    b_base = model.brier(y, [model.score_baseline(base, r["features"]) for r in tail])
+    lg = model.fit_logistic(head)
+    sc = [model.score_logistic(lg, r["features"]) for r in tail]
+    keep = [(a, b) for a, b in zip(y, sc) if b is not None]
+    b_lg = model.brier([a for a, _ in keep], [b for _, b in keep]) if keep else None
+    info = {"n": len(tail), "brier_counts": b_base, "brier_logistic": b_lg}
+    if b_lg is not None and b_lg < b_base - 0.005:
+        return model.fit_logistic(rows), "logistic", info
+    return None, "baseline", info
+
+
+def top_share(y: list[int], s: list[float], frac: float = 0.1) -> dict:
+    """Precision among the `frac` best-scored rows (ties broken by order): the
+    model's ranking read as a policy that re-runs only the top of the list."""
+    k = max(1, int(len(y) * frac))
+    order = sorted(range(len(y)), key=lambda i: -s[i])[:k]
+    return share(sum(y[i] for i in order), k)
+
+
 def rerun_report(pts: list[dict], attempts, which: str, retries: int = 2) -> dict:
     """Score the policies on the evaluation slice of `which` ('dev' or 'final').
 
@@ -250,9 +292,9 @@ def rerun_report(pts: list[dict], attempts, which: str, retries: int = 2) -> dic
     can only say no, as designed).
     """
     train, test = split(pts, which)
-    track = Track(attempts)
+    track, jobs = Track(attempts), Track(attempts, submitter)
     # the test rows continue the error-type counts after the training rows
-    all_rows = rows_for(train + test, track)
+    all_rows = rows_for(train + test, track, jobs)
     tr_rows, te_rows = all_rows[:len(train)], all_rows[len(train):]
     out = {"split": which, "n_points": len(pts), "n_train": len(train), "n_eval": len(test),
            "base_rate_success": share(sum(p["y"] for p in test), len(test))}
@@ -270,8 +312,9 @@ def rerun_report(pts: list[dict], attempts, which: str, retries: int = 2) -> dic
         scores["track"] = sb
         rows.append(_policy_row("track_record", test, [s >= 0.5 for s in sb], total_ok))
         try:
-            lg = model.fit_logistic(tr_rows)
-            sl = [model.score_logistic(lg, r["features"]) for r in te_rows]
+            lg, out["model_chosen"], out["model_tail"] = fit_chosen(tr_rows)
+            sl = ([model.score_logistic(lg, r["features"]) for r in te_rows] if lg
+                  else [None] * len(te_rows))
             keep = [s if s is not None else sb[i] for i, s in enumerate(sl)]
             scores["model"] = keep
             rows.append(_policy_row("small_model", test, [s >= 0.5 for s in keep], total_ok))
@@ -279,9 +322,13 @@ def rerun_report(pts: list[dict], attempts, which: str, retries: int = 2) -> dic
                                     [p["allow"] and s >= 0.5 for p, s in zip(test, keep)],
                                     total_ok))
             out["model_unscored"] = sum(s is None for s in sl)
+            if not lg:
+                scores["model"] = sb
         except model.ModelError as e:
             out["model_error"] = str(e)
     out["policies"] = rows
+    out["top10"] = {k: top_share(y, v) for k, v in scores.items()}
+    out["top10"]["rules(allow=1)"] = top_share(y, [float(p["allow"]) for p in test])
     out["auc"] = {k: {"auc": model.auc(y, v), "brier": model.brier(y, v), "n": len(y)}
                   for k, v in scores.items()}
     out["auc"]["rules(allow=1)"] = {"auc": model.auc(y, [float(p["allow"]) for p in test]),
