@@ -122,7 +122,7 @@ def _setup(rules_file: pathlib.Path | None, log_dir: pathlib.Path, max_tries: in
     sys.path.insert(0, str(ROOT))
     from remediator import config, core, jobtypes, rules
     from tests.conftest import FakeLedger
-    data = json.loads((rules_file or ROOT / "tests/fixtures/rules.json").read_text())
+    data = json.loads(pathlib.Path(rules_file or ROOT / "tests/fixtures/rules.json").read_text())
     fake = FakeLedger(provenance=data["provenance"], rules=data["rules"])
     core.ledger = fake
     by_code = lambda code: (data["retryable"].get(code),

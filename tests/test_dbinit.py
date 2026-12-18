@@ -20,7 +20,7 @@ def test_the_sql_is_found_and_every_file_has_a_place():
     directory = dbinit.sql_dir()
     names = [f.name for f in dbinit.migrations(directory)]
     assert names == sorted(names) and names[0] == "03-ops-migrate-seams.sql"
-    assert names[-1] == "18-ops-migrate-learning.sql"     # found without a list
+    assert names[-1] == "19-ops-migrate-fall-through.sql"     # found without a list
     assert sorted(f.name for f in directory.glob("*.sql")) == sorted(
         [dbinit.SCHEMA, dbinit.SEED, *names])
 
@@ -78,7 +78,7 @@ def _one(conn, sql):
 @needs_db
 def test_init_creates_the_ledger_and_a_second_run_changes_nothing(schema_conn):
     first = dbinit.init(schema_conn)
-    assert first["schema_created"] and (first["error_types"], first["rules"]) == (48, 53)
+    assert first["schema_created"] and (first["error_types"], first["rules"]) == (48, 57)
     assert first["migrations"] == [f.name for f in dbinit.migrations()]
     # The newest migration ran: what an attempt showed about its write has its columns.
     assert _one(schema_conn, """SELECT count(*) FROM information_schema.columns
@@ -93,7 +93,7 @@ def test_init_creates_the_ledger_and_a_second_run_changes_nothing(schema_conn):
     schema_conn.commit()
     second = dbinit.init(schema_conn)
     assert not second["schema_created"]
-    assert (second["error_types"], second["rules"]) == (48, 53)
+    assert (second["error_types"], second["rules"]) == (48, 57)
     # A rule somebody changed and a stored failure are still as they were.
     assert _one(schema_conn, "SELECT DISTINCT delay_s FROM remediation_rules "
                              "WHERE error_code = 'commit_conflict'") == (1234,)
@@ -108,7 +108,7 @@ def test_init_upgrades_a_ledger_that_stopped_at_an_older_migration(schema_conn):
         cur.execute(dbinit.migrations(directory)[0].read_text())
     schema_conn.commit()
     result = dbinit.init(schema_conn)
-    assert not result["schema_created"] and result["rules"] == 53
+    assert not result["schema_created"] and result["rules"] == 57
     assert _one(schema_conn, "SELECT to_regclass('decision') IS NOT NULL") == (True,)
     # Migration 10 ran: the memory rule steps relative to the job's own value.
     assert _one(schema_conn, "SELECT steps, step_by->>'factor' FROM remediation_rules "
@@ -143,7 +143,7 @@ def test_the_command_creates_the_database_when_asked(capsys):
         assert cli.main(["db-init", "--dsn", dsn, "--create-db"]) == 0
         out = capsys.readouterr().out.splitlines()
         assert out[0].startswith("database created: ") and "schema created" in out[1]
-        assert "schema already there" in out[2] and "48 error types, 53 rules" in out[2]
+        assert "schema already there" in out[2] and "48 error types, 57 rules" in out[2]
     finally:
         admin = psycopg2.connect(**params)
         admin.autocommit = True

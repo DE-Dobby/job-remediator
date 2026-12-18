@@ -21,7 +21,7 @@ import sys
 PARAMS = {
     "group_list": dict(rows=400_000, keys=200, hot=0.0, payload=64, scan=16),
     "udf_hold": dict(rows=200_000, hold_mb=200, payload=64, scan=4, mode="pandas"),
-    "bcast": dict(rows=500_000, payload=512, path="/tmp/cv_bcast", probe=1_000_000_000),
+    "bcast": dict(rows=500_000, payload=512, path="/tmp/cv_bcast", probe=1_000_000_000, hint=0),
     "collect": dict(rows=1_000_000, payload=64, scan=8),
 }
 
@@ -65,14 +65,14 @@ def udf_hold(spark, rows, hold_mb, payload, scan, mode):
     df.select(f("p")).write.format("noop").mode("overwrite").save()
 
 
-def bcast_prepare(spark, rows, payload, path, probe):
+def bcast_prepare(spark, rows, payload, path, probe, hint=0):
     from pyspark.sql import functions as F
     big = spark.range(0, rows, 1, 8).select(F.col("id").alias("k"),
                                             _payload(F, payload).alias("blob"))
     big.write.mode("overwrite").parquet(path + "/dim")
 
 
-def bcast(spark, rows, payload, path, probe):
+def bcast(spark, rows, payload, path, probe, hint=0):
     """The dimension side is read from parquet; the fact side is a big `range`, so Spark's
     size estimate makes the dimension the smaller side. Whether it is broadcast is the
     autoBroadcastJoinThreshold's decision (the case sets it above the dimension's size)."""
@@ -80,7 +80,7 @@ def bcast(spark, rows, payload, path, probe):
     dim = spark.read.parquet(path + "/dim")
     fact = (spark.range(0, probe, 1, 8).filter(F.col("id") < 5000)
             .select(((F.col("id") * 7919) % rows).alias("k")))
-    out = fact.join(dim, "k").agg(F.max(F.length("blob")).alias("l"))
+    out = fact.join(F.broadcast(dim) if hint else dim, "k").agg(F.max(F.length("blob")).alias("l"))
     out.write.format("noop").mode("overwrite").save()
 
 

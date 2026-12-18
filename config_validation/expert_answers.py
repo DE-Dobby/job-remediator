@@ -61,8 +61,11 @@ UP = re.compile(r"\b(increas\w*|rais\w*|bump\w*|higher|larger|bigger|more|upping
 DOWN = re.compile(r"\b(decreas\w*|reduc\w*|lower\w*|smaller|less|fewer|disabl\w*|turn(?:ed)? off|"
                   r"shrink\w*)\b", re.I)
 VALUE = re.compile(r"[\s=:\"',(]+\"?'?(-?\d+(?:\.\d+)?\s*[kmgt]?b?)\b", re.I)
-SIGNAL = re.compile(r"OutOfMemory|out of memory|\bOOM\b|exceed|Exception|Error|killed|failed|"
-                    r"timed? ?out|Traceback|lost|memory|spill|skew|container|heap|\bGC\b|slow|hang|stuck|too many|too large|too big", re.I)
+SIGNAL = re.compile(r"OutOfMemory|out of memory|\bOOM\b|java heap space|GC overhead|exceed|"
+                    r"memory limit|killed|maxResultSize|futures timed out|timed? ?out|"
+                    r"Size exceeds|executor lost|lost executor|spill|too large|too big|"
+                    r"fail(?:s|ed|ing)? (?:with|due)|ExecutorLostFailure|MetadataFetchFailed|"
+                    r"FetchFailed|Kryo", re.I)
 RESOURCE_CODES = {"heap", "driver", "jvm_overhead", "python_mem", "skew_partition", "disk_space",
                   "serializer_buffer", "broadcast_timeout", "s3_throttle", "shuffle_fetch",
                   "executor_lost"}
@@ -239,8 +242,12 @@ def main(argv=None) -> None:
     spot = out / "spot_labels.csv"
     if spot.exists():
         rows = list(csv.DictReader(open(spot)))
-        ok = sum(r["machine_correct"] == "1" for r in rows)
-        summary["spot_check"] = {"n": len(rows), "machine_correct": ok}
+        inc = [r for r in rows if r["included"] == "1"]
+        summary["spot_check"] = {
+            "items_read": len(rows), "not_a_fix_recommendation": len(rows) - len(inc),
+            "included": len(inc),
+            "our_rule_agrees": sum(r["our_rule_agrees"] == "1" for r in inc),
+            "machine_label_right": sum(r["machine_correct"] == "1" for r in inc)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     rnd = random.Random(7)
     sample = rnd.sample(items, min(60, len(items)))

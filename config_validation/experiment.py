@@ -24,8 +24,12 @@ from config_validation import cases as cs, cluster, harness as h
 MAXCFG = {cs.EM: "5g", cs.DM: "6g", cs.SP: "800", cs.RS: "0"}
 KNOB_OF = {  # rule target_path -> case knob key
     "executor.memory": cs.EM, "driver.memory": cs.DM, "conf.spark.sql.shuffle.partitions": cs.SP,
-    "conf.spark.sql.autoBroadcastJoinThreshold": cs.BT, "conf.spark.driver.maxResultSize": cs.RS}
-MEMORY_KNOBS = (cs.EM, cs.DM)
+    "conf.spark.sql.autoBroadcastJoinThreshold": cs.BT, "conf.spark.driver.maxResultSize": cs.RS,
+    "executor.memoryOverhead": "executor.memoryOverhead",
+    "conf.spark.executor.pyspark.memory": "conf.spark.executor.pyspark.memory",
+    "conf.spark.sql.execution.arrow.maxBytesPerBatch":
+        "conf.spark.sql.execution.arrow.maxBytesPerBatch"}
+MEMORY_KNOBS = (cs.EM, cs.DM, "executor.memoryOverhead", "conf.spark.executor.pyspark.memory")
 
 
 def oracle_of(case_id: str) -> dict | None:
@@ -38,9 +42,9 @@ def score(case: dict, rec: dict, orc: dict | None) -> dict:
     if not rec.get("ok") or orc is None:
         return {}
     fin = rec.get("final_cfg") or {}
-    changed = {k: v for k, v in fin.items() if k in case["start"] and v != case["start"][k]}
+    changed = {k: v for k, v in fin.items() if v != case["start"].get(k)}
     changed = {k: v for k, v in changed.items() if k in orc["knobs"] or k in KNOB_OF.values()}
-    fixers = set(orc["fixers"])
+    fixers = set(orc["fixers"]) | {k for pr in orc.get("pair_fixers", []) for k in pr}
     right = [k for k in changed if k in fixers]
     over = {}
     for k in changed:
@@ -70,10 +74,16 @@ def run_baseline(arm: str, case: dict, master: str, tag: str, orc: dict | None) 
             return {"skipped": "no oracle"}
         best = min((r for k, v in orc["knobs"].items() for r in v["runs"]
                     if r["ok"] and v["min_ok"] == r["value"]), key=lambda r: r["gb_h"], default=None)
-        if not best:
-            return {"ok": False, "attempts": 0, "note": "no single-knob fix on the grid"}
-        knob = next(k for k, v in orc["knobs"].items() if v["min_ok"] == best["value"])
-        steps = [({knob: best["value"]}, 1)]
+        pair = min(((k, r) for k, v in orc.get("pairs", {}).items() for r in v if r["ok"]),
+                   key=lambda kr: kr[1]["gb_h"], default=None)
+        if best:
+            knob = next(k for k, v in orc["knobs"].items() if v["min_ok"] == best["value"])
+            steps = [({knob: best["value"]}, 1)]
+        elif pair:
+            ka, kb = pair[0].split("|")
+            steps = [({ka: pair[1]["a"], kb: pair[1]["b"]}, 1)]
+        else:
+            return {"ok": False, "attempts": 0, "note": "no fix on the single or pair grid"}
     recs, cfg, ok = [], {}, False
     for change, n in steps:
         cfg = {**cfg, **change}

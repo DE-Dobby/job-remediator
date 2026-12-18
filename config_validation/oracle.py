@@ -51,6 +51,16 @@ def run_case(case: dict) -> dict:
         out["knobs"][knob] = {"runs": runs, "min_ok": ok[0]["value"] if ok else None}
     out["fixers"] = [k for k, v in out["knobs"].items() if v["min_ok"] is not None
                      and v["min_ok"] != case["start"].get(k)]
+    # two settings that only work together: the grid of both from the start config
+    out["pairs"], out["pair_fixers"] = {}, []
+    for a, b in case.get("pairs", ()):
+        jobs = [(case, {a: va, b: vb}, f"or_{case['id']}_{a}_{va}_{b}_{vb}")
+                for va in order(a, case["knobs"][a]) for vb in order(b, case["knobs"][b])]
+        res = sweep.run_many(jobs)
+        out["pairs"][f"{a}|{b}"] = [{"a": j[1][a], "b": j[1][b], "ok": r["ok"], "gb_h": r["gb_h"]}
+                                    for j, r in zip(jobs, res)]
+        if any(r["ok"] for r in res):
+            out["pair_fixers"].append([a, b])
     return out
 
 

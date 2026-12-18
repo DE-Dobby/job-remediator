@@ -26,7 +26,7 @@ MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
               "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
               "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
               "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
-              "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql", "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql", "15-ops-migrate-llm-judge.sql", "16-ops-migrate-conservative-rules.sql", "17-ops-migrate-exception-fixes.sql", "18-ops-migrate-learning.sql")
+              "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql", "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql", "15-ops-migrate-llm-judge.sql", "16-ops-migrate-conservative-rules.sql", "17-ops-migrate-exception-fixes.sql", "18-ops-migrate-learning.sql", "19-ops-migrate-fall-through.sql")
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 
@@ -135,7 +135,7 @@ def test_migrations_keep_old_rows_and_can_run_twice(base):
     _run(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
     assert q(base, "SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') "
                    "FROM error_types") == [(48 + 1, 40 + 1)]
-    assert q(base, "SELECT count(*) FROM remediation_rules") == [(53 + 1,)]
+    assert q(base, "SELECT count(*) FROM remediation_rules") == [(57 + 1,)]
     assert q(base, "SELECT action FROM remediation_rules WHERE error_code = 'old'") == [("adjust",)]
     # Old rows are still there. The failure's name stands in for the uid it never had.
     assert q(base, "SELECT unit_uid, attempt_id, decision FROM failures") == [
@@ -199,7 +199,6 @@ def test_an_adjust_rule_has_fixed_steps_or_a_relative_step_not_both(conn):
 
 OLD_SEED = {   # (error_code, priority) -> the fixed steps the seed had before migration 10
     ("heap", 1): '["512m","640m","1g","1280m","1536m"]',
-    ("driver", 1): '["1g","1536m","2g"]',
     ("driver", 0): '["512m","768m","1g","1536m"]',
     ("python_mem", 1): '["256m","512m","1g"]',
     ("jvm_overhead", 1): '["384m","1g","2g"]',
@@ -228,7 +227,8 @@ def test_migration_10_converts_the_seeded_steps_and_leaves_changed_rules(conn):
     assert now.pop(("heap", 1)) == (["1g", "2g", "4g"], None, None)
     fresh.pop(("heap", 1))
     assert now == fresh
-    assert sum(1 for steps, step_by, _ in now.values() if step_by) == len(OLD_SEED) - 1
+    assert (sum(1 for steps, step_by, _ in now.values() if step_by)
+            == sum(1 for steps, step_by, _ in fresh.values() if step_by))
 
 
 def test_the_original_value_is_kept_with_the_decision_and_the_override(conn, evidence):

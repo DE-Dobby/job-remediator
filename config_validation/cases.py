@@ -20,9 +20,10 @@ CASES: dict[str, dict] = {}
 HDATA = str(Path(os.environ.get("CV_DATA", Path.home() / "job-remediator-data" / "config-validation")) / "bcast" / "d")   # --prepare writes them
 
 
-def add(id, kind, params, start, knobs, expect, level, split="dev"):
+def add(id, kind, params, start, knobs, expect, level, split="dev", pairs=()):
     CASES[id] = dict(id=id, family=id[0], kind=kind, params=[str(p) for p in params],
-                     start=start, knobs=knobs, expect=expect, level=level, split=split)
+                     start=start, knobs=knobs, expect=expect, level=level, split=split,
+                     pairs=list(pairs))
 
 
 # H: one aggregation holding a few huge groups (4 keys): only executor memory helps
@@ -46,14 +47,23 @@ for i, hot in enumerate([0.4, 0.55, 0.7], 1):
 
 # B: the dimension side is broadcast because the job raised the threshold: driver memory
 # or the threshold fix it
-for i, (rows, split) in enumerate([(300_000, "dev"), (600_000, "dev"),
-                                   (1_200_000, "heldout")], 1):
+for i, (rows, split) in enumerate([(600_000, "dev"), (1_200_000, "dev"),
+                                   (1_800_000, "heldout")], 1):
     add(f"B{i}", "bcast", ["--rows", rows, "--payload", 512, "--path", f"{HDATA}{rows}"],
-        {EM: "2g", DM: "512m", BT: "3000000000"},
-        {DM: MEM, BT: ["3000000000", "100000000", "10485760", "-1"]}, "driver", rows, split)
+        {EM: "2g", DM: "1536m", BT: "3000000000"},
+        {DM: MEM + ["8g"], BT: ["3000000000", "100000000", "10485760", "-1"]}, "driver", rows,
+        split)
 
 # C: collect() to the driver: driver memory, and maxResultSize for the big ones
 for i, (rows, pay) in enumerate([(3_000_000, 64), (4_000_000, 256), (8_000_000, 256)], 1):
     add(f"C{i}", "collect", ["--rows", rows, "--payload", pay],
         {EM: "2g", DM: "512m"}, {DM: MEM + ["8g"], RS: ["1g", "2g", "4g", "0"]}, "driver",
-        rows * pay, "heldout")
+        rows * pay, "heldout", pairs=[(DM, RS)])
+
+# D: the same table, broadcast by a hint (`broadcast(dim)`): the threshold is no lever, only
+# driver memory is
+for i, (rows, start, split) in enumerate([(600_000, "1g", "dev"), (1_200_000, "1536m", "dev"),
+                                          (1_500_000, "2g", "heldout")], 1):
+    add(f"D{i}", "bcast", ["--rows", rows, "--payload", 512, "--path", f"{HDATA}{rows}",
+                           "--hint", 1],
+        {EM: "2g", DM: start}, {DM: MEM + ["8g"]}, "driver", rows, split)

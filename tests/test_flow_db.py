@@ -38,7 +38,7 @@ def db(monkeypatch, evidence):
                   "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
                   "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql",
                   "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql", "15-ops-migrate-llm-judge.sql",
-                  "16-ops-migrate-conservative-rules.sql", "17-ops-migrate-exception-fixes.sql", "18-ops-migrate-learning.sql",
+                  "16-ops-migrate-conservative-rules.sql", "17-ops-migrate-exception-fixes.sql", "18-ops-migrate-learning.sql", "19-ops-migrate-fall-through.sql",
                   "02-ops-seed.sql"):
             cur.execute((SQL / f).read_text())
     admin.commit()
@@ -372,6 +372,10 @@ def _stepdowns(db):
 
 
 def test_a_kept_override_is_stepped_back_after_enough_runs_and_removed_at_the_original(db):
+    # This is about stepping a kept value back, so the partition rule is the plain one that
+    # keeps doubling (the shipped rule moves to the executor heap after one try).
+    db["q"]("UPDATE remediation_rules SET condition = NULL "
+            "WHERE error_code = 'skew_partition' AND priority = 1 RETURNING 1")
     db["play"]("skew_agg", "monday", {1: "skew_agg", 2: "skew_agg", 3: None})
     assert _kept(db) == [(PARTITIONS, "400", "8", 0, False, True)]
     assert db["q"]("SELECT original_value FROM decision ORDER BY decision_id") == [("8",), ("8",)]

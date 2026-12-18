@@ -151,16 +151,16 @@ def test_an_adjustment_is_scored_with_its_own_knob(world):
 
 
 def test_the_track_record_is_what_the_same_action_did_before(world):
-    """Run 1: 200 partitions fail again, 400 complete. Run 2 starts from the verified 400,
-    so its failure is asked about 800: a value never tried, on a setting with a record."""
-    world["play"]("skew_agg", "r1", {1: "skew_agg", 2: "skew_agg", 3: None})
+    """Run 1: 200 partitions complete. Run 2 starts from the verified 200 and fails again, so
+    its failure is asked about 400: a value never tried, on a setting with a record."""
+    world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
     fake = FakeJev()
     world["play"]("skew_agg", "r2", {1: "skew_agg", 2: None}, jev=fake)
     [state] = fake.states
-    assert state["candidate"]["action"] == f"change {PARTITIONS} from 400 to 800 and re-run"
+    assert state["candidate"]["action"] == f"change {PARTITIONS} from 200 to 400 and re-run"
     assert state["track_record"] == {
         "this_exact_change_on_this_job": "never tried",
-        "this_kind_of_change_on_this_job": "completed 1 of 2 times",
+        "this_kind_of_change_on_this_job": "completed 1 of 1 times",
         "this_exact_change_on_other_jobs_with_this_error": "never tried",
         "this_kind_of_change_on_other_jobs_with_this_error": "never tried",
         "already_tried_in_this_run": "never tried"}
@@ -169,8 +169,8 @@ def test_the_track_record_is_what_the_same_action_did_before(world):
     world["play"]("skew_agg_2", "r1", {1: "skew_agg"}, jev=fake)
     record = fake.states[0]["track_record"]
     assert record["this_exact_change_on_this_job"] == "never tried"
-    assert record["this_exact_change_on_other_jobs_with_this_error"] == "failed again 1 of 1 times"
-    assert record["this_kind_of_change_on_other_jobs_with_this_error"] == "completed 2 of 3 times"
+    assert record["this_exact_change_on_other_jobs_with_this_error"] == "completed 1 of 1 times"
+    assert record["this_kind_of_change_on_other_jobs_with_this_error"] == "completed 2 of 2 times"
 
 
 def test_delay_bands_and_ladder_positions():
