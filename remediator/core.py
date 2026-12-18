@@ -43,6 +43,7 @@ from typing import Callable
 
 from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger, model,
                         rules, shadow)
+from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
 
@@ -67,6 +68,9 @@ class RunIdentity:
         map_index: index of a mapped task instance, -1 when not mapped.
         generation: counts restarts of the run, if the scheduler restarts try numbers.
         interval_start, interval_end: the data interval of the run, if it has one.
+        upstream: task ids this task waits for (the graph's `depends_on`).
+        inlets, outlets: URIs of the Assets the task consumes and produces (the graph's
+            `reads` and `writes`).
     """
 
     job: str
@@ -81,6 +85,9 @@ class RunIdentity:
     generation: int = 0
     interval_start: str | None = None
     interval_end: str | None = None
+    upstream: tuple[str, ...] = ()
+    inlets: tuple[str, ...] = ()
+    outlets: tuple[str, ...] = ()
 
     @property
     def identified(self) -> bool:
@@ -817,6 +824,11 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         asis = ledger.asis_retries(conn, ids, run)
         stop = stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
                            asis_retries=asis)
+        # The graph: this failure's lineage, then the questions of docs/ontology.md,
+        # section 1, as of now. It can add caution and context; it adds no action.
+        gctx = (graph_context.judgment_context(conn, run=run, ids=ids, ev=ev, failure_id=fid,
+                                               cls=cls, as_of=as_of, env=config.ENV, log=log)
+                if config.graph_on() else None)
         # Re-run safety: asked only when a re-run is what would happen next.
         rerun = _rerun_safety(conn, ids.job_id, as_of, log)
         safety = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
@@ -824,11 +836,21 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         if not stop:
             stop, refused, note, write_seen = _rerun_check(
                 conn, jt, ev, cls, run, ids.job_id, safety, sug["action"], as_of, log)
+        if not stop and sug.get("action") != rules.ESCALATE:
+            stop = graph_context.caution(gctx, cls)        # an upstream run failed (Q2)
+            if not stop:
+                wait = graph_context.wait_note(gctx, cls)
+                note = f"{note}; {wait}" if note and wait else note or wait
         recurring = False
         if not stop and sug.get("action") in rules.AS_IS:
             stop = _recurring(conn, fid, cls, ev.get("resource"), as_of)
             recurring = stop is not None
         group = _group(conn, fid, cls, as_of, log, ev.get("resource"), recurring)
+        if not (group and group.get("incident_id")) and (gctx or {}).get("infra_group"):
+            group = gctx["infra_group"]                 # an outage: one incident, one alert
+            log(f"incident {group['incident_id']} (suspected, confidence {group['confidence']}): "
+                f"{cls['error_code']} on {group['resource_key']}, {group['members']} failures; "
+                f"already reported, no new alert")
 
         # Shadow: candidates, code checks, Jev. Nothing below reads the scores.
         policy = chosen = suggestion = None
@@ -849,10 +871,12 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         run=run, cls=cls, signal_keys=[s[0] for s in signals],
                         max_tries=config.MAX_TRIES, group=group, candidate=c,
                         evidence=evidence, ladder=ladders.get(c["candidate_key"]),
+                        graph=graph_context.facts(gctx, c["kind"]),
                         precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
                                                     cls["error_code"], c, as_of, env=config.ENV))
-                suggestion = shadow.score(conn, ledger, client, stored, context_for, policy,
-                                          as_of, log)
+                suggestion = shadow.score(
+                    conn, ledger, client, stored, context_for, policy, as_of, log,
+                    prompt_version=jev.GRAPH_PROMPT_VERSION if gctx else jev.PROMPT_VERSION)
             if config.MODEL == "shadow" and stored:
                 # The small classifier, in shadow: its score and the features it was given
                 # are stored, nothing reads them (model.py)

@@ -33,6 +33,7 @@ scheduler the decision is recorded and the row says it was not applied.
 from __future__ import annotations
 
 import datetime
+import json
 import time
 
 from remediator import config, core, ledger
@@ -40,7 +41,7 @@ from remediator import config, core, ledger
 PENDING, JUDGED, DONE = "pending", "judged", "done"
 _COLUMNS = ("queue_id", "scheduler", "workflow_id", "task_id", "job", "job_type", "run_key",
             "map_index", "try_number", "generation", "interval_start", "interval_end",
-            "signal", "state", "tries", "decision_id", "action")
+            "signal", "state", "tries", "decision_id", "action", "lineage")
 
 
 def enqueue(run: core.RunIdentity, signal: str | None = None) -> int:
@@ -62,15 +63,17 @@ def enqueue(run: core.RunIdentity, signal: str | None = None) -> int:
             cur.execute("""
                 INSERT INTO judge_queue (scheduler, workflow_id, task_id, job, job_type,
                     run_key, map_index, try_number, generation, interval_start,
-                    interval_end, signal)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    interval_end, signal, lineage)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (scheduler, workflow_id, task_id, run_key, map_index,
                              try_number, generation)
                 DO UPDATE SET signal = COALESCE(judge_queue.signal, EXCLUDED.signal)
                 RETURNING queue_id""",
                 (run.scheduler, run.workflow_id, run.task_id or run.job, run.job,
                  run.job_type, run.run_key, run.map_index, run.attempt, run.generation,
-                 run.interval_start, run.interval_end, signal))
+                 run.interval_start, run.interval_end, signal,
+                 json.dumps({"upstream": list(run.upstream), "inlets": list(run.inlets),
+                             "outlets": list(run.outlets)})))
             queue_id = cur.fetchone()[0]
         conn.commit()
         return queue_id
@@ -82,8 +85,11 @@ def run_of(row: dict) -> core.RunIdentity:
     """Return the RunIdentity of a queued failure."""
     def iso(v):
         return v.isoformat() if hasattr(v, "isoformat") else v
+    hints = row.get("lineage") or {}
     return core.RunIdentity(
         job=row["job"], run_key=row["run_key"], attempt=row["try_number"],
+        upstream=tuple(hints.get("upstream") or ()), inlets=tuple(hints.get("inlets") or ()),
+        outlets=tuple(hints.get("outlets") or ()),
         job_type=row["job_type"], scheduler=row["scheduler"],
         workflow_id=row["workflow_id"], task_id=row["task_id"],
         map_index=row["map_index"], generation=row["generation"],

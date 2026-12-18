@@ -50,6 +50,16 @@ def _iso(value) -> str | None:
     return value.isoformat() if hasattr(value, "isoformat") else None
 
 
+def _assets(items) -> tuple[str, ...]:
+    """Return the URIs of the Assets in a task's inlets or outlets, sorted. Anything that
+    is not an Asset (an alias, a plain object) is skipped: the graph needs a stable name."""
+    try:
+        return tuple(sorted({u for u in (getattr(a, "uri", None) for a in items or ())
+                             if isinstance(u, str) and u}))
+    except TypeError:
+        return ()
+
+
 def run_identity(job: str, context, try_number: int | None = None,
                  job_type: str = "spark", workflow_id: str | None = None,
                  task_id: str | None = None) -> core.RunIdentity:
@@ -77,12 +87,16 @@ def run_identity(job: str, context, try_number: int | None = None,
     if task_id is None:
         task_id = getattr(ti, "task_id", None) or ""
     map_index = getattr(ti, "map_index", None)
+    task = context.get("task") or getattr(ti, "task", None)
     return core.RunIdentity(
         job=job, run_key=context.get("run_id") or None, attempt=try_number,
         job_type=job_type, scheduler=config.SCHEDULER, workflow_id=workflow_id or "",
         task_id=task_id or "", map_index=-1 if map_index is None else int(map_index),
         interval_start=_iso(context.get("data_interval_start")),
-        interval_end=_iso(context.get("data_interval_end")))
+        interval_end=_iso(context.get("data_interval_end")),
+        upstream=tuple(sorted(getattr(task, "upstream_task_ids", None) or ())),
+        inlets=_assets(getattr(task, "inlets", None)),
+        outlets=_assets(getattr(task, "outlets", None)))
 
 
 POLL_S = 0.2

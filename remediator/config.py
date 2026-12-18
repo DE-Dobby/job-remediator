@@ -205,10 +205,27 @@ HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
 RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "escalate") or "escalate").strip().lower()
 
 
+def graph_on() -> bool:
+    """True unless REMEDIATOR_GRAPH is the word 'off'."""
+    return GRAPH != "off"
+
+
 def rerun_unknown_allowed() -> bool:
     """True when the owner opted in to re-running jobs whose re-run safety is not known:
     undeclared outputs, a declaration that cannot be read, a judgment that failed."""
     return RERUN_UNKNOWN == "allow"
+# The knowledge graph (docs/ontology.md): lineage written and questions asked at judgment
+# time. Only the exact word 'off' turns it off. It adds caution and context, never an
+# action. Placeholders, not measured values.
+GRAPH = (get("REMEDIATOR_GRAPH", "on") or "on").strip().lower()
+# How far back failures that reach the same catalog, object store or node are grouped, and
+# how many distinct jobs it takes to call an outage widespread.
+INFRA_WINDOW_S = int(get("REMEDIATOR_INFRA_WINDOW_S", "600"))
+INFRA_MIN_JOBS = int(get("REMEDIATOR_INFRA_MIN_JOBS", "3"))
+# Error types whose cause is where the data comes from: a failed upstream run explains them.
+UPSTREAM_ERRORS = tuple(c.strip() for c in
+                        (get("REMEDIATOR_UPSTREAM_ERRORS", "source_missing") or "").split(",")
+                        if c.strip())
 NO_WRITE_ERRORS = tuple(c.strip() for c in (get("REMEDIATOR_NO_WRITE_ERRORS", "") or "").split(",")
                         if c.strip())
 

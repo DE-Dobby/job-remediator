@@ -632,6 +632,7 @@ def world(monkeypatch, evidence, ruleset):
     data = _load("rules")
     fake = FakeLedger(provenance=data["provenance"], rules=data["rules"])
     monkeypatch.setattr(core, "ledger", fake)
+    monkeypatch.setattr(config, "GRAPH", "off")      # the graph needs the real ledger
     monkeypatch.setattr(rules, "load", lambda conn, code: ruleset(code))
     state = {"ledger": fake, "log": []}
 
