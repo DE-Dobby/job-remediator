@@ -36,6 +36,7 @@ import yaml
 
 from remediator import config, kube
 from remediator.errors import JobNotFound, SourceUnavailable
+from remediator.graph import plan
 from remediator.jobtypes.spark import patterns
 
 _LOG = logging.getLogger(__name__)
@@ -292,6 +293,7 @@ def pod_signal(pod: dict) -> dict:
         # why: Pending, the kubelet's own reason ('Evicted'), why the container waits
         # ('ImagePullBackOff'), the scheduler's refusal, and who disrupted it.
         "phase": status.get("phase"),
+        "node": (pod.get("spec") or {}).get("nodeName"),     # where it ran (graph: occurred_on)
         "pod_reason": status.get("reason"),
         "pod_message": (status.get("message") or "")[:300] or None,
         "waiting_reason": (cs.get("state", {}).get("waiting") or {}).get("reason"),
@@ -639,11 +641,18 @@ def history_signals(app_id: str) -> dict:
             "jvm_rss_peak": pm.get("ProcessTreeJVMRSS"),
             "python_rss_peak": pm.get("ProcessTreePythonRSS"),
         })
+    reads: dict = {}
+    writes: dict = {}
     for x in (history(f"applications/{app_id}/sql") or []):
         if x.get("status") == "FAILED":
             sql_ops += [n.get("nodeName", "") for n in (x.get("nodes") or [])]
+        # Every query, not only the failed one: what the job reads and writes (lineage).
+        seen = plan.plan_tables(x.get("planDescription"))
+        reads.update(dict.fromkeys(map(tuple, seen["reads"])))
+        writes.update(dict.fromkeys(map(tuple, seen["writes"])))
     return {"failed_stages": stages, "executor_peaks": peaks, "sql_ops": sql_ops,
-            "sql_has_python": any(any(p in op for p in PYTHON_OPS) for op in sql_ops)}
+            "sql_has_python": any(any(p in op for p in PYTHON_OPS) for op in sql_ops),
+            "sql_reads": [list(k) for k in reads], "sql_writes": [list(k) for k in writes]}
 
 
 # ---------------------------------------------------------------- did the attempt write?
@@ -1245,7 +1254,8 @@ def collect(app_name: str, signal: str | None = None, strict: bool = False) -> d
     executors = [p for p in pods if p["role"] == "executor"]
 
     hist = history_signals(app_id) if app_id else {
-        "failed_stages": [], "executor_peaks": [], "sql_ops": [], "sql_has_python": False}
+        "failed_stages": [], "executor_peaks": [], "sql_ops": [], "sql_has_python": False,
+        "sql_reads": [], "sql_writes": []}
     # Merge peaks into the executor list; History Server and pod ids match
     peaks = {p["executor_id"]: p for p in hist["executor_peaks"]}
     for e in executors:
