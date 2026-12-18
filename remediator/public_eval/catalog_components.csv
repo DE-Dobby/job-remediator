@@ -1,0 +1,347 @@
+project,version,id,our_type,rerun,provenance,confidence,reason,classifier_says,review,evidence_url
+aws-s3-codes,s3-api,SlowDown,s3_slowdown,as_is,agent-judged,high,"refused before it ran: wait, then go again at a lower rate",s3_slowdown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,ServiceUnavailable,s3_slowdown,as_is,agent-judged,medium,503: the service did not take the request; a wait helps,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,InternalError,connection_lost,depends,agent-judged,medium,500: the request may or may not have run,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,RequestTimeout,connection_lost,depends,agent-judged,medium,the connection was idle too long mid-request: it may have run,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,ExpiredToken,auth_expired,as_is,agent-judged,high,a new attempt gets a new token; once,auth_expired,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,InvalidAccessKeyId,auth_rejected,no,agent-judged,high,the key is unknown to the service: a configuration to fix,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,SignatureDoesNotMatch,auth_rejected,no,agent-judged,high,"wrong secret, region or clock: a configuration to fix",unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,AccessDenied,permission_denied,no,agent-judged,high,the policy does not allow it,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,RequestTimeTooSkewed,,no,agent-judged,high,"the client's clock is off: fix the clock, not the job",unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,NoSuchBucket,source_missing,depends,agent-judged,medium,wrong name or not yet created,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,NoSuchKey,source_missing,depends,agent-judged,medium,a typo or a late writer look the same,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,NoSuchUpload,,depends,agent-judged,medium,the multipart upload is gone: it was aborted or expired,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,BadDigest,connection_lost,depends,agent-judged,medium,the bytes arrived changed: do not trust a retried write blindly,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,IncompleteBody,connection_lost,depends,agent-judged,medium,the body ended early: the write may be partial,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,EntityTooLarge,,no,agent-judged,high,the object is over the limit: change the part size,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,PreconditionFailed,commit_conflict,depends,agent-judged,medium,a conditional write lost: read the object first,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,NotImplemented,,no,agent-judged,high,the service does not offer this call: change the client or the call,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,BucketAlreadyExists,,no,agent-judged,high,the name is taken,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+aws-s3-codes,s3-api,InvalidArgument,,no,agent-judged,high,the request is wrong; the same request fails the same way,unknown,,https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
+polaris-rest,1.9.1,HTTP 401 NotAuthorizedException,auth_rejected,depends,agent-judged,medium,"the token is missing, expired or wrong: refresh or fix, then once",,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 403 ForbiddenException,permission_denied,no,agent-judged,high,the principal's role lacks the privilege,,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 404 NoSuchTableException,source_missing,depends,agent-judged,medium,"wrong name, or the table is not there yet",,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 404 NoSuchNamespaceException,source_missing,depends,agent-judged,medium,"wrong name, or not created yet",,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 409 CommitFailedException,commit_conflict,as_is,agent-judged,medium,"a writer won: read the table's new state; wait, then re-run",,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 409 AlreadyExistsException,,no,agent-judged,high,the object exists: look before creating,,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 422 UnprocessableEntityException,,no,agent-judged,high,the request is not valid: the same request fails the same way,,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 500 CommitStateUnknownException,commit_state_unknown,no,agent-judged,high,"the commit may have landed: compare snapshots, do not re-run",,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 502 or 504 on a commit,commit_state_unknown,no,agent-judged,medium,the answer may have been lost after the commit: compare snapshots,,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 503 ServiceUnavailableException,catalog_unavailable,as_is,agent-judged,medium,the server did not take the request (reads); on a commit the answer may be lost,,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,HTTP 429 too many requests,catalog_throttled,as_is,agent-judged,medium,refused before it ran: wait,,,https://iceberg.apache.org/rest-catalog-spec/
+polaris-rest,1.9.1,OAuth invalid_client,auth_rejected,no,agent-judged,high,the client id or secret is wrong,,,https://polaris.apache.org/releases/1.9.1/
+polaris-rest,1.9.1,OAuth invalid_grant,auth_rejected,depends,agent-judged,medium,"the grant is expired or revoked: get a new one, then once",,,https://polaris.apache.org/releases/1.9.1/
+polaris-rest,1.9.1,OAuth invalid_scope,auth_rejected,no,agent-judged,high,the scope is not allowed for this client,,,https://polaris.apache.org/releases/1.9.1/
+polaris-rest,1.9.1,OAuth unauthorized_client,auth_rejected,no,agent-judged,high,this client may not use this grant type,,,https://polaris.apache.org/releases/1.9.1/
+polaris-rest,1.9.1,credential vending: STS AssumeRole AccessDenied,permission_denied,no,agent-judged,medium,the role's trust or the catalog's storage config is wrong,,,https://polaris.apache.org/releases/1.9.1/
+polaris-rest,1.9.1,credential vending: STS ExpiredToken,auth_expired,as_is,agent-judged,medium,ask the catalog for new credentials; once,,,https://polaris.apache.org/releases/1.9.1/
+polaris-rest,1.9.1,persistence: PostgreSQL connection failure,service_unreachable,depends,agent-judged,medium,the catalog's own database is down: a commit in flight may be lost,,,https://polaris.apache.org/releases/1.9.1/
+iceberg-rest-spec,1.12.0,HTTP 400 BadRequestException,,no,agent-judged,high,the request is malformed,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 401 NotAuthorizedException,auth_rejected,depends,agent-judged,medium,"the credentials are missing, wrong or expired",,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 403 ForbiddenException,permission_denied,no,agent-judged,high,"authenticated, not allowed",,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 404 NoSuchTableException / NoSuchNamespaceException,source_missing,depends,agent-judged,medium,"wrong name, or late",,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 406 unsupported operation,,no,agent-judged,high,the server does not offer this call,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 409 AlreadyExists / CommitFailed,commit_conflict,depends,agent-judged,medium,a conflict: read the new state first,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 419 authentication timeout,auth_expired,as_is,agent-judged,medium,"the token expired; a new one, once",,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 422 UnprocessableEntity,,no,agent-judged,high,the request is not valid,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 429 too many requests,catalog_throttled,as_is,agent-judged,medium,refused before it ran: wait,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 500 server error,commit_state_unknown,no,agent-judged,medium,on a commit the outcome is unknown: compare snapshots,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 502 bad gateway,commit_state_unknown,no,agent-judged,medium,on a commit the outcome is unknown,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 503 service unavailable,catalog_unavailable,depends,agent-judged,medium,reads can wait; a commit's answer may be lost,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rest-spec,1.12.0,HTTP 504 gateway timeout,commit_state_unknown,no,agent-judged,medium,on a commit the outcome is unknown,,,https://iceberg.apache.org/rest-catalog-spec/
+iceberg-rust,0.11.0,CatalogCommitConflicts,commit_conflict,as_is,agent-judged,high,"documented as the retryable commit conflict: reload, then try again",,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,PreconditionFailed,,no,agent-judged,medium,a precondition of the request does not hold,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,DataInvalid,data_format,no,agent-judged,high,the data or metadata is not valid: the same input fails the same way,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,FeatureUnsupported,,no,agent-judged,high,this version does not do it,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,NamespaceNotFound,source_missing,depends,agent-judged,medium,wrong name or late,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,TableNotFound,source_missing,depends,agent-judged,medium,wrong name or late,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,NamespaceAlreadyExists,,no,agent-judged,high,it exists,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,TableAlreadyExists,,no,agent-judged,high,it exists,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+iceberg-rust,0.11.0,Unexpected,,depends,agent-judged,medium,a catch-all that carries a source error: judge by the cause; a write may have run,,,https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/error.rs
+opendal,unpinned,ErrorKind::NotFound,source_missing,depends,agent-judged,medium,absent: wrong path or late,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::PermissionDenied,permission_denied,no,agent-judged,high,the credentials are not allowed,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::RateLimited,s3_slowdown,as_is,agent-judged,medium,refused: wait; the error marks itself temporary,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::Unexpected,,depends,agent-judged,medium,unknown: judge by the cause,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::ConditionNotMatch,commit_conflict,depends,agent-judged,medium,a conditional write lost,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::ConfigInvalid,,no,agent-judged,high,the configuration is wrong,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::Unsupported,,no,agent-judged,high,the service does not do it,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::AlreadyExists,,no,agent-judged,high,exists,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::IsADirectory,,no,agent-judged,high,a path mix-up,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::NotADirectory,,no,agent-judged,high,a path mix-up,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+opendal,unpinned,ErrorKind::RangeNotSatisfied,,no,agent-judged,high,the range is outside the object,,,https://docs.rs/opendal/latest/opendal/enum.ErrorKind.html
+starrocks-mysql,4.1.8,MySQL 1045 access denied,auth_rejected,no,agent-judged,high,wrong user or password,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1044 / 1142 / 1227 privilege,permission_denied,no,agent-judged,high,the user lacks the privilege,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1064 syntax error,non_resource,no,agent-judged,high,the statement is wrong,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1105 unknown error,,depends,needs-evidence,low,StarRocks reports many different failures with it: the message decides,,needs-evidence,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1146 table does not exist,source_missing,depends,agent-judged,medium,"wrong name, or the table is not there yet",,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1040 too many connections,service_unreachable,as_is,agent-judged,medium,refused before any work: wait,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1205 lock wait timeout,,depends,agent-judged,medium,the statement may have partly run: look first,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1213 deadlock,commit_conflict,depends,needs-evidence,low,"a transaction was rolled back: read the state, then try again",,needs-evidence,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 1317 query interrupted,,depends,agent-judged,medium,killed or timed out: by whom decides,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 2003 cannot connect,service_unreachable,as_is,agent-judged,high,nothing listened: nothing ran,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 2006 server has gone away,connection_lost,depends,agent-judged,medium,the connection died; the last statement may have run,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,MySQL 2013 lost connection during query,connection_lost,depends,agent-judged,medium,the query may have run on the backend,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,StarRocks query exceeded the time limit,,depends,agent-judged,medium,raise query_timeout only after the plan is checked,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,StarRocks memory limit exceeded for the query,,depends,agent-judged,medium,raise query_mem_limit or shrink the query: the plan decides,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,StarRocks no backend alive,service_unreachable,depends,agent-judged,medium,no BE can run it; a load in flight may not have run,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,StarRocks table not found in the external catalog,source_missing,depends,agent-judged,medium,the Iceberg catalog does not show it yet or the name is wrong,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+starrocks-mysql,4.1.8,StarRocks external catalog connection failure,catalog_unavailable,depends,agent-judged,medium,its Iceberg catalog does not answer: reads can wait,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+pymysql,1.2.4,pymysql.err.OperationalError,,depends,agent-judged,medium,carries a MySQL number: read the number,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+pymysql,1.2.4,pymysql.err.ProgrammingError,non_resource,no,agent-judged,high,the statement or the object is wrong,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+pymysql,1.2.4,pymysql.err.IntegrityError,,no,agent-judged,high,the data breaks a constraint,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+pymysql,1.2.4,pymysql.err.InterfaceError,connection_lost,depends,agent-judged,medium,the connection object is unusable,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+pymysql,1.2.4,pymysql.err.DataError,data_format,no,agent-judged,high,a value does not fit,,,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+pymysql,1.2.4,pymysql.err.InternalError,,depends,needs-evidence,low,a server-side error: judge by the number,,needs-evidence,https://docs.starrocks.io/docs/sql-reference/sql-statements/
+postgresql-sqlstate,16.4,40001 serialization_failure,commit_conflict,as_is,agent-judged,high,the documented answer is to run the whole transaction again,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,40P01 deadlock_detected,commit_conflict,as_is,agent-judged,high,the transaction was rolled back: run it again,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,55P03 lock_not_available,,depends,agent-judged,medium,a lock was not granted: nothing ran; look at who holds it,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,57014 query_canceled,,depends,agent-judged,medium,a statement timeout or a cancel: the plan or the setting decides,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,57P01 admin_shutdown,connection_lost,depends,agent-judged,medium,the server was told to stop mid-transaction,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,57P02 crash_shutdown,connection_lost,depends,agent-judged,medium,"the server crashed: the transaction did not commit, other work may have",,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,57P03 cannot_connect_now,service_unreachable,as_is,agent-judged,high,the server is starting: nothing ran,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,53300 too_many_connections,service_unreachable,as_is,agent-judged,high,refused before any work,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,53100 disk_full,,depends,agent-judged,medium,"the server's disk: fix the server, then re-run",,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,53200 out_of_memory,,depends,agent-judged,medium,the server ran out of memory: look at the query,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,08001 sqlclient_unable_to_establish_sqlconnection,service_unreachable,as_is,agent-judged,high,no connection was made,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,08006 connection_failure,connection_lost,depends,agent-judged,medium,the connection broke: the last statement may have run,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,08003 connection_does_not_exist,connection_lost,depends,agent-judged,medium,the connection is gone,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,28P01 invalid_password,auth_rejected,no,agent-judged,high,wrong password,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,28000 invalid_authorization_specification,auth_rejected,no,agent-judged,high,the role may not connect,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,42501 insufficient_privilege,permission_denied,no,agent-judged,high,the role lacks the privilege,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,42P01 undefined_table,source_missing,depends,agent-judged,medium,a typo or a table that is not created yet,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,42601 syntax_error,non_resource,no,agent-judged,high,the statement is wrong,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,23505 unique_violation,,no,agent-judged,high,the row exists: look before inserting,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,23503 foreign_key_violation,,no,agent-judged,high,the data breaks a reference,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,22P02 invalid_text_representation,data_format,no,agent-judged,high,a value does not fit its type,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,25P02 in_failed_sql_transaction,,no,agent-judged,high,an earlier statement failed: read that one,,,https://www.postgresql.org/docs/16/errcodes-appendix.html
+postgresql-sqlstate,16.4,XX000 internal_error,,depends,needs-evidence,low,a server bug or a damaged file: a human looks,,needs-evidence,https://www.postgresql.org/docs/16/errcodes-appendix.html
+psycopg,3.3.10,psycopg.errors.SerializationFailure,commit_conflict,as_is,agent-judged,high,run the transaction again,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.errors.DeadlockDetected,commit_conflict,as_is,agent-judged,high,run the transaction again,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.OperationalError,connection_lost,depends,agent-judged,medium,a connection error or a server one: read the SQLSTATE,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.InterfaceError,connection_lost,depends,agent-judged,medium,the connection is closed or unusable,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.errors.QueryCanceled,,depends,agent-judged,medium,timeout or cancel,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.errors.UndefinedTable,source_missing,depends,agent-judged,medium,a typo or a table not created yet,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.errors.InsufficientPrivilege,permission_denied,no,agent-judged,high,the role lacks the privilege,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg.errors.UniqueViolation,,no,agent-judged,high,the row exists,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg2.OperationalError,connection_lost,depends,agent-judged,medium,a connection or server error: read the message,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+psycopg,3.3.10,psycopg2.errors.SerializationFailure,commit_conflict,as_is,agent-judged,high,run the transaction again,,,https://www.psycopg.org/psycopg3/docs/api/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.OperationalError,connection_lost,depends,agent-judged,medium,wraps the driver's connection or server error,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.DBAPIError,,depends,agent-judged,medium,wraps a driver error: read the cause,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.TimeoutError,service_unreachable,depends,agent-judged,medium,no connection from the pool in time: nothing ran,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.IntegrityError,,no,agent-judged,high,the data breaks a constraint,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.ProgrammingError,non_resource,no,agent-judged,high,the statement is wrong,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.NoSuchTableError,source_missing,depends,agent-judged,medium,reflection found no table,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.InvalidRequestError,,no,agent-judged,medium,the code uses the API wrongly,,,https://docs.sqlalchemy.org/en/20/errors.html
+sqlalchemy,2.1.10,sqlalchemy.exc.PendingRollbackError,,no,agent-judged,high,an earlier error left the session unusable,,,https://docs.sqlalchemy.org/en/20/errors.html
+keycloak-oidc,26.8.2,invalid_grant: Token is not active,auth_expired,as_is,agent-judged,medium,"the refresh or access token is expired: get a new one, once",,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,invalid_grant: Session not active,auth_rejected,depends,agent-judged,medium,the SSO session ended: log in again,,,https://www.keycloak.org/docs/latest/server_admin/
+keycloak-oidc,26.8.2,invalid_grant: Invalid refresh token,auth_rejected,depends,agent-judged,medium,"the refresh token was used, revoked or rotated",,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,invalid_client,auth_rejected,no,agent-judged,high,the client id or secret is wrong,,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,invalid_request,,no,agent-judged,high,the request is malformed,,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,unauthorized_client,auth_rejected,no,agent-judged,high,this client may not use this flow,,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,access_denied,permission_denied,no,agent-judged,high,the user or client was refused,,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,invalid_scope,auth_rejected,no,agent-judged,high,the scope is not allowed,,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,unsupported_grant_type,,no,agent-judged,high,the realm does not enable the flow,,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,HTTP 401 with WWW-Authenticate invalid_token,auth_expired,depends,agent-judged,medium,"expired or invalid bearer token: refresh once, then a human",,,https://datatracker.ietf.org/doc/html/rfc6749
+keycloak-oidc,26.8.2,Account disabled,permission_denied,no,agent-judged,high,the user is disabled in the realm,,,https://www.keycloak.org/docs/latest/server_admin/
+keycloak-oidc,26.8.2,HTTP 503 from Keycloak,service_unreachable,depends,agent-judged,medium,the login server is down or starting: nothing was authorised,,,https://www.keycloak.org/docs/latest/server_admin/
+boto3-botocore,1.44.23,botocore.exceptions.ClientError,,depends,agent-judged,medium,carries an S3 or STS code: read the code,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.EndpointConnectionError,service_unreachable,as_is,agent-judged,high,nothing was reached: nothing ran,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ConnectTimeoutError,service_unreachable,as_is,agent-judged,high,no connection was made,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ReadTimeoutError,connection_lost,depends,agent-judged,medium,the request was sent: a write may have run,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ConnectionClosedError,connection_lost,depends,agent-judged,medium,the connection closed mid-request,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.NoCredentialsError,auth_rejected,no,agent-judged,high,no credentials found: configuration,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.TokenRetrievalError,auth_expired,depends,agent-judged,medium,"the token provider failed: once, then a human",,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ParamValidationError,,no,agent-judged,high,the call's parameters are wrong,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ClientError: NoSuchKey,source_missing,depends,agent-judged,medium,typo or late,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ClientError: SlowDown,s3_slowdown,as_is,agent-judged,high,retry with backoff; the SDK already retried,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+boto3-botocore,1.44.23,botocore.exceptions.ClientError: RequestTimeTooSkewed,,no,agent-judged,high,clock skew,,,https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+requests-urllib3,2.34.2,requests.exceptions.ConnectionError,connection_lost,depends,agent-judged,medium,covers refused and reset: look at the cause,,,https://requests.readthedocs.io/en/latest/api/
+requests-urllib3,2.34.2,requests.exceptions.ConnectTimeout,service_unreachable,as_is,agent-judged,high,no connection was made: nothing ran,,,https://requests.readthedocs.io/en/latest/api/
+requests-urllib3,2.34.2,requests.exceptions.ReadTimeout,http_read_timeout,depends,agent-judged,medium,the request was sent: a non-idempotent call may have run,,,https://requests.readthedocs.io/en/latest/api/
+requests-urllib3,2.34.2,requests.exceptions.HTTPError,,depends,agent-judged,medium,carries a status: read the status,,,https://requests.readthedocs.io/en/latest/api/
+requests-urllib3,2.34.2,requests.exceptions.SSLError,,no,agent-judged,medium,a certificate or protocol problem: configuration,,,https://requests.readthedocs.io/en/latest/api/
+requests-urllib3,2.34.2,requests.exceptions.TooManyRedirects,,no,agent-judged,high,a redirect loop: configuration,,,https://requests.readthedocs.io/en/latest/api/
+requests-urllib3,2.34.2,urllib3.exceptions.MaxRetryError,service_unreachable,depends,agent-judged,medium,retries ran out: read the reason,,,https://urllib3.readthedocs.io/en/stable/reference/urllib3.exceptions.html
+requests-urllib3,2.34.2,urllib3.exceptions.ProtocolError,connection_lost,depends,agent-judged,medium,the connection broke (RemoteDisconnected): a write may have run,,,https://urllib3.readthedocs.io/en/stable/reference/urllib3.exceptions.html
+requests-urllib3,2.34.2,urllib3.exceptions.NameResolutionError,host_unreachable,no,agent-judged,medium,the name does not resolve: a name to fix,,,https://urllib3.readthedocs.io/en/stable/reference/urllib3.exceptions.html
+requests-urllib3,2.34.2,urllib3.exceptions.NewConnectionError,service_unreachable,as_is,agent-judged,high,no connection was made,,,https://urllib3.readthedocs.io/en/stable/reference/urllib3.exceptions.html
+paramiko,unpinned,paramiko.ssh_exception.AuthenticationException,auth_rejected,no,agent-judged,high,the key or password is refused,,,https://docs.paramiko.org/en/stable/api/ssh_exception.html
+paramiko,unpinned,paramiko.ssh_exception.NoValidConnectionsError,service_unreachable,as_is,agent-judged,medium,no connection was made,,,https://docs.paramiko.org/en/stable/api/ssh_exception.html
+paramiko,unpinned,paramiko.ssh_exception.SSHException,remote_command_failed,depends,agent-judged,medium,a protocol or session error: a command may have run,,,https://docs.paramiko.org/en/stable/api/ssh_exception.html
+paramiko,unpinned,paramiko.ssh_exception.BadHostKeyException,,no,agent-judged,high,the host key changed: a person verifies,,,https://docs.paramiko.org/en/stable/api/ssh_exception.html
+paramiko,unpinned,paramiko.ssh_exception.ChannelException,remote_command_failed,depends,agent-judged,medium,the channel was refused or lost,,,https://docs.paramiko.org/en/stable/api/ssh_exception.html
+paramiko,unpinned,socket.timeout (paramiko banner or command),connection_lost,depends,agent-judged,medium,a remote command may have run,,,https://docs.paramiko.org/en/stable/api/ssh_exception.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.core.exception.SdkClientException,,depends,agent-judged,medium,client-side failure: read the cause,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.core.exception.ApiCallTimeoutException,connection_lost,depends,agent-judged,medium,the call took too long: it may have run,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException,connection_lost,depends,agent-judged,medium,one attempt timed out: it may have run,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.core.exception.AbortedException,,depends,agent-judged,medium,the call was interrupted,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.services.s3.model.S3Exception,,depends,agent-judged,medium,carries an S3 code and status: read them,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.services.s3.model.NoSuchKeyException,source_missing,depends,agent-judged,medium,typo or late,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.services.s3.model.NoSuchBucketException,source_missing,depends,agent-judged,medium,wrong name,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.core.exception.RetryableException,connection_lost,depends,agent-judged,medium,the SDK's own retry gave up,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.services.s3.model.S3Exception: 503 Slow Down,s3_slowdown,as_is,agent-judged,high,refused before it ran,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+aws-sdk-v2,2.54.17,software.amazon.awssdk.services.sts.model.StsException,auth_rejected,depends,agent-judged,medium,credential refresh failed: read the code,,,https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html
+pyarrow-fs,26.0.1,OSError: AWS Error SLOW_DOWN,s3_slowdown,as_is,agent-judged,medium,refused before it ran,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,OSError: AWS Error NETWORK_CONNECTION,connection_lost,depends,agent-judged,medium,a connection error mid-request,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,OSError: AWS Error ACCESS_DENIED,permission_denied,no,agent-judged,high,the policy refuses it,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,OSError: AWS Error NO_SUCH_BUCKET,source_missing,depends,agent-judged,medium,wrong name,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,OSError: AWS Error RESOURCE_NOT_FOUND,source_missing,depends,agent-judged,medium,typo or late,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,OSError: AWS Error INTERNAL_FAILURE,connection_lost,depends,agent-judged,medium,the request may have run,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,pyarrow.lib.ArrowInvalid,data_format,no,agent-judged,high,the data does not match what was asked,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,pyarrow.lib.ArrowNotImplementedError,,no,agent-judged,high,an operation this version does not do,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,pyarrow.lib.ArrowMemoryError,,depends,agent-judged,medium,the process ran out of memory: the size of the input decides,,,https://arrow.apache.org/docs/python/filesystems.html
+pyarrow-fs,26.0.1,FileNotFoundError from pyarrow.fs,source_missing,depends,agent-judged,medium,typo or late,,,https://arrow.apache.org/docs/python/filesystems.html
+s3fs,unpinned,s3fs: FileNotFoundError,source_missing,depends,agent-judged,medium,"typo, late, or a stale listing cache",,,https://s3fs.readthedocs.io/en/latest/
+s3fs,unpinned,s3fs: PermissionError,permission_denied,no,agent-judged,high,the policy refuses it,,,https://s3fs.readthedocs.io/en/latest/
+s3fs,unpinned,s3fs: botocore ClientError wrapped as OSError,,depends,agent-judged,medium,read the wrapped code,,,https://s3fs.readthedocs.io/en/latest/
+s3a,3.4.2,AWSNoResponseException,connection_lost,depends,agent-judged,medium,no response: the request may have run (idempotent calls only),,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+s3a,3.4.2,AWSApiCallTimeoutException,connection_lost,depends,agent-judged,medium,the call timed out: the stage decides,,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+s3a,3.4.2,NoAuthWithAWSException,auth_rejected,no,agent-judged,high,no credential provider worked,,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+s3a,3.4.2,UnknownStoreException,source_missing,depends,agent-judged,medium,the bucket does not exist,,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+s3a,3.4.2,RemoteFileChangedException,,no,agent-judged,high,the object changed while it was being read,,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+s3a,3.4.2,RangeNotSatisfiableEOFException,,no,agent-judged,high,the file is shorter than expected,,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+s3a,3.4.2,AWSStatus500Exception,connection_lost,depends,agent-judged,medium,a 500: the request may have run,,,https://raw.githubusercontent.com/apache/hadoop/rel/release-3.4.2/hadoop-tools/hadoop-aws/src/main/java/org/apache/hadoop/fs/s3a/S3ARetryPolicy.java
+docker,29.10.1,exit status 125,,no,agent-judged,high,the docker daemon failed to run the container: configuration,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,exit status 126,,no,agent-judged,high,the command cannot be invoked,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,exit status 127,,no,agent-judged,high,the command was not found in the image,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,exit status 137,jvm_overhead,depends,agent-judged,medium,"killed by SIGKILL, often the OOM killer: the memory limit and the process decide",,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,exit status 139,,no,agent-judged,medium,a segmentation fault: the same image fails the same way,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,exit status 143,,depends,agent-judged,medium,SIGTERM: stopped on request: by whom decides,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,manifest unknown / pull access denied,image_pull,no,agent-judged,high,the image or the registry login is wrong,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,no space left on device (docker),disk_space,depends,agent-judged,medium,"the host's disk: free it, then re-run",,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,port is already allocated,,no,agent-judged,medium,two services want the port: configuration,,,https://docs.docker.com/reference/cli/docker/container/run/
+docker,29.10.1,Compose: service failed to start (unhealthy),,depends,agent-judged,medium,the healthcheck decides,,,https://docs.docker.com/reference/cli/docker/container/run/
+spark-standalone,4.1.4,Initial job has not accepted any resources,hang_no_executors,depends,agent-judged,medium,no worker has the cores or memory: capacity or the request,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-standalone,4.1.4,Master removed our application: FAILED,,depends,agent-judged,medium,the master gave up on the application: read the worker logs,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-standalone,4.1.4,All masters are unresponsive,service_unreachable,as_is,agent-judged,medium,the driver could not register: nothing ran,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-standalone,4.1.4,Application has been killed,,depends,agent-judged,medium,killed from the UI or CLI: by whom decides,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-standalone,4.1.4,Worker lost / ExecutorLostFailure (executor exited),,depends,agent-judged,medium,the worker's process may still run: check it first,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-standalone,4.1.4,Failed to connect to master,service_unreachable,as_is,agent-judged,high,no connection was made,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-standalone,4.1.4,Executor finished with state FAILED,,depends,agent-judged,medium,the executor's own error decides,,,https://spark.apache.org/docs/4.1.4/spark-standalone.html
+spark-operator,unpinned,SparkApplication state SUBMISSION_FAILED,,depends,agent-judged,medium,the submission did not start a driver: the error decides,,,https://github.com/kubeflow/spark-operator/blob/master/api/v1beta2/sparkapplication_types.go
+spark-operator,unpinned,SparkApplication state FAILING,,depends,agent-judged,medium,the driver or executors are failing: the job's own error decides,,,https://github.com/kubeflow/spark-operator/blob/master/api/v1beta2/sparkapplication_types.go
+spark-operator,unpinned,SparkApplication state FAILED,,depends,agent-judged,medium,the run ended in failure: the job's own error decides,,,https://github.com/kubeflow/spark-operator/blob/master/api/v1beta2/sparkapplication_types.go
+spark-operator,unpinned,SparkApplication state INVALIDATING,,depends,needs-evidence,low,the spec changed and the app is being replaced,,needs-evidence,https://github.com/kubeflow/spark-operator/blob/master/api/v1beta2/sparkapplication_types.go
+spark-operator,unpinned,SparkApplication state PENDING_RERUN,,depends,needs-evidence,low,a rerun is queued by the operator's own policy,,needs-evidence,https://github.com/kubeflow/spark-operator/blob/master/api/v1beta2/sparkapplication_types.go
+spark-operator,unpinned,SparkApplication state UNKNOWN,,depends,agent-judged,medium,the operator cannot tell: look at the pods,,,https://github.com/kubeflow/spark-operator/blob/master/api/v1beta2/sparkapplication_types.go
+kubernetes-runtime,1.33,FailedAttachVolume,,depends,agent-judged,medium,a volume did not attach: storage decides,,,https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+kubernetes-runtime,1.33,FailedCreatePodSandBox,,depends,agent-judged,medium,the runtime or the network plugin failed: the node decides,,,https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+kubernetes-runtime,1.33,BackOff (container restart),,depends,agent-judged,medium,a crash loop: the container's own error decides,,,https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+kubernetes-runtime,1.33,NodeHasDiskPressure,pod_evicted,depends,agent-judged,medium,the node is full: wait for the pressure to clear,,,https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/
+kubernetes-runtime,1.33,NodeHasMemoryPressure,pod_evicted,depends,agent-judged,medium,the node is out of memory: wait for it to clear,,,https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/
+airflow-providers,3.4.1,SSHOperator: exit status 255,remote_command_failed,depends,agent-judged,medium,ssh itself failed: the command may or may not have run,,,https://airflow.apache.org/docs/apache-airflow-providers-ssh/stable/index.html
+airflow-providers,3.4.1,SSHOperator: command exited with a non-zero status,remote_command_failed,depends,agent-judged,medium,the command's own result decides,,,https://airflow.apache.org/docs/apache-airflow-providers-ssh/stable/index.html
+airflow-providers,3.4.1,SSHHook: unable to authenticate,auth_rejected,no,agent-judged,high,key or password refused,,,https://airflow.apache.org/docs/apache-airflow-providers-ssh/stable/index.html
+airflow-providers,3.4.1,PostgresHook: OperationalError connection refused,service_unreachable,as_is,agent-judged,high,no connection was made,,,https://airflow.apache.org/docs/apache-airflow-providers-postgres/stable/index.html
+airflow-providers,3.4.1,PostgresHook: OperationalError server closed the connection unexpectedly,connection_lost,depends,agent-judged,medium,the statement may have run,,,https://airflow.apache.org/docs/apache-airflow-providers-postgres/stable/index.html
+airflow-providers,3.4.1,S3Hook: botocore ClientError,,depends,agent-judged,medium,read the S3 code,,,https://airflow.apache.org/docs/apache-airflow-providers-amazon/stable/index.html
+airflow-providers,3.4.1,S3Hook: NoCredentialsError,auth_rejected,no,agent-judged,high,the connection has no credentials,,,https://airflow.apache.org/docs/apache-airflow-providers-amazon/stable/index.html
+airflow-providers,3.4.1,AirflowFailException,,no,agent-judged,high,the task asked not to be retried,,,https://github.com/apache/airflow/blob/3.1.0/airflow-core/src/airflow/exceptions.py
+airflow-providers,3.4.1,AirflowSkipException,not_a_failure,no,agent-judged,high,a control signal,,,https://github.com/apache/airflow/blob/3.1.0/airflow-core/src/airflow/exceptions.py
+nginx,1.27.3,HTTP 499 client closed request,connection_lost,depends,agent-judged,medium,the client gave up: the upstream may still run it,,,https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+nginx,1.27.3,HTTP 502 bad gateway,connection_lost,depends,agent-judged,medium,the upstream failed or sent an invalid answer: it may have run,,,https://nginx.org/en/docs/http/ngx_http_upstream_module.html
+nginx,1.27.3,HTTP 503 service unavailable,service_unreachable,depends,agent-judged,medium,no upstream was available,,,https://nginx.org/en/docs/http/ngx_http_upstream_module.html
+nginx,1.27.3,HTTP 504 gateway timeout,connection_lost,depends,agent-judged,medium,the upstream did not answer: it may have run,,,https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+nginx,1.27.3,HTTP 413 request entity too large,,no,agent-judged,high,client_max_body_size: change the setting or the call,,,https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+nginx,1.27.3,HTTP 429 from limit_req,catalog_throttled,as_is,agent-judged,medium,refused before it ran: wait,,,https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+oauth2-proxy,7.12.0,HTTP 401 unauthorized (no session),auth_rejected,depends,agent-judged,medium,log in again; a bearer token is refreshed once,,,https://oauth2-proxy.github.io/oauth2-proxy/
+oauth2-proxy,7.12.0,"HTTP 403 forbidden (not allowed by email, group or domain)",permission_denied,no,agent-judged,high,the allow-list refuses it,,,https://oauth2-proxy.github.io/oauth2-proxy/
+oauth2-proxy,7.12.0,HTTP 500 internal error (session store unreachable),service_unreachable,depends,agent-judged,medium,its Redis or cookie store failed,,,https://oauth2-proxy.github.io/oauth2-proxy/
+oauth2-proxy,7.12.0,redirect loop to the login page,,no,agent-judged,medium,cookie or domain configuration,,,https://oauth2-proxy.github.io/oauth2-proxy/
+fastapi-uvicorn,0.168.0,RequestValidationError (HTTP 422),,no,agent-judged,high,the request does not match the schema,,,https://fastapi.tiangolo.com/tutorial/handling-errors/
+fastapi-uvicorn,0.168.0,HTTPException 5xx,,depends,agent-judged,medium,the handler's own error decides,,,https://fastapi.tiangolo.com/tutorial/handling-errors/
+fastapi-uvicorn,0.168.0,Uvicorn: address already in use,,no,agent-judged,medium,two processes want the port,,,https://fastapi.tiangolo.com/tutorial/handling-errors/
+fastapi-uvicorn,0.168.0,Uvicorn: Invalid HTTP request received,,no,agent-judged,medium,a client sent something that is not HTTP,,,https://fastapi.tiangolo.com/tutorial/handling-errors/
+fastapi-uvicorn,0.168.0,Starlette ClientDisconnect,connection_lost,depends,agent-judged,medium,the client went away mid-request,,,https://fastapi.tiangolo.com/tutorial/handling-errors/
+prometheus,3.5.0,context deadline exceeded (scrape),,depends,agent-judged,medium,the target is slow or down: a missed scrape is not data loss,,,https://prometheus.io/docs/prometheus/latest/storage/
+prometheus,3.5.0,out of order sample,,no,agent-judged,medium,a duplicate or late sample: the source's clock,,,https://prometheus.io/docs/prometheus/latest/storage/
+prometheus,3.5.0,remote write: 429 / 5xx,,depends,agent-judged,medium,the receiver is throttling or down: the queue retries,,,https://prometheus.io/docs/prometheus/latest/storage/
+prometheus,3.5.0,WAL corruption / TSDB errors,,no,agent-judged,medium,the data directory: a human looks,,,https://prometheus.io/docs/prometheus/latest/storage/
+grafana,13.3.3,datasource proxy: 502 bad gateway,,depends,agent-judged,medium,the data source did not answer,,,https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/
+grafana,13.3.3,login failed: invalid username or password,auth_rejected,no,agent-judged,high,wrong credentials,,,https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/
+grafana,13.3.3,database is locked (SQLite),,depends,agent-judged,medium,another writer holds it: look first,,,https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/
+grafana,13.3.3,alert rule evaluation failed,,depends,agent-judged,medium,the data source's own error decides,,,https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/
+vector,0.62.0,"sink: request failed, retries exhausted",,depends,agent-judged,medium,the destination's status decides; events are buffered or dropped by config,,,https://vector.dev/docs/administration/monitoring/
+vector,0.62.0,buffer is full (backpressure),,depends,agent-judged,medium,the sink is slower than the source,,,https://vector.dev/docs/administration/monitoring/
+vector,0.62.0,configuration error: unknown component,,no,agent-judged,high,the config is wrong,,,https://vector.dev/docs/administration/monitoring/
+vector,0.62.0,source: address already in use,,no,agent-judged,medium,two processes want the port,,,https://vector.dev/docs/administration/monitoring/
+superset,6.1.0,SupersetSecurityException,permission_denied,no,agent-judged,high,the role lacks access,,,https://superset.apache.org/docs/configuration/configuring-superset/
+superset,6.1.0,SupersetTimeoutException (query timeout),,depends,agent-judged,medium,the query is slow: the SQL decides,,,https://superset.apache.org/docs/configuration/configuring-superset/
+superset,6.1.0,DBAPIError via SQLAlchemy dialect,,depends,agent-judged,medium,read the driver's number,,,https://superset.apache.org/docs/configuration/configuring-superset/
+superset,6.1.0,celery task failed (async query),,depends,agent-judged,medium,the worker's own error decides,,,https://superset.apache.org/docs/configuration/configuring-superset/
+superset,6.1.0,CSRF token missing or invalid,,no,agent-judged,high,a client or proxy configuration,,,https://superset.apache.org/docs/configuration/configuring-superset/
+paimon,unpinned,commit conflict on snapshot,commit_conflict,depends,needs-evidence,low,two writers raced: read the table's new state; the exact class name needs evidence,,needs-evidence,https://paimon.apache.org/docs/master/
+paimon,unpinned,snapshot not exist,source_missing,depends,needs-evidence,low,an expired snapshot was asked for: the retention setting decides,,needs-evidence,https://paimon.apache.org/docs/master/
+lance,unpinned,commit conflict (retryable),commit_conflict,depends,needs-evidence,low,two writers raced: read the dataset's new version; the exact name needs evidence,,needs-evidence,https://lance.org/
+lance,unpinned,dataset not found,source_missing,depends,needs-evidence,low,wrong URI or late,,needs-evidence,https://lance.org/
+seaweedfs-s3,4.54,AccessControlListNotSupported,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,AccessDenied,permission_denied,no,agent-judged,high,identity or policy refuses it,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,AuthorizationHeaderMalformed,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,AuthorizationQueryParametersError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,BadDigest,connection_lost,depends,agent-judged,medium,the bytes arrived changed,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,BucketAlreadyExists,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,BucketAlreadyOwnedByYou,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,BucketNotEmpty,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ClientDisconnected,connection_lost,depends,agent-judged,medium,status 499: the client went away mid-request,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ConditionalRequestConflict,commit_conflict,depends,agent-judged,medium,a concurrent conditional write: read first,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,EntityTooLarge,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,EntityTooSmall,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ExistingObjectIsDirectory,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ExistingObjectIsFile,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ExpiredToken,auth_expired,as_is,agent-judged,high,the token's time has passed; once,auth_expired,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,IdempotentParameterMismatch,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,IncompleteBody,connection_lost,depends,agent-judged,medium,the body ended early,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InternalError,connection_lost,depends,agent-judged,medium,its 500: a filer or volume error; the write may have run,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidAccessKeyId,auth_rejected,no,agent-judged,high,unknown key: configuration,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidArgument,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidBucketName,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidBucketState,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidCiphertext,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidDigest,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidEncryptionAlgorithmError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidPart,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidPartNumber,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidPartOrder,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidPolicyDocument,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidRange,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidRequest,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidRetentionPeriod,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidStorageClass,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,InvalidTag,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,KMSAccessDeniedException,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,permission_denied,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,KMSKeyDisabledException,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,KMSKeyNotFoundException,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,KeyTooLongError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,MalformedDate,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,MalformedPOSTRequest,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,MalformedPolicy,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,MalformedXML,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,MethodNotAllowed,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,MissingFields,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchBucket,source_missing,depends,agent-judged,medium,wrong name or not created yet,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchBucketPolicy,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchCORSConfiguration,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchConfiguration,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchKey,source_missing,depends,agent-judged,medium,a typo or a late writer look the same,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchLifecycleConfiguration,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchObjectLegalHold,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchObjectLockConfiguration,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchPublicAccessBlockConfiguration,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchTagSet,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchUpload,,depends,agent-judged,medium,the multipart upload is gone,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchVersion,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NoSuchWebsiteConfiguration,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NotImplemented,,no,agent-judged,high,a call this version does not offer,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,NotModified,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ObjectLockConfigurationNotFoundError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,OwnershipControlsNotFoundError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,PolicyTooLarge,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,PostPolicyInvalidKeyName,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,PreconditionFailed,commit_conflict,depends,agent-judged,medium,a conditional write lost: read the object first,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ReplicationConfigurationNotFoundError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,RequestTimeTooSkewed,,no,agent-judged,high,clock skew: fix the clock,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ServerSideEncryptionConfigurationNotFoundError,,no,agent-judged,high,a request the client got wrong: the same request fails the same way,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,ServiceUnavailable,s3_slowdown,as_is,agent-judged,high,its 503: no volume or filer ready; wait,unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,SignatureDoesNotMatch,auth_rejected,no,agent-judged,high,"wrong secret, region or clock",unknown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
+seaweedfs-s3,4.54,SlowDown,s3_slowdown,as_is,agent-judged,high,its 503: the request is refused before it ran,s3_slowdown,,https://github.com/seaweedfs/seaweedfs/blob/4.54/weed/s3api/s3err/s3api_errors.go
