@@ -73,3 +73,23 @@ most labels are assumptions; the public fixtures are collector outputs without o
 they cannot label anything. It is a way to see how the judges behave on the same states, not
 a benchmark. Evaluating judges properly needs real outcomes in the ledger
 ([jev.md](jev.md#how-well-it-scores)).
+
+## What a person's fix teaches the judges
+
+A judge (the rules, the small model, the language-model judge) only ever sees what the
+ledger recorded. When a person resolves an escalated failure, `remediator resolve` records
+what they did and `remediator export training` writes it out as JSONL (error context,
+exception, candidate fixes, chosen fix, whether the next run succeeded) for a later
+fine-tune or an evaluation set. Three limits:
+
+- Every text in the export is redacted first (`remediator/redact.py`), and the export is an
+  allow-list of fields, not a dump of the failure row.
+- A resolution is one person's action, not ground truth: `next_run_succeeded` says what
+  followed, not that the action caused it. Treat records with `rerun_as_is` or `ignore`
+  as negative or neutral examples, never as "re-run is safe".
+- `remediator errors promote` creates catalog entries with provenance
+  `learned-from-resolution` and approval `pending`. A judge may cite them as context; none
+  of them enables a re-run.
+
+No judge is trained or called by this repository on these records; the export is the
+hand-off.

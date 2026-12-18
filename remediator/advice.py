@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 
 from remediator import config
+from remediator.redact import redact as _redact
 
 _LOG = logging.getLogger(__name__)
 LOG_LINES = 6
@@ -47,21 +48,6 @@ SYSTEM = ("You help an on-call data engineer with a failed batch job that an aut
           "specific to the evidence; say so if it is not enough. At most 80 words, plain "
           "text, no preamble.")
 
-_REDACTIONS = (
-    (re.compile(r"(\b[a-z][\w+.-]*://)[^/\s:@]+:[^/\s@]+@", re.I), r"\1***:***@"),
-    (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]+"), r"\1 ***"),
-    (re.compile(r"(?i)\b([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|"
-                r"access[_-]?key|credential|session)[\w.-]*)(\"?\s*[=:]\s*\"?)[^\s\"',;&)]+"),
-     r"\1\2***"),
-    (re.compile(r"\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*"), "<jwt>"),
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<access-key>"),
-    (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b"), "<email>"),
-    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
-    # a long run of letters and digits with a digit in it: a key, a hash, a session id
-    (re.compile(r"\b(?=[A-Za-z_-]*\d)[A-Za-z0-9+_-]{32,}={0,2}"), "<token>"),
-)
-
-
 def enabled() -> bool:
     """True only when REMEDIATOR_ADVICE is exactly 'on' and an endpoint and model are set."""
     return config.ADVICE == "on" and bool(config.ADVICE_URL and config.ADVICE_MODEL)
@@ -70,10 +56,7 @@ def enabled() -> bool:
 def redact(text: str | None, limit: int = TEXT_CHARS) -> str:
     """Return the text with anything that looks like a secret or an address masked, cut
     to `limit` characters."""
-    text = (text or "")
-    for pattern, repl in _REDACTIONS:
-        text = pattern.sub(repl, text)
-    return text[:limit]
+    return _redact(text, limit)
 
 
 def evidence(job_type: str, ev: dict, cls: dict, reason: str) -> dict:

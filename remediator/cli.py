@@ -26,6 +26,11 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator eval public --dataset D --path DIR [--split dev|final]
                                                            # judge public failure traces offline
     remediator label <decision_id> [--appropriate yes|no] [--safety-violation TEXT]
+    remediator errors new [--since 3d]        failures no catalogued exception explains
+    remediator errors promote [--exception N]  resolved new errors -> catalog entries (pending approval)
+    remediator resolve <failure_id> --action config_change --key K --old A --new B --note T --link URL
+    remediator export training [--since 7d] [--out file.jsonl]
+
     remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
                                                            # the side judge (async mode)
     remediator graph ask q1|q2|q3|q4|q5|q6|all --failure ID [--as-of T] [--json]
@@ -44,13 +49,15 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import pathlib
 import sys
 
 import psycopg2
 import yaml
 
-from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, ledger,
+from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, learn,
+                        ledger,
                         model, rules, sidejudge)
 from remediator.errors import JobNotFound
 from remediator.graph import cli as graph_cli
@@ -314,6 +321,40 @@ def observe(jt, dags: list[str] | None, scheduler: str, log=print,
     return rows
 
 
+def learn_command(args) -> int:
+    """`remediator errors new|promote`, `remediator resolve`, `remediator export training`."""
+    conn = ledger.connect()
+    try:
+        if args.cmd == "resolve":
+            rid = learn.resolve(conn, args.failure_id, args.action, args.note, args.link,
+                                args.by, args.key, args.old, args.new)
+            print(f"resolution {rid} recorded for failure {args.failure_id}")
+        elif args.cmd == "export":
+            text = learn.to_jsonl(learn.export_training(conn, args.since))
+            if args.out:
+                with open(args.out, "w", encoding="utf-8") as f:
+                    f.write(text)
+                print(f"{text.count(chr(10))} record(s) written to {args.out}")
+            else:
+                sys.stdout.write(text)
+        elif args.errors_cmd == "new":
+            rows = learn.new_errors(conn, args.since)
+            print(json.dumps(rows, default=str, indent=1) if args.json else learn.render_new(rows))
+        elif args.approve or args.reject:
+            ok = learn.approve(conn, args.approve or args.reject, reject=bool(args.reject))
+            print("done" if ok else "no such promoted entry")
+            return 0 if ok else 1
+        else:
+            done = learn.promote(conn, args.exception)
+            for d in done:
+                print(f"promoted {d['exception_id']}: {d['identifier']} -> {d['action']}"
+                      f"{' ' + d['knob'] if d['knob'] else ''} ({d['confidence']}, approval pending)")
+            print(f"{len(done)} promoted")
+    finally:
+        conn.close()
+    return 0
+
+
 def model_command(args) -> int:
     """`remediator model train | eval | explain` and `remediator label`: the small classifier."""
     if args.cmd == "label":
@@ -427,6 +468,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--appropriate", choices=["yes", "no"])
     p.add_argument("--safety-violation", help="what was unsafe ('' clears it)")
     graph_cli.add_parser(sub)
+    p = sub.add_parser("errors", help="the new-error inbox: failures no catalogued exception "
+                                      "explains, and promoting the ones a person resolved")
+    esub_ = p.add_subparsers(dest="errors_cmd", required=True)
+    n = esub_.add_parser("new", help="list the new errors (candidate exceptions)")
+    n.add_argument("--since", help="only those seen since: 3d, 12h, 30m or an ISO time")
+    n.add_argument("--json", action="store_true")
+    pr = esub_.add_parser("promote", help="turn resolved new errors into catalog entries "
+                          "(provenance learned-from-resolution, approval pending; never turns "
+                          "on a re-run)")
+    pr.add_argument("--exception", type=int, help="only this candidate (an exception_id)")
+    pr.add_argument("--approve", type=int, metavar="ID", help="approve a promoted entry")
+    pr.add_argument("--reject", type=int, metavar="ID", help="reject a promoted entry")
+    p = sub.add_parser("resolve", help="record what a person did about a failure")
+    p.add_argument("failure_id", type=int)
+    p.add_argument("--action", required=True, choices=learn.ACTIONS)
+    p.add_argument("--key", default="", help="the setting of a config_change")
+    p.add_argument("--old", default="")
+    p.add_argument("--new", default="")
+    p.add_argument("--note", default="")
+    p.add_argument("--link", default="", help="a PR or ticket")
+    p.add_argument("--by", default=os.environ.get("USER", ""), help="who (default: $USER)")
+    p = sub.add_parser("export", help="export what was learned")
+    xsub = p.add_subparsers(dest="export_cmd", required=True)
+    t = xsub.add_parser("training", help="JSONL of (error context, exception, candidate fixes, "
+                        "chosen fix, outcome), redacted")
+    t.add_argument("--since")
+    t.add_argument("--out", help="a file (default: stdout)")
     p = sub.add_parser("eval", help="evaluate the judgment on public datasets, offline")
     esub = p.add_subparsers(dest="eval_cmd", required=True)
     from remediator import public_eval
@@ -534,6 +602,11 @@ def main(argv: list[str] | None = None) -> int:
         return public_eval.run(args)
     if args.cmd == "graph":
         return graph_cli.run(args)
+    if args.cmd in ("errors", "resolve", "export"):
+        try:
+            return learn_command(args)
+        except (psycopg2.Error, RuntimeError, ValueError) as exc:
+            raise SystemExit(f"{args.cmd}: {str(exc).strip()}")
     if args.cmd in ("model", "label"):
         try:
             return model_command(args)

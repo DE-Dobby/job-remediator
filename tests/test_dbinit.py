@@ -20,7 +20,7 @@ def test_the_sql_is_found_and_every_file_has_a_place():
     directory = dbinit.sql_dir()
     names = [f.name for f in dbinit.migrations(directory)]
     assert names == sorted(names) and names[0] == "03-ops-migrate-seams.sql"
-    assert names[-1] == "17-ops-migrate-exception-fixes.sql"     # found without a list
+    assert names[-1] == "18-ops-migrate-learning.sql"     # found without a list
     assert sorted(f.name for f in directory.glob("*.sql")) == sorted(
         [dbinit.SCHEMA, dbinit.SEED, *names])
 

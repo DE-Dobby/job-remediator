@@ -955,3 +955,40 @@ nothing the rules decide: it is context, like the other questions (6.6).
 `exception-coverage` counts, per project and version, the exceptions with at least one
 fix, those with a concrete fix (adjust, retry, retry_after) and those whose only fix is a
 human's, and how many have a source-backed one.
+
+## 11. New errors and their resolutions
+
+The catalog is a snapshot; production brings errors it does not know. Two things are kept
+so that a person's fix is not lost:
+
+- **The new-error inbox.** At judgment time, a failure that has an error text and no
+  catalogued exception (its type may be `unknown` or a known one) becomes a *candidate*
+  Exception (`exception_ref.status = 'candidate'`, project `new-errors`): a normalised
+  template (the exception class and the first line of the message, numbers, ids, paths and
+  host names replaced by `<*>`), first and last seen, a count, and up to five example
+  failure ids. Candidates are not counted in `exception-coverage` and `ask fixes` does not
+  list them. `remediator errors new [--since 3d]` shows them.
+- **Resolutions.** `remediator resolve <failure_id> --action config_change|code_fix|data_fix|infra_fix|rerun_as_is|ignore
+  [--key K --old A --new B] [--note T] [--link PR-or-ticket] [--by NAME]` records what a
+  person did (`resolution`: the action with key, old and new value for a config change,
+  a note, a link, who and when) and links it to the failure and its candidate Exception.
+  `next_run_succeeded` is filled in once a later attempt of the job ended: true if one
+  completed, false if only failures followed. An Airflow `on_failure_callback` or a
+  runbook step can call the same command; there is no other hook.
+- **Promotion.** `remediator errors promote [--exception N]` turns a candidate that has a
+  resolution into a catalog entry: project `learned`, provenance `learned-from-resolution`,
+  approval `pending`. Its one fix is the settings change a person made (an `adjust` of that
+  key, retryable `depends`, re-run safety `unsafe`) or an `escalate`; `rerun_as_is` and
+  `ignore` do not become a fix. Confidence is `medium` when two resolutions agree, else
+  `low`. A person approves with `errors promote --approve N` (or `--reject N`). Nothing
+  here turns on a re-run: the guardrail in 6.6 holds, a promoted entry is context.
+- **Training export.** `remediator export training [--since 7d] [--out f.jsonl]` writes one
+  line per resolution: the allow-listed error context (type, mode, class, text), the
+  exception, its candidate fixes, the chosen fix and the outcome. No job, run, pod or
+  user name, no configuration, no raw log.
+- **Redaction.** Everything stored for this purpose and everything exported passes through
+  `remediator/redact.py`: credentials in URLs and connection strings, `password=`-style
+  pairs, bearer and basic tokens, JWTs, cloud access keys and secrets, private-key blocks,
+  authorization and cookie headers, e-mail and IP addresses, long tokens, and host names.
+  It errs towards masking and cannot be a guarantee: the original text stays in
+  `failures.error_text`, which is not exported.
