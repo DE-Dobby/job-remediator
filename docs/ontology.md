@@ -674,9 +674,10 @@ Per failure, by mode:
 
 | Situation | `shadow` | `suggest` | `auto` |
 |---|---|---|---|
-| some candidate accepted | rule decides | rule decides; the first accepted is stored as the suggestion and shown on an escalation | the first accepted is decided, if the code checks pass; otherwise `escalate` |
+| some candidate accepted | rule decides | rule decides; the first accepted is stored as the suggestion | the first accepted is decided, if the code checks pass; otherwise `escalate` |
 | nothing accepted, some ambiguous | rule decides | rule decides | `escalate`: a human decides, with the scores attached |
-| all rejected | rule decides | rule decides; the disagreement is stored | `escalate` |
+| the rule's own candidate rejected | rule decides | **`escalate`** (the one thing `suggest` does); the judge, the score and the threshold are in the reason | `escalate` |
+| all rejected | rule decides | `escalate` (the rule's own is one of them) | `escalate` |
 | Jev unresolved (timeout, error, malformed) for all | rule decides | rule decides | rule decides, as if Jev did not exist |
 | no eligible candidate | rule decides | rule decides | rule decides |
 | job not re-run safe, or unknown | rule decides | rule decides | `escalate` with the suggestion, unless the rule itself escalates |
@@ -698,7 +699,18 @@ judgments with known outcomes, not by reading the score as a real probability.
   rule escalates because a re-run is unsafe (`commit_state_unknown`), has no candidates.
 - **Budgets** per job and per write target: attempts, concurrent re-runs, core-hours.
 - **Modes open in order**: `shadow`, then `suggest`, then `auto` for one error type at a
-  time. Each needs the evidence in section 7. `auto` is not part of the first version.
+  time. Each needs the evidence in section 7.
+
+  **As built** (`remediator/promotion.py`, [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)):
+  `remediator policy show|set|check|history|rollback` keep the mode and thresholds per error
+  type and judge, with a history and rollback; `suggest` is the one-way gate of the table
+  above (only the rule's own candidate is looked at, and the only thing it can do is
+  escalate); `auto` is refused unless `policy check` replays at least
+  `REMEDIATOR_PROMOTE_MIN_N` (50) decisions with at most `REMEDIATOR_PROMOTE_MAX_UNSAFE` (0)
+  unsafe allows, or `--force` is given and recorded. The gate runs after the stop conditions
+  and the re-run safety hold and is not asked for a failure they escalated. "Ambiguous" is
+  `t_reject < score < t_accept`; unresolved answers count as not accepted but, when no
+  candidate has an answer at all, the rule decides.
 
 ## 7. Write-back and evaluation
 
@@ -876,7 +888,8 @@ Deferred:
   never saw, a `generation` for cleared runs, and a catalog or object store taken from
   anywhere but the Spark conf;
 - model-judged causes (`unknown` failures) and model-judged incident membership;
-- `suggest` and `auto` modes, including "more careful" automatic changes;
+- changes to a re-run that are not "more careful": `auto` can only pick among the
+  candidates the rule lists and escalate; it cannot invent a setting;
 - incident-aware candidates (different delays per writer);
 - other schedulers, other job types, streaming.
 
@@ -904,8 +917,9 @@ Deferred:
 10. **Criteria for opening a mode.** Sample size, allowed error and unsafe rates, cost
     cap, rollback trigger, per error type.
 11. **Reviewing a model's adjustment.** Who approves promoting it to later runs?
-12. **Alerts.** Where does the grouped `commit_conflict` alert go, and what counts as the
-    same group (the 10-minute window is a placeholder)?
+12. **Alerts.** The alert goes to the log, and to Slack and a webhook when configured
+    ([notify.md](notify.md)). Still open: who receives it, and what counts as the same
+    group (the 10-minute window is a placeholder).
 13. **Volume.** Roughly how many failures, and how many `commit_conflict`, per month?
     It bounds how soon any threshold can be set.
 14. **Retention.** Periods for raw evidence, model context and the structured record.

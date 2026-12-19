@@ -42,7 +42,7 @@ import fnmatch
 from typing import Callable
 
 from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger,
-                        llm_judge, model, rules, shadow)
+                        llm_judge, model, notify, promotion, rules, shadow)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
@@ -711,8 +711,51 @@ def _group(conn, failure_id: int, cls: dict, as_of, log, resource: dict | None =
                 else "commit_conflict on a shared write target")
         head = (f"incident {g['incident_id']} (suspected, confidence {g['confidence']}): "
                 f"{what}, {g['members']} failures")
-        log(f"ALERT {head}" if g["alert"] else f"{head}; already reported, no new alert")
+        g["head"] = head
+        if not g["alert"]:
+            log(f"{head}; already reported, no new alert")
+        # the alert itself is sent by judge() once the decision is stored (_tell)
     return g
+
+
+def _strongest_mode(policies: dict[str, dict]) -> str:
+    """The highest mode any judge's policy is in, for the decision row's `mode`."""
+    modes = [p.get("mode") for p in policies.values() if p and p.get("mode") in promotion.MODES]
+    return max(modes, key=promotion.MODES.index) if modes else "shadow"
+
+
+def _tell(conn, run: RunIdentity, cls: dict, row: dict, failure_id: int,
+          action: str, reason: str, refused: str | None, group: dict | None,
+          advised: str | None, log, own_alert: bool = True) -> None:
+    """Tell a person about a decision, once. Never raises and never changes the decision.
+
+    A failure that is escalated (kind 'escalate', or 'held' when a re-run was refused for
+    safety) and the first alert of an incident (kind 'incident') are told; one message per
+    failure and one per incident, whichever channel (notify.py). A failure the job type says
+    has no alert of its own (it only reports another task's failure) tells nobody unless it
+    is in an incident.
+    """
+    try:
+        incident = (group or {}).get("incident_id")
+        if incident and (action == rules.ESCALATE or group.get("alert")):
+            kind = "incident"
+        elif action == rules.ESCALATE and own_alert:
+            kind = "held" if refused else "escalate"
+        else:
+            return
+        head = (group or {}).get("head")
+        ev = notify.event_for(
+            kind, run=run, cls=cls, failure_id=failure_id, decision_id=row["decision_id"],
+            why=reason, action=action, incident_id=incident,
+            members=(group or {}).get("members"), advice=advised,
+            log_line=f"ALERT {head}" if kind == "incident" and head else None)
+        notify.notify(ev, conn, log)
+    except Exception as exc:               # noqa: BLE001
+        log(f"notification skipped - {type(exc).__name__}")
+        try:
+            conn.rollback()
+        except Exception:                  # noqa: BLE001
+            pass
 
 
 def _stored_decision(run: RunIdentity) -> Decision | None:
@@ -862,10 +905,14 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 f"{cls['error_code']} on {group['resource_key']}, {group['members']} failures; "
                 f"already reported, no new alert")
 
-        # Shadow: candidates, code checks, Jev. Nothing below reads the scores.
+        # Shadow: candidates, code checks, Jev. Only the promotion gate below reads the scores.
         policy = chosen = suggestion = None
+        stored: list[dict] = []
+        scores: dict[str, dict] = {}
+        policies: dict[str, dict] = {}
         try:
             policy = ledger.active_policy(conn, cls["error_code"])
+            policies["jev"] = policy
             cands = candidates.generate(sug, rule, retryable)
             _check_candidates(cands, run, cls, sug, stop, ev["config"], prev, jt.blocked,
                               asis, rerun)
@@ -885,17 +932,24 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         graph=graph_context.facts(gctx, c["kind"]),
                         precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
                                                     cls["error_code"], c, as_of, env=config.ENV))
+                scores["jev"] = {}
                 suggestion = shadow.score(
                     conn, ledger, client, stored, context_for, policy, as_of, log,
-                    prompt_version=jev.GRAPH_PROMPT_VERSION if gctx else jev.PROMPT_VERSION)
+                    prompt_version=jev.GRAPH_PROMPT_VERSION if gctx else jev.PROMPT_VERSION,
+                    scores=scores["jev"])
                 if lclient is not None:
                     # A local model, same question, same state; its scores are stored apart
-                    # and never decide (the suggestion above stays Jev's)
+                    # and the suggestion above stays Jev's. Its own policy row, if it has
+                    # one, is read by the promotion gate below.
+                    lpolicy = ledger.active_policy(conn, cls["error_code"], "llm")
+                    policies["llm"] = lpolicy or {}
+                    scores["llm"] = {}
                     shadow.score(
-                        conn, ledger, lclient, stored, context_for, policy, as_of, log,
-                        prompt_version=lclient.prompt_version(bool(gctx)),
-                        judge=llm_judge.JUDGE, budget_s=lclient.time_budget_s)
-            if config.MODEL == "shadow" and stored:
+                        conn, ledger, lclient, stored, context_for, lpolicy or policy, as_of,
+                        log, prompt_version=lclient.prompt_version(bool(gctx)),
+                        judge=llm_judge.JUDGE, budget_s=lclient.time_budget_s,
+                        scores=scores["llm"])
+            if config.MODEL in promotion.MODES and stored:
                 # The small classifier, in shadow: its score and the features it was given
                 # are stored, nothing reads them (model.py)
                 by_key = {c["candidate_key"]: c for c in cands}
@@ -909,13 +963,44 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         rerun_safe=safety, max_tries=config.MAX_TRIES, asis_retries=asis,
                         ladder=candidates.ladder(by_key.get(c["candidate_key"]) or c),
                         env=config.ENV)
-                model.score_shadow(conn, ledger, stored, model_features, as_of, policy, log)
+                mpolicy = ledger.active_policy(conn, cls["error_code"], "model")
+                policies["model"] = mpolicy or {}
+                scores["model"] = {}
+                model.score_shadow(conn, ledger, stored, model_features, as_of,
+                                   mpolicy or policy, log, scores=scores["model"])
         except Exception as exc:           # noqa: BLE001 - shadow never changes the outcome
             log(f"shadow scoring skipped, the rule's answer stands - {type(exc).__name__}: {exc}")
             try:
                 conn.rollback()
             except Exception:              # noqa: BLE001
                 pass
+
+        # The promotion gate (docs/judges.md): in suggest a judge's rejection of the rule's
+        # re-run escalates it; in auto a candidate must also be accepted. The code's own
+        # checks and the rerun-safety hold have run: `stop` is already set where they
+        # refused, and the gate is not asked then. It can only escalate, or in auto pick
+        # another candidate the code declared eligible.
+        gate = promotion.Gate()
+        if (not stop and not record_only and not stepdown and stored
+                and sug.get("action") != rules.ESCALATE):
+            try:
+                gate = promotion.gate({j: p for j, p in policies.items() if p}, scores, stored)
+            except Exception as exc:       # noqa: BLE001 - a gate that fails leaves the rule
+                log(f"promotion gate skipped, the rule's answer stands - "
+                    f"{type(exc).__name__}: {exc}")
+            if gate.stop:
+                stop = gate.stop
+            elif gate.chosen is not None:
+                alt = next(c for c in stored if c["candidate_id"] == gate.chosen)
+                if alt["kind"] == rules.RETRY_AFTER and sug["action"] == stored[0]["kind"]:
+                    sug = {**sug, "action": rules.RETRY_AFTER, "delay_s": alt["delay_s"]}
+                    chosen = alt["candidate_id"]
+                    note = (f"{note}; " if note else "") + (
+                        f"{gate.judge} (auto) chose to wait {alt['delay_s']}s: the rule's own "
+                        f"delay was not accepted")
+                else:
+                    gate = promotion.Gate()    # nothing to switch to the rule would not do
+        gated = bool(gate.stop or gate.chosen)
 
         action = rules.ESCALATE if stop else sug["action"]
         applied = delay_s = override = None
@@ -955,8 +1040,10 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                    if stop or cls["error_code"] == "unknown" else None)
 
         row, made = ledger.decide(conn, fid, {
-            "action": action, "reason": reason, "decided_by": "rule",
-            "mode": "observe" if record_only else policy["mode"] if policy else "shadow",
+            "action": action, "reason": reason,
+            "decided_by": gate.judge if gated else "rule",
+            "mode": ("observe" if record_only else gate.mode if gated
+                     else _strongest_mode(policies) if policies else "shadow"),
             "policy_id": policy["policy_id"] if policy else None,
             "candidate_id": None if stop else chosen, "suggestion_id": suggestion,
             "error_code": cls["error_code"], "failure_mode": cls.get("failure_mode"),
@@ -970,6 +1057,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         if not made:                       # another call decided this failure first
             return _from_row(row, fid)
         text = advised["text"] if advised else None
+        if not record_only:
+            _tell(conn, run, cls, row, fid, action, reason, refused, group, text, log,
+                  getattr(jt, "own_alert", lambda c: True)(cls))
         return Decision(not stop, with_advice(reason, text), cls["error_code"], fid, applied,
                         action, delay_s, row["decision_id"],
                         group["incident_id"] if group else None,

@@ -88,6 +88,9 @@ def ruleset():
 # ---------------------------------------------------------------- the flow without a database
 
 import datetime  # noqa: E402
+import urllib.request  # noqa: E402
+
+REAL_URLOPEN = urllib.request.urlopen     # before no_live_jev replaces it
 
 from remediator import config, core, jev, jobtypes, ledger, rules  # noqa: E402
 from remediator.jobtypes.spark import JOB_TYPE as SPARK  # noqa: E402
@@ -353,8 +356,8 @@ class FakeLedger:
         if not self._judgment(candidate_id, j["judge"], j["judge_version"], j["prompt_version"]):
             self.judgments.append({**j, "candidate_id": candidate_id})
 
-    def active_policy(self, conn, error_code):
-        return self.policy
+    def active_policy(self, conn, error_code, judge="jev"):
+        return self.policy if judge == "jev" else getattr(self, "policies", {}).get(judge)
 
     def error_provenance(self, conn, error_code):
         return self.provenance.get(error_code)
@@ -668,3 +671,46 @@ def world(monkeypatch, evidence, ruleset):
         return jt, submitted, decision
     state["play"] = play
     return state
+
+
+class HookServer:
+    """A local HTTP server that records every POST it gets and answers with `status`."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        outer = self
+        self.requests, self.status = [], 200
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):                                    # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                outer.requests.append({"path": self.path, "headers": dict(self.headers),
+                                       "body": body})
+                self.send_response(outer.status)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=lambda: self.server.serve_forever(0.01), daemon=True).start()
+
+    def json(self, i=-1):
+        return json.loads(self.requests[i]["body"])
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def hook(monkeypatch):
+    """A fake HTTP endpoint for the Slack and webhook notifiers (the guard that stops a
+    test from reaching Jev is lifted for it: the notifiers use the same urllib)."""
+    monkeypatch.setattr(urllib.request, "urlopen", REAL_URLOPEN)
+    server = HookServer()
+    yield server
+    server.close()

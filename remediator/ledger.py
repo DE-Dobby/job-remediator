@@ -798,12 +798,13 @@ def record_model_version(conn, v: dict) -> None:
     conn.commit()
 
 
-def active_policy(conn, error_code: str) -> dict | None:
-    """Return the active cascade policy for an error type: its own, else the one for 'all'."""
+def active_policy(conn, error_code: str, judge: str = "jev") -> dict | None:
+    """Return the active cascade policy of a judge for an error type: its own, else the one
+    for 'all'. Versions and changes are managed by promotion.py."""
     with conn.cursor() as cur:
         cur.execute("""SELECT policy_id, mode, t_reject, t_accept FROM cascade_policy
-                       WHERE active AND scope IN (%s, 'all')
-                       ORDER BY (scope = 'all') LIMIT 1""", (error_code,))
+                       WHERE active AND judge = %s AND scope IN (%s, 'all')
+                       ORDER BY (scope = 'all') LIMIT 1""", (judge, error_code))
         row = cur.fetchone()
     conn.commit()
     if not row:

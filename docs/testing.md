@@ -37,11 +37,21 @@ without it: it writes snapshots to a PyIceberg SQL catalog (SQLite, in a tempora
 directory) and reads them back through the check's own process. `requirements-test.txt`
 lists it, so `make test` and both CI jobs run that test; no network is used.
 
+## Notifications and promotion
+
+`tests/test_notify.py` sends to a fake HTTP server on 127.0.0.1 (the `hook` fixture in
+`conftest.py`; it lifts the guard that stops other tests from using the network) and covers
+both channels, the signature, redaction, a channel that fails, dedupe and the hourly limit.
+`tests/test_promotion.py` plays the gate on the in-memory ledger, including a property test
+that no score makes a decision less careful than the rules' own. Nothing here reaches a real
+Slack workspace.
+
 ## With a database
 
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only
 when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
-`tests/test_flow_db.py`). `tests/test_dbinit.py` runs `remediator db-init` there too: on
+`tests/test_flow_db.py`). `tests/test_promotion_db.py` covers the policy store, the replay
+check, rollback and the notification table there. `tests/test_dbinit.py` runs `remediator db-init` there too: on
 an empty schema, twice, over an older ledger, and with a migration that fails.
 
 ## CI

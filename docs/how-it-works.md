@@ -206,8 +206,9 @@ decide exactly as above; this records what a later judge needs:
   ([re-run safety](rerun-safety.md)).
 - **`commit_conflict` grouping.** If other jobs that write the same declared target
   failed with a commit conflict in the 10 minutes before, the failures are put in one
-  *suspected* incident with a confidence, and only one alert is logged for the group
-  (`Decision.incident_id`, `Decision.alert`). The group never changes a decision.
+  *suspected* incident with a confidence, and only one alert is sent for the group: logged,
+  and posted to Slack or a webhook when configured ([notify.md](notify.md);
+  `Decision.incident_id`, `Decision.alert`). The group never changes a decision.
 - **Jev in shadow mode.** A model scores the rule's answer and one alternative; the
   score is stored and nothing reads it ([jev.md](jev.md)).
 - **The graph.** While a failure is judged, its lineage is written (the tables its plan

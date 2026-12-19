@@ -523,7 +523,7 @@ def contributions(model: Model, f: dict, top: int = 10) -> list[dict]:
 # ---------------------------------------------------------------- in the judgment
 
 def score_shadow(conn, ledger, stored: list[dict], features_for, as_of, policy: dict | None,
-                 log=print, mdl: Model | None = None) -> None:
+                 log=print, mdl: Model | None = None, scores: dict | None = None) -> None:
     """Store the model's judgment of every eligible candidate, with its features. Never
     raises. Without a model, or where it has none to give, the row says `no_model`: the
     features are kept all the same.
@@ -532,13 +532,19 @@ def score_shadow(conn, ledger, stored: list[dict], features_for, as_of, policy: 
         stored: the stored candidates, with candidate_id, in position order.
         features_for: candidate -> features() output.
         mdl: the model; loaded from REMEDIATOR_MODEL_DIR when left out.
+        scores: when a dict is given, filled with {candidate_id: score or None} of every
+            eligible candidate (promotion.gate reads it).
     """
     try:
         mdl = mdl or load()
         version = mdl.version if mdl else "none"
         for c in stored:
-            if not c["eligible"] or ledger.get_judgment(conn, c["candidate_id"], JUDGE, version,
-                                                        FEATURE_VERSION):
+            if not c["eligible"]:
+                continue
+            seen = ledger.get_judgment(conn, c["candidate_id"], JUDGE, version, FEATURE_VERSION)
+            if seen:
+                if scores is not None:
+                    scores[c["candidate_id"]] = seen["score"] if seen["status"] == "ok" else None
                 continue
             f = features_for(c)
             s = mdl.score(f) if mdl else None
@@ -549,6 +555,8 @@ def score_shadow(conn, ledger, stored: list[dict], features_for, as_of, policy: 
                 "status": "ok" if s is not None else "no_model",
                 "context": {"model": version, "scorer": mdl.use if mdl else None},
                 "context_as_of": as_of, "features": f})
+            if scores is not None:
+                scores[c["candidate_id"]] = round(s, 4) if s is not None else None
             log(f"model (shadow): candidate {c['position']} {c['kind']} -> "
                 f"{round(s, 3) if s is not None else 'no_model'}")
     except Exception as exc:               # noqa: BLE001 - a judge never breaks a judgment

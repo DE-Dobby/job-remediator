@@ -1,5 +1,9 @@
 # Jev in shadow mode
 
+By default. A policy can let its score act in `suggest` (it can only escalate) or `auto`
+([judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)); this page is about the
+scoring itself.
+
 (A local language model can score the same candidates in the same way, next to Jev:
 [judges.md](judges.md).)
 
@@ -62,4 +66,6 @@ ignores); without it `replay` stops and the tests that read it are skipped.
 ## Limits
 
 - Nothing expires the stored Jev contexts, candidates, signals or raw evidence.
-- Thresholds, `suggest` and `auto` modes are design only ([ontology.md](ontology.md)).
+- Thresholds, `suggest` and `auto` modes are built as a promotion path (`remediator policy`,
+  [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)) but have run on synthetic
+  rows only; Jev's scores are not calibrated, and thresholds have no recommended value.

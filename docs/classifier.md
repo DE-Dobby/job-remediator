@@ -15,11 +15,13 @@ next to Jev's, stored the same way, read by nothing until a mode is opened.
 
 ## What is built
 
-Section 8's first version, in shadow only. Everything not listed here is still design.
+Section 8's first version. It scores in shadow; whether its score is ever read is a policy
+row (`remediator policy`, [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)), capped
+by `REMEDIATOR_MODEL`. Everything not listed here is still design.
 
 | Part | State |
 |---|---|
-| `REMEDIATOR_MODEL` | `off` (default) or `shadow`; any other word is off. There is no `suggest` and no `auto` |
+| `REMEDIATOR_MODEL` | `off` (default), `shadow`, `suggest` or `auto`; any other word is off. `shadow` and above score and store. `suggest` and `auto` are the highest mode the model's policy row may act in: the environment is a ceiling, the row (`remediator policy set <type> --judge model`) is the choice |
 | Features | `model.features()`: categories, counts and signal keys of section 3, stored in `judgment.features` (migration 13) at judgment time, **also when there is no model** (status `no_model`), so the training data accumulates from the day `shadow` is turned on. Never log text, messages, config values or names (a test checks that) |
 | Baseline | smoothed counts, `(succeeded + 1) / (outcomes + 2)` at the narrowest cell with at least 5 outcomes: (error type, mode, kind, setting, delay), then (error type, kind), then (kind), then all rows. No job-level cell yet; the job enters the logistic model through its counts |
 | Logistic regression | scikit-learn L2, penalty chosen on the tail of the training block; serving is plain Python from the JSON weights. Kept only if its Brier score beats the counts on the later block by more than 0.005, else the counts are the model (`evaluation.chosen`) |
@@ -30,11 +32,18 @@ Section 8's first version, in shadow only. Everything not listed here is still d
 | `remediator label <decision> [--appropriate yes\|no] [--safety-violation TEXT]` | writes `outcome.appropriate` / `safety_violation` |
 | Optional extra | `pip install 'job-remediator[model]'` (scikit-learn); without it `train` builds the counts and says the logistic model was not tried |
 
-Not built: thresholds and `suggest`/`auto`, the cascade with Jev, calibration (the
+Built since: thresholds, modes and their promotion path are the generic one of
+[judges.md](judges.md#promoting-a-judge-shadow-suggest-auto): per error type and judge,
+`suggest` as a one-way gate that can only escalate, `auto` only after a replay passes. Each
+judge is gated on its own policy; with several in a non-shadow mode each can only add
+escalations to the others. The combination "by agreement" below is **not** built.
+
+Not built: the cascade with Jev (agreement of the two), calibration (the
 reliability table is only reported), held-out jobs, the drift check, the retrain cadence,
 the `model_version` check on the judge, the Airflow-history bootstrap, the unknown-type
-head and gradient-boosted trees. Nothing reads the score: `REMEDIATOR_MODEL=shadow` changes
-no decision. It has run on synthetic ledger rows and a real Postgres in tests only; no real
+head and gradient-boosted trees. Nothing reads the score unless a `model` policy is in
+`suggest` or `auto` and `REMEDIATOR_MODEL` allows it: `REMEDIATOR_MODEL=shadow` changes no
+decision. It has run on synthetic ledger rows and a real Postgres in tests only; no real
 ledger has trained it, so there are no accuracy numbers.
 
 ## 1. What it predicts
@@ -107,7 +116,12 @@ in the ledger, and any trigger below drops the type back to `shadow`.
 | `auto` | choose among eligible candidates; a rejection escalates | `suggest` ran long enough to be measured on real outcomes; zero safety violations; the reviewed sample agrees; cost and review load are within the cap |
 | rollback | to `shadow` | any `safety_violation`, a drift alarm (section 6), or a rule or schema version change that the model was not retrained for |
 
-`auto` is not part of the first version.
+`auto` is built as the generic gate of [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto):
+it is refused unless the replay (`remediator policy check`) has enough decisions and no
+unsafe allow, and `--force` is recorded. The other evidence in the table (a calibrated later
+block, a person's review of the rejects, a drift alarm that drops the type back to `shadow`)
+is for the owner to look at; the code does not check it, and nothing drops a type back to
+`shadow` by itself: `remediator policy rollback` does.
 
 ## 3. Features
 
@@ -294,7 +308,7 @@ comes from decisions made after the install.
 |---|---|
 | Module | `remediator/model.py` (features, train, score) next to `jev.py`; reuses `candidates.py` and the judgment writer so the model is one more judge |
 | CLI | `remediator model train [--cut TS]`, `model eval [--type T]` (reliability, per-type metrics, baselines, the replay), `model explain [--failure ID]` (weights or contributions, and the counts used), `remediator label` (enter `appropriate` / `safety_violation`) |
-| Config | `REMEDIATOR_MODEL` (`off` default \| `shadow` \| `suggest`; no `auto` yet), `REMEDIATOR_MODEL_DIR`, `REMEDIATOR_MODEL_MIN_OUTCOMES`; thresholds and mode per error type are rows in the ledger (as `cascade_policy` is), not environment variables |
+| Config | `REMEDIATOR_MODEL` (`off` default \| `shadow` \| `suggest` \| `auto`: the highest mode its policy may act in), `REMEDIATOR_MODEL_DIR`, `REMEDIATOR_MODEL_MIN_OUTCOMES`; thresholds and mode per error type are rows in the ledger (as `cascade_policy` is), not environment variables |
 | Storage | the model file in `REMEDIATOR_MODEL_DIR`, never in the ledger or the repository; a ledger table `model_version` records its hash, ledger schema version, feature-set version, training cut, rows, and the evaluation numbers; every score is a `judgment` row naming that version |
 | Ledger | a `judgment.features` column (what was seen), the `appropriate` / `safety_violation` writers; both through a numbered migration |
 | Dependency | optional extra `[model]`; without it the command says so and the judge reports `no_model` |
@@ -305,7 +319,7 @@ candidate set), the `judgment.features` column, `model train|eval|explain`, `lab
 the replay and reliability table. Success of this step is an honest answer to "does it
 beat the counts", not a mode being opened.
 
-**Deferred:** `auto`; gradient-boosted trees (until the logistic one is beaten); the
+**Deferred:** gradient-boosted trees (until the logistic one is beaten); the
 unknown-type head (a); the Airflow history bootstrap beyond a read-only `observe` import;
 combining with Jev beyond "agreement"; per-job models; any online learning (a model
 changes only by a recorded retrain).

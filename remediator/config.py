@@ -104,7 +104,17 @@ for a package installed with pip it is the working directory.
                               Its key, REMEDIATOR_ADVICE_API_KEY, is read from the process
                               environment only
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
-    REMEDIATOR_MODEL          the small classifier: off (default) | shadow
+    REMEDIATOR_MODEL          the small classifier: off (default) | shadow | suggest | auto.
+                              shadow and above score and store; suggest and auto are the
+                              highest mode its policy row (remediator policy) may act in
+                              (docs/judges.md). Any other word is off
+    REMEDIATOR_NOTIFY         extra notification channels, comma separated: slack, webhook
+                              (the log channel is always on). URLs and the signing secret are
+                              read from the process environment only (remediator/notify.py,
+                              docs/notify.md)
+    REMEDIATOR_PROMOTE_MIN_N / _MAX_UNSAFE   what `remediator policy set ... --mode auto`
+                              needs from the replay: decisions (default 50) and unsafe
+                              allows at most (default 0)
     REMEDIATOR_MODEL_DIR / _MIN_OUTCOMES   where its file is kept; data needed per type
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JUDGES         shadow judges, comma list from: jev, llm (default: jev)
@@ -298,7 +308,8 @@ ADVICE_MAX_CHARS = int(get("REMEDIATOR_ADVICE_MAX_CHARS", "3000"))
 OUTPUTS_FILE = pathlib.Path(get("REMEDIATOR_OUTPUTS_FILE") or ROOT / "config" / "job_outputs.yaml")
 
 # The small classifier (docs/classifier.md). Off by default; 'shadow' stores its score and
-# its features next to Jev's and nothing reads either. Any other word is off.
+# its features next to Jev's; 'suggest' and 'auto' also let its policy row act, never past
+# that word (promotion.mode_cap). Any other word is off.
 MODEL = (get("REMEDIATOR_MODEL", "off") or "off").strip().lower()
 MODEL_DIR = pathlib.Path(get("REMEDIATOR_MODEL_DIR") or
                          pathlib.Path.home() / ".local" / "share" / "job-remediator" / "model")

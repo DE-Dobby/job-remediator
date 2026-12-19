@@ -23,7 +23,9 @@ The rest is here.
   scheduler runs; both must be reachable from there
   ([Kubernetes access](kubernetes.md#limits)).
 - `escalate` marks the failure in the ledger (`failures.decision`) and fails the task
-  with the reason. Notifying someone is left to the scheduler's own alerting.
+  with the reason, and tells a person on the channels `REMEDIATOR_NOTIFY` names (Slack, a
+  generic webhook; [notify.md](notify.md)). Nothing reads a reply, a failed message is not
+  retried, and the Slack and webhook senders were only tested against a local fake server.
 
 ## What was verified
 
@@ -136,7 +138,8 @@ The rest is here.
 - Write-target grouping is for `commit_conflict` only, between jobs whose write targets
   were declared by hand or found by the graph's lineage ([below](#the-graph)). The 10-minute window, the confidence
   (1 − 1/members) and the 120s alternative delay are placeholders. The "alert" is a log
-  line; where it should go is not decided.
+  line, and a Slack or webhook message when those channels are configured
+  ([notify.md](notify.md)); who should receive it is the owner's decision.
 - Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
   output check, and the 6h observation window is a placeholder. Airflow try numbers
   keep counting after a clear (`generation` stays 0): seen on the cluster, where the
@@ -189,6 +192,14 @@ History Server, an Iceberg catalog or Airflow Assets.
   overrides stored before it: they are keyed by job name, which does not say which job.
 - Nothing expires the stored Jev contexts, candidates, signals or raw evidence, or the
   features of the small classifier (`judgment.features`).
-- The small classifier ([classifier.md](classifier.md#what-is-built)) is shadow only and
-  has never been trained on a real ledger: no accuracy is known, nothing reads its score,
-  and a type with fewer than 30 outcomes (10 runs, 3 jobs, both classes) gets none.
+- The small classifier ([classifier.md](classifier.md#what-is-built)) has never been
+  trained on a real ledger: no accuracy is known, and a type with fewer than 30 outcomes
+  (10 runs, 3 jobs, both classes) gets none. Its score is read only when you set its
+  policy to `suggest` or `auto` (`remediator policy`) and `REMEDIATOR_MODEL` allows it.
+- The promotion path (`remediator policy`, [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto))
+  has run on synthetic ledger rows and a real Postgres in tests only; no real outcomes
+  have promoted anything. `policy check` counts an allow as unsafe only when a person
+  labelled it (`remediator label`), so on an unlabelled ledger "0 unsafe" means nobody
+  said otherwise. It replays only re-runs that happened, so a judge's effect on failures
+  the rules would have escalated is not measured, and thresholds tuned and checked on the
+  same rows are optimistic.

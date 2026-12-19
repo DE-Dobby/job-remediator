@@ -89,12 +89,19 @@ flowchart LR
 2. **Judges, optional.** Up to three models can score the candidates: Jev (an external
    service), a language model you run locally through Ollama, and a small classifier
    trained on the ledger. All run in **shadow** by default: their scores are stored and
-   compared with what happened, and decide nothing
-   ([docs/judges.md](docs/judges.md), [docs/jev.md](docs/jev.md),
+   compared with what happened, and decide nothing until you promote one for an error
+   type: `remediator policy set <type> --mode suggest` lets a judge escalate a re-run it
+   rejects (it can only make a decision more careful); `--mode auto` is refused until
+   `remediator policy check` shows enough replayed decisions and no unsafe allow
+   ([docs/judges.md](docs/judges.md#promoting-a-judge-shadow-suggest-auto),
+   [docs/jev.md](docs/jev.md),
    [docs/classifier.md](docs/classifier.md)). A chat model can add advice on an escalated
    failure, never a decision ([docs/advice.md](docs/advice.md)).
-3. **Human.** `escalate` fails the task with the reason and marks the failure in the
-   ledger (`make failures` lists them).
+3. **Human.** `escalate` fails the task with the reason, marks the failure in the
+   ledger (`make failures` lists them) and tells a person: a log line, and Slack or a
+   webhook when configured, one message per failure and one per incident, with the
+   reason, the evidence and a next step ([docs/notify.md](docs/notify.md),
+   `remediator notify test`).
 
 Safety defaults:
 
@@ -282,8 +289,12 @@ Done:
 - [x] `remediator spark-submit`: settings adjusted and kept for a task that runs
       `spark-submit` itself
 - [x] Airflow 3.3 and 3.4, both tested in CI
-- [x] A small classifier trained on the ledger, shadow only (`REMEDIATOR_MODEL=shadow`,
-      `remediator model train`)
+- [x] A small classifier trained on the ledger (`REMEDIATOR_MODEL=shadow`,
+      `remediator model train`); it scores in shadow, and acts only through a policy
+- [x] Notifications on escalation, a held re-run and an incident: log, Slack, signed
+      webhook; deduplicated and recorded (`remediator notify test`)
+- [x] Judge promotion path: `remediator policy show|set|check|history|rollback`, `suggest`
+      as a one-way gate, `auto` only after a replay passes
 - [x] A local language-model judge (Ollama), shadow only
 - [x] Public evaluation (`remediator eval public`) on traces, logs and a report corpus,
       with a held-out slice per source
@@ -301,8 +312,8 @@ Next:
 - [ ] Re-run safety: run the Iceberg `commit_check` against a REST catalog (Polaris) and
       through a whole judgment on the cluster
 - [ ] Graph: collect outcomes and human labels on a real workload, set thresholds from
-      them and open `suggest` mode for one error type; check the plan patterns against a
-      live History Server. Later: `auto` mode
+      them and open `suggest` mode for one error type (`remediator policy`); check the
+      plan patterns against a live History Server. Later: `auto` mode on real outcomes
 - [ ] Use history further: learn from fixes of similar jobs
 - [ ] Hand failures no rule matches (`unknown`) to a model, suggest-only at first
 - [ ] More scheduler adapters (Dagster, Argo, Prefect) and job types (Kubernetes pods,
@@ -321,13 +332,14 @@ Next:
 | [hangs.md](docs/hangs.md) | how a job that hangs is detected, read and stopped |
 | [airflow.md](docs/airflow.md) | the cluster policy, `remediator spark-submit`, task-log collection, `observe` |
 | [jev.md](docs/jev.md) | the model scoring candidates in shadow mode, and what is sent to it |
-| [judges.md](docs/judges.md) | the judges (Jev, a local language model, the classifier) and how to compare them |
+| [judges.md](docs/judges.md) | the judges (Jev, a local language model, the classifier), promoting one (`remediator policy`) and how to compare them |
+| [notify.md](docs/notify.md) | telling a person: Slack, a signed webhook, the log; deduplication, the ledger record, `remediator notify test` |
 | [advice.md](docs/advice.md) | optional advice from a chat model on escalation, and what is sent to it |
 | [reproduction-jobs.md](docs/reproduction-jobs.md) | the jobs in `faults/` and what they did on the cluster |
 | [testing.md](docs/testing.md) | tests, fixtures and CI |
 | [limitations.md](docs/limitations.md) | what it does not do and what was never verified |
 | [ontology.md](docs/ontology.md) | the design of the knowledge graph, what of it is built (8.1), the exception to fix catalog (10) and new errors (11) |
-| [classifier.md](docs/classifier.md) | a small model trained on the ledger: design, and its shadow-only first version |
+| [classifier.md](docs/classifier.md) | a small model trained on the ledger: design, and its first version |
 | [evaluation.md](docs/evaluation.md) | `remediator eval public`: the datasets and where to fetch them, the catalog and its review, how to read the numbers |
 
 ## Versions

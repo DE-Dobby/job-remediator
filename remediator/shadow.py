@@ -118,7 +118,8 @@ def band(score: float | None, policy: dict | None) -> str:
 
 def score(conn, ledger, client, candidates: list[dict], context_for, policy: dict | None,
           as_of, log=print, prompt_version: str = jev.PROMPT_VERSION,
-          judge: str = JUDGE, budget_s: float | None = None) -> int | None:
+          judge: str = JUDGE, budget_s: float | None = None,
+          scores: dict | None = None) -> int | None:
     """Score every eligible candidate with Jev and store each answer. Never raises.
 
     Called with no transaction open. A candidate that already has an answer from this
@@ -133,6 +134,8 @@ def score(conn, ledger, client, candidates: list[dict], context_for, policy: dic
         as_of: the time no fact in the contexts is newer than.
         judge: the judge's name as stored ('jev', or 'llm' for a local model).
         budget_s: time for all candidates of this failure (default twice a Jev call).
+        scores: when a dict is given, it is filled with {candidate_id: score or None} of
+            every eligible candidate that has an answer (promotion.gate reads it).
         prompt_version: stored with each judgment; a state that carries graph facts has
             its own (jev.GRAPH_PROMPT_VERSION), so the two are never mixed in one rate.
 
@@ -176,6 +179,8 @@ def score(conn, ledger, client, candidates: list[dict], context_for, policy: dic
                         "score": answer.score if answer.status == jev.OK else None}
                 log(f"{judge} (shadow): candidate {c['position']} {c['kind']} -> "
                     f"{seen['score'] if seen['score'] is not None else seen['status']}")
+            if scores is not None:
+                scores[c["candidate_id"]] = seen["score"]
             if suggestion is None and band(seen["score"], policy) == "accepted":
                 suggestion = c["candidate_id"]
     except Exception as exc:               # noqa: BLE001

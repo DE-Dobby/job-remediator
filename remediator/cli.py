@@ -31,6 +31,15 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator resolve <failure_id> --action config_change --key K --old A --new B --note T --link URL
     remediator export training [--since 7d] [--out file.jsonl]
 
+    remediator policy show [ERROR_TYPE] [--judge J] [--json]    # mode and thresholds per type
+    remediator policy set ERROR_TYPE [--judge J] [--mode shadow|suggest|auto] [--t-reject X]
+                          [--t-accept Y] [--force] [--note T]    # auto only after the check
+    remediator policy check ERROR_TYPE [--judge J] [--t-reject X] [--t-accept Y]
+                                                           # replay recorded judgments
+    remediator policy history [ERROR_TYPE] [--judge J]     # every change, newest first
+    remediator policy rollback ERROR_TYPE [--judge J] [--to POLICY_ID]
+    remediator notify test [--channel slack|webhook|log]   # send a test message
+
     remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
                                                            # the side judge (async mode)
     remediator graph ask q1|q2|q3|q4|q5|q6|all --failure ID [--as-of T] [--json]
@@ -57,7 +66,7 @@ import psycopg2
 import yaml
 
 from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, learn,
-                        ledger,
+                        ledger, notify, promotion,
                         model, rules, sidejudge)
 from remediator.errors import JobNotFound
 from remediator.graph import cli as graph_cli
@@ -426,6 +435,123 @@ def model_command(args) -> int:
     return 0
 
 
+def _policy_parser(sub) -> None:
+    """The `policy` command: modes and thresholds per error type and judge."""
+    p = sub.add_parser("policy", help="the judges' mode and thresholds per error type: show, "
+                                      "set, check, history, rollback")
+    psub = p.add_subparsers(dest="policy_cmd", required=True)
+
+    def common(q, scope_required: bool, thresholds: bool = False):
+        q.add_argument("error_type", nargs=None if scope_required else "?",
+                       help="an error type, or 'all'" + ("" if scope_required else
+                                                          " (default: every one)"))
+        q.add_argument("--judge", choices=promotion.JUDGES, default=None if not scope_required
+                       else "jev", help="jev (default), llm or model")
+        if thresholds:
+            q.add_argument("--t-reject", type=float, help="reject at or below this score")
+            q.add_argument("--t-accept", type=float, help="accept at or above this score")
+        q.add_argument("--env", help="outcomes of this environment (default: all)")
+
+    q = psub.add_parser("show", help="the active policies")
+    common(q, False)
+    q.add_argument("--json", action="store_true")
+    q = psub.add_parser("set", help="change the mode and/or the thresholds, as a new version; "
+                                    "auto needs `check` to pass")
+    common(q, True, True)
+    q.add_argument("--mode", choices=promotion.MODES)
+    q.add_argument("--force", action="store_true",
+                   help="set auto although the check refuses; recorded in the history")
+    q.add_argument("--note", help="why, for the history")
+    q.add_argument("--by", help="who (default: the user running this)")
+    q = psub.add_parser("check", help="replay recorded judgments against outcomes for given "
+                                      "thresholds: unsafe allows, escalations saved, n")
+    common(q, True, True)
+    q.add_argument("--json", action="store_true")
+    q = psub.add_parser("history", help="every change of a policy, newest first")
+    common(q, False)
+    q.add_argument("--json", action="store_true")
+    q = psub.add_parser("rollback", help="make the previous (or --to) version active again")
+    common(q, True)
+    q.add_argument("--to", type=int, metavar="POLICY_ID")
+    q.add_argument("--force", action="store_true",
+                   help="roll back to an auto version although the check refuses; recorded")
+    q.add_argument("--by")
+
+
+def policy_command(args) -> int:
+    """Run `remediator policy ...`."""
+    conn = ledger.connect()
+    try:
+        cmd = args.policy_cmd
+        if cmd == "show":
+            rows = promotion.show(conn, args.error_type, args.judge)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not rows:
+                print("no policy")
+            for r in rows:
+                cap = promotion.mode_cap(r["judge"])
+                note = (f"  (REMEDIATOR_MODEL={config.MODEL} caps it at {cap})"
+                        if r["judge"] == "model" and promotion.MODES.index(r["mode"])
+                        > promotion.MODES.index(cap) else "")
+                print(f"{r['scope']:<24} {r['judge']:<6} {r['mode']:<8} "
+                      f"t_reject={r['t_reject']} t_accept={r['t_accept']}  "
+                      f"policy_id={r['policy_id']}{note}")
+            return 0
+        if cmd == "set":
+            out = promotion.set_policy(conn, args.error_type, args.judge, args.mode,
+                                       args.t_reject, args.t_accept, args.by, args.force,
+                                       args.note, args.env)
+            if not out["changed"]:
+                print(f"unchanged (policy {out['policy_id']})")
+                return 0
+            if out["check"]:
+                print(promotion.format_check(out["check"]))
+            print(f"policy {out['policy_id']} is active for {args.error_type}/{args.judge}"
+                  + (" (forced past the check; recorded)" if out.get("forced") else ""))
+            return 0
+        if cmd == "check":
+            r = promotion.check(conn, args.error_type, args.judge, args.t_reject,
+                                args.t_accept, args.env)
+            print(json.dumps(r, indent=2) if args.json else promotion.format_check(r))
+            return 0 if r["passes"] else 1
+        if cmd == "history":
+            rows = promotion.history(conn, args.error_type, args.judge)
+            if args.json:
+                print(json.dumps(rows, indent=2, default=str))
+                return 0
+            for h in rows:
+                print(f"{h['changed_at']:%Y-%m-%d %H:%M:%S} {h['scope']}/{h['judge']} "
+                      f"{h['action']} -> policy {h['policy_id']} (was {h['prev_policy_id']}) "
+                      f"{h['mode']} t_reject={h['t_reject']} t_accept={h['t_accept']} "
+                      f"by {h['changed_by']}{' FORCED' if h['forced'] else ''}"
+                      f"{' - ' + h['note'] if h['note'] else ''}")
+            return 0
+        out = promotion.rollback(conn, args.error_type, args.judge, args.to, args.by,
+                                 args.force, args.env)
+        print("unchanged" if not out["changed"] else
+              f"policy {out['policy_id']} is active again for {args.error_type}/{args.judge}"
+              + (" (forced; recorded)" if out.get("forced") else ""))
+        return 0
+    finally:
+        conn.close()
+
+
+def notify_command(args) -> int:
+    """Run `remediator notify test`: send the test message, print each channel's answer.
+
+    No ledger is needed or written: it checks the settings, not the bookkeeping."""
+    only = (args.channel,) if args.channel else None
+    results = notify.notify(notify.sample_event(), None, print, only)
+    for r in results:
+        print(f"{r['channel']:<8} {r['status']}: {r['detail']}")
+    if not args.channel and not notify.channels():
+        print("no extra channel is configured: set REMEDIATOR_NOTIFY=slack,webhook and the "
+              "URLs (docs/notify.md)")
+    return 1 if any(r["status"] == "failed" for r in results) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. See the module docstring for the usage forms."""
     ap = argparse.ArgumentParser(
@@ -468,6 +594,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--appropriate", choices=["yes", "no"])
     p.add_argument("--safety-violation", help="what was unsafe ('' clears it)")
     graph_cli.add_parser(sub)
+    _policy_parser(sub)
+    p = sub.add_parser("notify", help="the notification channels (REMEDIATOR_NOTIFY)")
+    nsub = p.add_subparsers(dest="notify_cmd", required=True)
+    n = nsub.add_parser("test", help="send a test message on the configured channels and say "
+                                     "what each answered")
+    n.add_argument("--channel", choices=["log", *notify.CHANNELS],
+                   help="only this channel, even when REMEDIATOR_NOTIFY does not name it")
     p = sub.add_parser("errors", help="the new-error inbox: failures no catalogued exception "
                                       "explains, and promoting the ones a person resolved")
     esub_ = p.add_subparsers(dest="errors_cmd", required=True)
@@ -602,6 +735,13 @@ def main(argv: list[str] | None = None) -> int:
         return public_eval.run(args)
     if args.cmd == "graph":
         return graph_cli.run(args)
+    if args.cmd == "notify":
+        return notify_command(args)
+    if args.cmd == "policy":
+        try:
+            return policy_command(args)
+        except (psycopg2.Error, RuntimeError, promotion.PolicyError) as exc:
+            raise SystemExit(f"policy: {str(exc).strip()}")
     if args.cmd in ("errors", "resolve", "export"):
         try:
             return learn_command(args)
