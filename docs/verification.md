@@ -40,6 +40,10 @@ result.writeTo("lake.sales.orders_batch_42").append()
 ```
 
 The launcher runs the original script and arguments in the same driver.
+Like a direct local submission, it resolves the script path before execution
+and runs the script as `__main__` through shutdown, including `atexit` callbacks.
+The launcher adds a traceback frame. Process command lines and `sys.orig_argv`
+can still show the launcher.
 It instruments the matching Python `DataFrameWriterV2` in that process.
 Spark's `Observation` measures a row count on the actual DataFrame consumed
 by that append. It adds an aggregate to the existing action. It never runs

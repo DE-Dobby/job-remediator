@@ -1,15 +1,11 @@
 """Client-side PySpark entry point. No remediator installation required in Spark."""
 
-import hashlib
-import json
-import os
-import runpy
-import sys
-import threading
-from pathlib import Path
-
 
 def install(path, target, request):
+    import hashlib
+    import json
+    import threading
+
     from pyspark.sql import Observation
     from pyspark.sql import functions as F
     from pyspark.sql.readwriter import DataFrameWriterV2
@@ -83,13 +79,32 @@ def install(path, target, request):
     DataFrameWriterV2.options = capture_many
 
 
-if __name__ == "__main__":
-    script = sys.argv.pop(1)
-    sys.argv[0] = script
-    sys.path.insert(0, str(Path(script).resolve().parent))
+def _main():
+    import os
+    import sys
+    from importlib.machinery import SourceFileLoader
+    from pathlib import Path
+
+    # Spark resolves only the primary resource, which is now this launcher.
+    script = Path(sys.argv.pop(1)).resolve()
+    sys.argv[0] = str(script)
+    if sys.path and Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
+        sys.path[0] = str(script.parent)
     install(
         os.environ.pop("JR_OBSERVATION_FILE"),
         os.environ.pop("JR_OBSERVATION_TARGET"),
         os.environ["JR_REQUEST"],
     )
-    runpy.run_path(script, run_name="__main__")
+
+    # Execute in the real main module. runpy restores the launcher before
+    # atexit callbacks run. Keep observer dependencies local to install().
+    namespace = vars(sys.modules["__main__"])
+    namespace.pop("install")
+    namespace.pop("_main")
+    namespace["__file__"] = str(script)
+    namespace["__loader__"] = SourceFileLoader("__main__", str(script))
+    exec(compile(script.read_bytes(), str(script), "exec"), namespace)
+
+
+if __name__ == "__main__":
+    _main()

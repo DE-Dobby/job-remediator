@@ -125,3 +125,64 @@ def test_snapshot_contradictions_hold(observed, key, value):
     else:
         props[key] = value
     assert read([start, dict(start, rows=0)]) != "complete"
+
+
+@pytest.mark.parametrize("mode,code", [("normal", 0), ("exit", 17), ("error", 1)])
+def test_driver_matches_direct_python(tmp_path, mode, code):
+    """Exercise the installed-file style launcher without a Spark dependency."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from remediator import observed_append
+
+    # Only the imports and methods touched during hook installation are needed.
+    launcher = tmp_path / "launcher.py"
+    launcher.write_bytes(Path(observed_append.__file__).read_bytes())
+    sql = tmp_path / "pyspark" / "sql"
+    sql.mkdir(parents=True)
+    (sql.parent / "__init__.py").touch()
+    (sql / "__init__.py").write_text("Observation = functions = None")
+    (sql / "readwriter.py").write_text(
+        "class DataFrameWriterV2:\n    append = option = options = None\n"
+    )
+    driver = tmp_path / "jobs space" / "driver.py"
+    driver.parent.mkdir()
+    driver.with_name("neighbor.py").write_text("value = 7")
+    driver.with_name("data.txt").write_text("nearby")
+    driver.write_text("""
+import atexit, json, os, sys
+from pathlib import Path
+import neighbor
+
+MARKER = neighbor.value
+source = Path(__file__)
+def report():
+    import __main__
+    print(json.dumps([__name__, __main__.MARKER, str(source), sys.argv,
+                      source.with_name("data.txt").read_text()]), flush=True)
+
+report()
+os.chdir(source.resolve().parent)
+report()
+atexit.register(report)
+if sys.argv[1] == "exit":
+    raise SystemExit(17)
+if sys.argv[1] == "error":
+    raise RuntimeError("driver failure")
+""")
+    args = [mode, "한 글", "", "--", "x=y"]
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), JR_REQUEST="test", JR_OBSERVATION_TARGET="lake.db.t",
+               JR_OBSERVATION_FILE=str(tmp_path / "events"))
+    # Spark absolutizes the primary resource, but leaves subsequent args alone.
+    for command in ([driver], [launcher, driver.relative_to(tmp_path)]):
+        result = subprocess.run(
+            [sys.executable, *command, *args], cwd=tmp_path, env=env,
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == code, result.stderr
+        assert ("RuntimeError: driver failure" in result.stderr) == (mode == "error")
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [
+            ["__main__", 7, str(driver), [str(driver), *args], "nearby"]
+        ] * 3
