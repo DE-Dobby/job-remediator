@@ -144,7 +144,8 @@ def analyze(data: bytes) -> dict:
     if "connection dropped" in observed and code != "connection_lost":
         checks.insert(0, CHECKS["connection_lost"])
     issues = observed.keys() - {"driver command", "write operation", "input read"}
-    if "exception chain" in observed or len(issues) > 1 or len(ev["log"].get("exceptions", [])) > 1:
+    multiple = len(issues) > 1 or len(ev["log"].get("exceptions", [])) > 1
+    if "exception chain" in observed or multiple:
         checks.insert(0, "Several exceptions may be related. Trace their order before assigning a cause.")
     if code in ("driver", "heap", "python_mem", "shuffle_fetch", "broadcast_timeout"):
         seed, _ = demo.load()
@@ -154,7 +155,7 @@ def analyze(data: bytes) -> dict:
         if suggestion["action"] == rules.ADJUST:
             checks.append(f"Inspect the setting named by the bundled rule: {suggestion['suggest_path']}.")
     return {"error_code": code, "failure_mode": mode, "stage": stage,
-            "evidence": observed, "measurements": measurements(lines), "checks": checks}
+            "multiple": multiple, "evidence": observed, "measurements": measurements(lines), "checks": checks}
 
 
 class InputError(ValueError):
@@ -170,6 +171,25 @@ def read(path: str) -> dict:
     if len(data) > MAX_BYTES:
         raise InputError("Log exceeds 2 MiB. Supply an excerpt.")
     return analyze(data)
+
+
+def casebook_fields(report: dict) -> dict:
+    """Transfer only unambiguous labels from a freshly analyzed attempt."""
+    markers = set(report["evidence"])
+    issues = markers - {"input read", "write operation", "driver command"}
+    expected = {"missing file": "source_missing", "missing partition": "source_missing",
+                "missing column": "column_missing", "type mismatch": "type_mismatch",
+                "connection dropped": "connection_lost"}
+    if (len(issues) != 1 or expected.get(next(iter(issues))) != report["error_code"]
+            or {"input read", "write operation"} <= markers
+            or report["multiple"]):
+        raise InputError("Ambiguous or unsupported log. Verify --error-code and --stage manually.")
+    fields = {"error_code": report["error_code"]}
+    if "input read" in markers:
+        fields["stage"] = "collect"
+    elif "write operation" in markers:
+        fields["stage"] = "load"
+    return fields
 
 
 def compare(before: dict, after: dict) -> dict:
