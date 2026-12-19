@@ -1,0 +1,10 @@
+# What a Docker build from the repository root may see (examples/quickstart): only what the
+# image installs. The checkout's .env, .git, .venv, data and docs stay out of the context.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!remediator
+!infra/sql
+!infra/airflow/config/airflow_local_settings.py
+**/__pycache__

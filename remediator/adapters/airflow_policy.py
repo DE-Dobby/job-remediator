@@ -43,54 +43,21 @@ retries early; it cannot add any.
 from __future__ import annotations
 
 import datetime
-import fnmatch
 import logging
 import re
 
 from airflow.sdk import RetryDecision, RetryPolicy
 
 from remediator import config, core, jobtypes
+from remediator.policy_scope import ACT, OBSERVE, TAG, covers, _matches  # noqa: F401
 from remediator.adapters.airflow import (claim_retry, failure_logged, run_identity, signal_of,
                                          use_airflow_log_dir)
 
 log = logging.getLogger(__name__)
 
-OBSERVE, ACT = "observe", "act"
-TAG = "remediator"
 JOB_TYPE = "airflow_task"
 UNKNOWN = "unknown"
 POLL_S = 0.2
-
-
-def _matches(patterns, dag_id: str, task_id: str) -> bool:
-    return any(fnmatch.fnmatchcase(dag_id, p) or fnmatch.fnmatchcase(f"{dag_id}.{task_id}", p)
-               for p in patterns)
-
-
-def covers(dag_id: str, task_id: str, tags=(), *, mode: str | None = None,
-           include=None, exclude=None) -> str | None:
-    """Return the mode a task is covered in ('observe' or 'act'), or None to leave it.
-
-    The deployment's mode is the most a task gets: a tag can keep a DAG at observe or
-    take it out, never make it act where the deployment only observes.
-
-    Args:
-        tags: the DAG's tags.
-        mode, include, exclude: the settings; read from config when left out.
-    """
-    mode = config.POLICY if mode is None else mode
-    include = config.POLICY_INCLUDE if include is None else include
-    exclude = config.POLICY_EXCLUDE if exclude is None else exclude
-    tags = {str(t).strip().lower() for t in tags or ()}
-    if mode not in (OBSERVE, ACT):
-        return None
-    if f"{TAG}:off" in tags or _matches(exclude, dag_id, task_id):
-        return None
-    if f"{TAG}:{OBSERVE}" in tags:
-        return OBSERVE
-    if TAG in tags or _matches(include, dag_id, task_id):
-        return mode
-    return None
 
 
 def task_policy(task) -> None:

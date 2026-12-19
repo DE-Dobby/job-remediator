@@ -1,0 +1,21 @@
+# What each sample task writes, and whether writing it twice is harmless.
+# The remediator reads this before it re-runs anything (docs/rerun-safety.md).
+jobs:
+  - scheduler: airflow:quickstart
+    workflow_id: quickstart_flaky_report
+    task_id: build_report
+    job: build_report
+    outputs:
+      - kind: path
+        identifier: /opt/airflow/out/report.csv
+        write_mode: overwrite_partition      # the file is rewritten whole
+        rerun_safe: "yes"
+  - scheduler: airflow:quickstart
+    workflow_id: quickstart_charge_customer
+    task_id: charge
+    job: charge
+    outputs:
+      - kind: path
+        identifier: /opt/airflow/out/charges.log
+        write_mode: append                   # a second run adds a second line
+        rerun_safe: "no"

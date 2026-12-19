@@ -1,0 +1,98 @@
+# Postgres + Airflow 3 with the remediator, and two sample DAGs. Local only: it binds to
+# 127.0.0.1, has no login, and its passwords are the demo's. Walkthrough: docs/quickstart.md
+#
+#   docker compose up -d --build                  # observe mode: records, changes nothing
+#   REMEDIATOR_POLICY=act docker compose up -d    # act mode
+#   docker compose down -v                        # stop and remove everything
+name: remediator-quickstart
+
+x-remediator-env: &remediator-env
+  REMEDIATOR_DB_DSN: postgresql://quickstart:quickstart@postgres:5432/ops
+  REMEDIATOR_POLICY: ${REMEDIATOR_POLICY:-observe}      # off | observe | act
+  REMEDIATOR_SCHEDULER: airflow:quickstart
+  REMEDIATOR_OUTPUTS_FILE: /quickstart/job_outputs.yaml
+  REMEDIATOR_NOTIFY: ""                                  # the log only; see docs/notify.md
+
+x-airflow-env: &airflow-env
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://quickstart:quickstart@postgres:5432/airflow
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+  AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"   # no login: local demo only
+  AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "5"
+  AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "5"
+  # Tasks reach the api server inside the container, whatever port it is published on
+  AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://localhost:8080/execution/
+  AIRFLOW__API__BASE_URL: http://localhost:${QUICKSTART_PORT:-8080}
+
+x-build: &build
+  context: ../..
+  dockerfile: examples/quickstart/Dockerfile
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: quickstart
+      POSTGRES_PASSWORD: quickstart
+      POSTGRES_DB: airflow            # Airflow's own database; the ledger's (ops) is created by init
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quickstart -d airflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    mem_limit: 384m
+    cpus: 1
+
+  init:                               # runs once: ledger, declared outputs, Airflow's database
+    build: *build
+    image: remediator-quickstart:local
+    entrypoint: ["/bin/sh", "/quickstart/init.sh"]
+    environment: {<<: [*remediator-env, *airflow-env]}
+    volumes:
+      - ./init.sh:/quickstart/init.sh:ro
+      - ./job_outputs.yaml:/quickstart/job_outputs.yaml:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+    mem_limit: 768m
+    cpus: 1
+
+  airflow:                            # api server, scheduler, DAG processor, triggerer in one
+    image: remediator-quickstart:local
+    command: standalone
+    environment:
+      <<: [*remediator-env, *airflow-env]
+      REMEDIATOR_AIRFLOW_API_URL: http://localhost:8080
+    ports:
+      - "127.0.0.1:${QUICKSTART_PORT:-8080}:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./job_outputs.yaml:/quickstart/job_outputs.yaml:ro
+    depends_on:
+      init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/v2/monitor/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    mem_limit: 2g
+    cpus: 2
+
+  remediator:                         # the command line: docker compose run --rm remediator report
+    image: remediator-quickstart:local
+    entrypoint: ["remediator"]
+    environment:
+      <<: [*remediator-env, *airflow-env]
+      REMEDIATOR_AIRFLOW_API_URL: http://airflow:8080
+      # With no login (ALL_ADMINS) Airflow accepts any name; a real deployment sets a token
+      REMEDIATOR_AIRFLOW_API_USER: admin
+      REMEDIATOR_AIRFLOW_API_PASSWORD: admin
+    volumes:
+      - ./job_outputs.yaml:/quickstart/job_outputs.yaml:ro
+    depends_on:
+      init: {condition: service_completed_successfully}
+    profiles: ["tools"]
+    mem_limit: 512m
+    cpus: 1

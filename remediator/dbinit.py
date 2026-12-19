@@ -110,6 +110,11 @@ def init(conn) -> dict:
             for f in files:
                 cur.execute(f.read_text())
             cur.execute((directory / SEED).read_text())
+            # What this database has had applied, for `remediator doctor`. Every file runs on
+            # every db-init, so a name is written once and kept.
+            for name in (SCHEMA, *(f.name for f in files), SEED):
+                cur.execute("INSERT INTO schema_migration (name) VALUES (%s) "
+                            "ON CONFLICT DO NOTHING", (name,))
             cur.execute("SELECT (SELECT count(*) FROM error_types), "
                         "(SELECT count(*) FROM remediation_rules)")
             error_types, rules = cur.fetchone()

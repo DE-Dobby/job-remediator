@@ -39,6 +39,8 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator policy history [ERROR_TYPE] [--judge J]     # every change, newest first
     remediator policy rollback ERROR_TYPE [--judge J] [--to POLICY_ID]
     remediator notify test [--channel slack|webhook|log]   # send a test message
+    remediator doctor                                      # check the setup, say how to fix it
+    remediator report [--days N] [--env E] [--json]        # what it saw and did, from the ledger
     remediator pause [--dag D | --error-type E] [--for 2h] [--reason T]
                                                            # the kill switch: stop automatic re-runs
     remediator resume [--dag D | --error-type E | --all]   # end a pause
@@ -69,9 +71,9 @@ import sys
 import psycopg2
 import yaml
 
-from remediator import (commit_check, config, core, dbinit, demo, governor, jev_eval, jobtypes, kube, learn,
-                        ledger, notify, promotion,
-                        model, rules, sidejudge)
+from remediator import (commit_check, config, core, dbinit, demo, doctor, governor, jev_eval,
+                        jobtypes, kube, learn, ledger, model, notify, promotion, report, rules,
+                        sidejudge)
 from remediator.errors import JobNotFound
 from remediator.graph import cli as graph_cli
 from remediator.jobtypes import airflow_api
@@ -605,6 +607,16 @@ def main(argv: list[str] | None = None) -> int:
                                      "what each answered")
     n.add_argument("--channel", choices=["log", *notify.CHANNELS],
                    help="only this channel, even when REMEDIATOR_NOTIFY does not name it")
+    sub.add_parser("doctor", help="check the ledger, its migrations, the History Server, "
+                                  "Airflow's API and the policy's scope; print the fix for "
+                                  "what is wrong")
+    p = sub.add_parser("report", help="the last N days from the ledger: errors by type, "
+                                      "decisions, blocks and why, re-run success rate, jobs "
+                                      "without declared outputs, overrides and pauses")
+    p.add_argument("--days", type=float, default=7, help="how far back (default: %(default)s)")
+    p.add_argument("--env", choices=["production", "reproduction"],
+                   help="only this environment (default: all)")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("pause", help="kill switch: stop automatic re-runs (everywhere, for one "
                                      "DAG or one error type); decisions escalate instead")
     p.add_argument("--dag", help="only this dag_id")
@@ -757,6 +769,20 @@ def main(argv: list[str] | None = None) -> int:
         return graph_cli.run(args)
     if args.cmd == "notify":
         return notify_command(args)
+    if args.cmd == "doctor":
+        return doctor.run()
+    if args.cmd == "report":
+        try:
+            conn = ledger.connect()
+            try:
+                data = report.collect(conn, args.days, args.env)
+            finally:
+                conn.close()
+        except (psycopg2.Error, RuntimeError) as exc:
+            raise SystemExit(f"report: {str(exc).strip()} (`remediator doctor` says how to "
+                             f"fix the connection)")
+        print(report.to_json(data) if args.json else report.format_text(data))
+        return 0
     if args.cmd in ("pause", "resume", "paused"):
         try:
             conn = ledger.connect()
