@@ -84,6 +84,45 @@ def enqueue(run: core.RunIdentity, signal: str | None = None) -> int:
         conn.close()
 
 
+def enqueue_decided(run: core.RunIdentity, decision, signal: str | None = None) -> int:
+    """Queue a re-run that is already decided: the attempt was judged in the task's own retry
+    policy, but the task has no retries left, so the side judge clears it instead (after the
+    decision's delay). The row starts `judged`: nothing is judged again.
+
+    Returns:
+        the queue_id.
+
+    Raises:
+        NoRunIdentity, psycopg2.Error, RuntimeError: as enqueue().
+    """
+    if not run.identified:
+        raise core.NoRunIdentity(f"no run id for {run.job} attempt {run.attempt}: not queued")
+    conn = ledger.connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO judge_queue (scheduler, workflow_id, task_id, job, job_type,
+                    run_key, map_index, try_number, generation, interval_start,
+                    interval_end, signal, lineage, state, decision_id, action, not_before)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'judged', %s, %s,
+                        now() + make_interval(secs => %s))
+                ON CONFLICT (scheduler, workflow_id, task_id, run_key, map_index,
+                             try_number, generation)
+                DO UPDATE SET signal = COALESCE(judge_queue.signal, EXCLUDED.signal)
+                RETURNING queue_id""",
+                (run.scheduler, run.workflow_id, run.task_id or run.job, run.job,
+                 run.job_type, run.run_key, run.map_index, run.attempt, run.generation,
+                 run.interval_start, run.interval_end, signal,
+                 json.dumps({"upstream": list(run.upstream), "inlets": list(run.inlets),
+                             "outlets": list(run.outlets)}),
+                 decision.decision_id, decision.action, decision.delay_s or 0))
+            queue_id = cur.fetchone()[0]
+        conn.commit()
+        return queue_id
+    finally:
+        conn.close()
+
+
 def run_of(row: dict) -> core.RunIdentity:
     """Return the RunIdentity of a queued failure."""
     def iso(v):

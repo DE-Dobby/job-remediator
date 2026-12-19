@@ -143,6 +143,24 @@ def claim_retry(run: core.RunIdentity, d: core.Decision) -> str | None:
     return why
 
 
+def tell_held(run: core.RunIdentity, d: core.Decision, why: str) -> None:
+    """Tell a person that a re-run the rules decided was not made, and why (the task has no
+    retries left, or it cannot apply the setting). One message per failure, whichever
+    channel (notify.py). Never raises and never changes the decision."""
+    try:
+        from remediator import ledger, notify
+        conn = ledger.connect()
+        try:
+            ev = notify.event_for("held", run=run, cls={"error_code": d.error_code},
+                                  failure_id=d.failure_id, decision_id=d.decision_id,
+                                  why=f"{d.action}: {d.reason}. Not made: {why}", action=d.action)
+            notify.notify(ev, conn, log.info)
+        finally:
+            conn.close()
+    except Exception as exc:                   # noqa: BLE001
+        log.warning("could not tell anyone that the re-run was held (%s)", type(exc).__name__)
+
+
 def signal_of(exception) -> str | None:
     """Return the reason the core is told when Airflow, not the job, ended the attempt:
     'timeout' for a task that ran past its execution_timeout, None for a failure."""

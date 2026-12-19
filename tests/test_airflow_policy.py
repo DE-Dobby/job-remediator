@@ -408,3 +408,148 @@ def test_a_task_that_ran_spark_submit_through_the_wrapper_is_judged_as_a_spark_j
     assert (d["action"], out.action) == ("adjust", RetryAction.RETRY)
     assert [(o["target_path"], o["value"]) for o in world["ledger"].overrides] == [
         ("driver.memory", "1536m")]
+
+
+# ---------------------------------------------------------------- a small team's tasks
+
+from tests.small_team import samples as team_samples  # noqa: E402
+from tests.small_team import spark_logs as team_spark  # noqa: E402
+
+
+def _evaluate_with(mode, *, max_tries, attempt=1, exception=None, managed=False):
+    ctx = {"run_id": RUN_ID, "ti": types.SimpleNamespace(
+        try_number=attempt, dag_id="etl", task_id="extract", map_index=-1)}
+    return policy.RemediateTask(mode, "etl", "extract", managed).evaluate(
+        exception or RuntimeError("x"), attempt, max_tries, ctx)
+
+
+@pytest.fixture
+def told(monkeypatch):
+    """What `tell_held` was asked to tell, and what the side judge was asked to queue."""
+    said = {"held": [], "queued": []}
+    monkeypatch.setattr(policy, "tell_held", lambda run, d, why: said["held"].append((d.action, why)))
+    monkeypatch.setattr(policy.sidejudge, "enqueue_decided",
+                        lambda run, d, signal=None: said["queued"].append((run.attempt, d.action,
+                                                                           d.delay_s)) or 7)
+    return said
+
+
+@pytest.fixture
+def team_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "AIRFLOW_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "AIRFLOW_LOG_SOURCE", "dir")
+    monkeypatch.setattr(config, "POLICY_LOG_WAIT_S", 0)
+
+    def put(text, attempt=1):
+        path = tmp_path / f"dag_id=etl/run_id={RUN_ID}/task_id=extract/attempt={attempt}.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return put
+
+
+def test_managed_retry_is_off_unless_the_dag_or_a_pattern_says_so(settings, monkeypatch):
+    settings("act")
+    assert [p.managed for p in _apply(_dag(tags=["remediator"])).values()] == [False, False]
+    assert all(p.managed for p in _apply(_dag(tags=["remediator", "remediator:retry"])).values())
+    monkeypatch.setattr(config, "MANAGED_RETRY", ("etl.load",))
+    got = _apply(_dag(tags=["remediator"]))
+    assert (got["extract"].managed, got["load"].managed) == (False, True)
+
+
+def test_a_task_with_no_retries_is_held_and_a_person_is_told(recorded, team_log, told):
+    """retries=0: the rules say wait and run again, but Airflow has no attempt to give."""
+    team_log(team_samples.log(team_samples.SAMPLES["http_503_airflow"]))
+    out = _evaluate_with("act", max_tries=0)
+    assert out.action == RetryAction.FAIL and "retries=0" in out.reason
+    assert told["held"] == [("retry_after", told["held"][0][1])] and not told["queued"]
+    assert "REMEDIATOR_MANAGED_RETRY" in told["held"][0][1]
+
+
+def test_a_managed_task_with_no_retries_is_cleared_by_the_side_judge(recorded, team_log, told):
+    team_log(team_samples.log(team_samples.SAMPLES["http_503_airflow"]))
+    out = _evaluate_with("act", max_tries=0, managed=True)
+    assert out.action == RetryAction.FAIL and "side judge clears it (queue_id=7" in out.reason
+    assert told["queued"] == [(1, "retry_after", 120)] and not told["held"]
+
+
+def test_a_task_with_retries_left_keeps_airflows_own_retry(recorded, team_log, told):
+    team_log(team_samples.log(team_samples.SAMPLES["http_503_airflow"]))
+    out = _evaluate_with("act", max_tries=2, managed=True)
+    assert (out.action, out.retry_delay) == (RetryAction.RETRY, datetime.timedelta(seconds=120))
+    assert not told["held"] and not told["queued"]
+
+
+def test_managed_retry_never_re_runs_what_the_rules_escalate(recorded, team_log, told):
+    """A failed data check stays with a person, managed or not."""
+    team_log(team_samples.log(team_samples.SAMPLES["check_sql"]))
+    out = _evaluate_with("act", max_tries=0, managed=True)
+    assert out.action == RetryAction.FAIL and not told["queued"]
+
+
+def test_managed_retry_keeps_the_hold_on_a_job_nobody_declared_safe(recorded, team_log, told,
+                                                                   monkeypatch):
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
+    team_log(team_samples.log(team_samples.SAMPLES["http_503_airflow"]))
+    out = _evaluate_with("act", max_tries=0, managed=True)
+    assert out.action == RetryAction.FAIL and not told["queued"]
+    assert "not declared re-run safe" in out.reason
+
+
+@pytest.mark.parametrize("name, action", [("timeout_silent", RetryAction.RETRY),
+                                          ("timeout_progressing", RetryAction.FAIL)])
+def test_an_execution_timeout_is_told_hung_from_slow(recorded, team_log, told, name, action):
+    team_log(team_samples.log(team_samples.SAMPLES[name]))
+    out = _evaluate_with("act", max_tries=2, exception=AirflowTaskTimeout())
+    assert out.action == action
+    [d] = recorded.decisions
+    assert d["action"] == ("retry_after" if action == RetryAction.RETRY else "escalate")
+
+
+def test_an_execution_timeout_is_not_re_run_when_nobody_declared_the_task_safe(
+        recorded, team_log, told, monkeypatch):
+    monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
+    team_log(team_samples.log(team_samples.SAMPLES["timeout_silent"]))
+    out = _evaluate_with("act", max_tries=2, exception=AirflowTaskTimeout())
+    assert out.action == RetryAction.FAIL and "not declared re-run safe" in out.reason
+
+
+@pytest.fixture
+def spark_task(world, team_log, monkeypatch):
+    """The real Spark job type on the in-memory ledger, for a task that ran spark-submit."""
+    monkeypatch.setattr(config, "SPARK_COLLECTOR", "airflow_log")
+    monkeypatch.setattr(config, "NO_WRITE_ERRORS", ("heap",))
+    monkeypatch.setenv("REMEDIATOR_SPARK_MASTER_UI", "off")
+    monkeypatch.delenv("SPARK_CONF_DIR", raising=False)
+    monkeypatch.delenv("SPARK_HOME", raising=False)
+    return team_log
+
+
+def test_a_plain_spark_submit_is_judged_as_spark_but_takes_no_setting(spark_task, told):
+    spark_task(team_spark.log(team_spark.OOM_EXECUTOR))
+    out = _evaluate_with("act", max_tries=2)
+    assert out.action == RetryAction.FAIL and "remediator spark-args" in out.reason
+    assert told["held"] and told["held"][0][0] == "adjust"
+
+
+def test_with_spark_args_the_adjustment_is_re_run(spark_task, told):
+    log = team_spark.log(team_spark.OOM_EXECUTOR + ["remediator spark-args etl: no override"])
+    spark_task(log)
+    out = _evaluate_with("act", max_tries=2)
+    assert out.action == RetryAction.RETRY and not told["held"]
+
+
+def test_spark_job_detection(spark_task, monkeypatch):
+    run = core.RunIdentity("extract", RUN_ID, 1, scheduler=config.SCHEDULER, workflow_id="etl",
+                           task_id="extract")
+    spark_task(team_spark.log(team_spark.OOM_EXECUTOR))
+    assert policy._spark_job(run) == ("extract", False)
+    spark_task(team_spark.log(team_spark.OOM_EXECUTOR + ["spark-submit orders: rc=1 12s"]))
+    assert policy._spark_job(run) == ("orders", True)
+    spark_task(team_samples.log(team_samples.SAMPLES["http_503_airflow"]))
+    assert policy._spark_job(run) == (None, False)
+    spark_task(team_samples.log({"exception": ("airflow.sdk.exceptions.AirflowException", "SSH operator error: exit status = 1"),
+                                 "output": ["Running command: spark-submit --master yarn job.py"]}))
+    assert policy._spark_job(run) == (None, False)           # an SSH operator's command runs elsewhere
+    spark_task(team_samples.log({"exception": ("RuntimeError", "spark-submit exited with 1"),
+                                 "output": ["spark-submit --master local[2] job.py"]}))
+    assert policy._spark_job(run) == ("extract", False)      # a Python task printed its command

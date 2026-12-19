@@ -41,3 +41,14 @@ def covers(dag_id: str, task_id: str, tags=(), *, mode: str | None = None,
     if TAG in tags or _matches(include, dag_id, task_id):
         return mode
     return None
+
+
+def managed_retry(dag_id: str, task_id: str, tags=(), *, patterns=None) -> bool:
+    """True if the remediator makes this task's re-runs itself when the task has no
+    retries left: the DAG is tagged `remediator:retry`, or a pattern of
+    REMEDIATOR_MANAGED_RETRY names it. A tag `remediator:off` wins."""
+    patterns = config.MANAGED_RETRY if patterns is None else patterns
+    tags = {str(t).strip().lower() for t in tags or ()}
+    if f"{TAG}:off" in tags:
+        return False
+    return f"{TAG}:retry" in tags or _matches(patterns, dag_id, task_id)
