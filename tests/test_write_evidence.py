@@ -338,6 +338,24 @@ def test_only_a_job_that_did_not_complete_is_read(monkeypatch, state, read):
         assert ev["writes"]["code"] == "no_write_query"
 
 
+@pytest.mark.parametrize("field,value", [
+    ("id", "spark-2"), ("id", None), ("attempts", [{"completed": "false"}]),
+    ("sql", {}), ("jobs", {}), ("stages", {}),
+])
+def test_verified_prewrite_requires_matching_complete_history(monkeypatch, field, value):
+    app = dict(APP)
+    responses = {"sql": [], "jobs": [], "stages": []}
+    (responses if field in responses else app)[field] = value
+
+    def history(path):
+        if path == "applications/spark-1":
+            return app
+        return responses[path.split("/")[-1].split("?")[0]]
+
+    monkeypatch.setattr(collector, "history", history)
+    assert collector.write_signals("spark-1", "", wait_s=0, early=True)["state"] == "unknown"
+
+
 def test_early_completion_backoff(monkeypatch):
     clock = [0.0]
     delays = []

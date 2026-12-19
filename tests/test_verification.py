@@ -259,7 +259,7 @@ def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch, dire
             collector,
             "history",
             lambda path: (
-                {"attempts": [{"completed": True}]}
+                {"id": "local-1234567890123", "attempts": [{"completed": True}]}
                 if path == "applications/local-1234567890123"
                 else []
             ),

@@ -828,14 +828,21 @@ def write_signals(app_id: str, log: str, wait_s: float | None = None, *,
     for page in range(SQL_MAX_PAGES + 1):
         got = history(f"{base}/sql?details=true&planDescription=true"
                       f"&offset={page * SQL_PAGE}&length={SQL_PAGE}")
-        if got is None or page == SQL_MAX_PAGES:           # unreadable, or too many
+        if not isinstance(got, list) or page == SQL_MAX_PAGES:  # unreadable, or too many
             executions = None
             break
         executions += got
         if len(got) < SQL_PAGE:
             break
-    return write_evidence(app, executions, history(f"{base}/jobs"), history(f"{base}/stages"),
-                          log)
+    jobs, stages = history(f"{base}/jobs"), history(f"{base}/stages")
+    result = write_evidence(app, executions, jobs, stages, log)
+    # Only a matching, completed application can certify a verified pre-write failure.
+    if early and result["state"] == "none" and (
+            app.get("id") != app_id or not isinstance(app["attempts"], list)
+            or any(a.get("completed") is not True for a in app["attempts"])
+            or not isinstance(jobs, list) or not isinstance(stages, list)):
+        return write_evidence(None, None, None, None, log)
+    return result
 
 # ---------------------------------------------------------------- a job that is still running
 
