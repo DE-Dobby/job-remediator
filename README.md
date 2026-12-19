@@ -337,6 +337,7 @@ Next:
 | [advice.md](docs/advice.md) | optional advice from a chat model on escalation, and what is sent to it |
 | [reproduction-jobs.md](docs/reproduction-jobs.md) | the jobs in `faults/` and what they did on the cluster |
 | [testing.md](docs/testing.md) | tests, fixtures and CI |
+| [safety-limits.md](docs/safety-limits.md) | the kill switch (`pause`/`resume`), global re-run and memory budgets, the automatic trip |
 | [limitations.md](docs/limitations.md) | what it does not do and what was never verified |
 | [ontology.md](docs/ontology.md) | the design of the knowledge graph, what of it is built (8.1), the exception to fix catalog (10) and new errors (11) |
 | [classifier.md](docs/classifier.md) | a small model trained on the ledger: design, and its first version |

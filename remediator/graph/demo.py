@@ -479,10 +479,18 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
     JOB_TYPE.fixtures, JOB_TYPE.units = load_evidence(), {}
     jobtypes._REGISTRY[JOB_TYPE_NAME] = f"{__name__}:JOB_TYPE"
     jobtypes._loaded.pop(JOB_TYPE_NAME, None)
-    saved = (config.RERUN_UNKNOWN, config.GRAPH)
+    saved = (config.RERUN_UNKNOWN, config.GRAPH, config.TRIP_JOBS,
+             config.BUDGET_RERUNS_PER_HOUR, config.BUDGET_RERUNS_PER_DAY,
+             config.BUDGET_DAG_RERUNS_PER_HOUR, config.BUDGET_DAG_RERUNS_PER_DAY,
+             config.BUDGET_MEMORY_MB_PER_HOUR)
     # Jobs whose output nobody declared are re-run by the rule, so each failure shows the
     # rule's answer; by default they would be held for a human (docs/rerun-safety.md).
     config.RERUN_UNKNOWN, config.GRAPH = "allow", "on"
+    # A scenario of a dozen failures in a minute is not an incident of this ledger: the
+    # kill switch's trip and budgets (docs/safety-limits.md) are not part of what it shows.
+    (config.TRIP_JOBS, config.BUDGET_RERUNS_PER_HOUR, config.BUDGET_RERUNS_PER_DAY,
+     config.BUDGET_DAG_RERUNS_PER_HOUR, config.BUDGET_DAG_RERUNS_PER_DAY,
+     config.BUDGET_MEMORY_MB_PER_HOUR) = (0,) * 6
     log = (lambda _m: None) if quiet else out
     try:
         with scratch_schema(dsn, keep, out) as (conn, schema):
@@ -546,7 +554,9 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
             result["html"] = export.to_html(graph, "Failure knowledge graph", sub, sections)
             result["schema"] = schema
     finally:
-        config.RERUN_UNKNOWN, config.GRAPH = saved
+        (config.RERUN_UNKNOWN, config.GRAPH, config.TRIP_JOBS, config.BUDGET_RERUNS_PER_HOUR,
+         config.BUDGET_RERUNS_PER_DAY, config.BUDGET_DAG_RERUNS_PER_HOUR,
+         config.BUDGET_DAG_RERUNS_PER_DAY, config.BUDGET_MEMORY_MB_PER_HOUR) = saved
     if out_dir:
         import pathlib
         d = pathlib.Path(out_dir)

@@ -1361,3 +1361,116 @@ def group_by_resource(conn, failure_id: int, as_of, window_s: int, by_job: bool 
         out.update(incident_id=incident_id, members=size, confidence=confidence)
     conn.commit()
     return out
+
+
+# ---------------------------------------------------------------- pauses and budgets
+
+def _expire_pauses(cur) -> None:
+    """End the pauses whose time has passed, so the unique 'one active per scope' holds."""
+    cur.execute("""UPDATE pause SET resumed_at = expires_at, resumed_by = 'expired'
+                   WHERE resumed_at IS NULL AND expires_at IS NOT NULL
+                     AND expires_at <= clock_timestamp()""")
+
+
+def add_pause(conn, scope: str, target: str, reason: str, by: str, expires_s: float | None = None,
+              source: str = "manual") -> tuple[dict, bool]:
+    """Pause automatic re-runs for a scope ('global', 'dag' or 'error_type').
+
+    Returns:
+        (the active pause row, True if this call made it). A scope that is already paused
+        keeps its pause; the call changes nothing.
+    """
+    target = "" if scope == "global" else target
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        _expire_pauses(cur)
+        cur.execute("""
+            INSERT INTO pause (scope, target, reason, paused_by, source, expires_at)
+            VALUES (%s, %s, %s, %s, %s,
+                    CASE WHEN %s::float8 IS NULL THEN NULL
+                         ELSE clock_timestamp() + make_interval(secs => %s::float8) END)
+            ON CONFLICT (scope, target) WHERE resumed_at IS NULL DO NOTHING
+            RETURNING *""", (scope, target, reason, by, source, expires_s, expires_s))
+        row = cur.fetchone()
+        made = row is not None
+        if row is None:
+            cur.execute("SELECT * FROM pause WHERE scope = %s AND target = %s "
+                        "AND resumed_at IS NULL", (scope, target))
+            row = cur.fetchone()
+    conn.commit()
+    return dict(row), made
+
+
+def end_pause(conn, scope: str | None, target: str, by: str) -> int:
+    """Resume: end the active pause of one scope, or of every scope when `scope` is None.
+    Returns how many pauses were ended."""
+    with conn.cursor() as cur:
+        _expire_pauses(cur)
+        cur.execute("""UPDATE pause SET resumed_at = clock_timestamp(), resumed_by = %s
+                       WHERE resumed_at IS NULL AND (%s::text IS NULL OR (scope = %s AND target = %s))""",
+                    (by, scope, scope, "" if scope == "global" else target))
+        n = cur.rowcount
+    conn.commit()
+    return n
+
+
+def list_pauses(conn, since_days: float | None = None) -> list[dict]:
+    """Active pauses, newest first; with `since_days` also those that ended in that time."""
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        _expire_pauses(cur)
+        cur.execute("""SELECT * FROM pause
+                       WHERE resumed_at IS NULL
+                          OR (%s::float8 IS NOT NULL
+                              AND resumed_at > clock_timestamp() - %s::float8 * interval '1 day')
+                       ORDER BY pause_id DESC""", (since_days, since_days))
+        rows = [dict(r) for r in cur.fetchall()]
+    conn.commit()
+    return rows
+
+
+def govern_snapshot(conn, workflow_id: str, error_code: str | None, env: str,
+                    trip_window_s: float) -> dict:
+    """What the kill switch and the budgets read for one decision that would re-run.
+
+    Returns:
+        pauses: the active pauses that cover this DAG and error type (any scope);
+        reruns: automatic re-runs decided in the last hour and day, {global_hour,
+            global_day, dag_hour, dag_day} (decisions recorded as 'observe' do not count);
+        adjusts: the memory-like settings raised in the last hour, [(path, from, to)];
+        failing_jobs: distinct jobs with a failure stored within `trip_window_s`.
+    Rows are read as of the database's clock.
+    """
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        _expire_pauses(cur)
+        cur.execute("""SELECT * FROM pause WHERE resumed_at IS NULL AND
+                         (scope = 'global' OR (scope = 'dag' AND target = %s)
+                          OR (scope = 'error_type' AND target = %s))
+                       ORDER BY pause_id""", (workflow_id, error_code or ""))
+        pauses = [dict(r) for r in cur.fetchall()]
+        cur.execute("""
+            SELECT count(*) FILTER (WHERE d.decided_at > clock_timestamp() - interval '1 hour') AS global_hour,
+                   count(*) AS global_day,
+                   count(*) FILTER (WHERE j.workflow_id = %s AND d.decided_at > clock_timestamp() - interval '1 hour') AS dag_hour,
+                   count(*) FILTER (WHERE j.workflow_id = %s) AS dag_day
+            FROM decision d
+            JOIN outcome o ON o.decision_id = d.decision_id AND o.env = %s
+            JOIN failures f ON f.failure_id = d.failure_id
+            LEFT JOIN job j ON j.job_id = f.job_id
+            WHERE d.action <> 'escalate' AND d.mode <> 'observe'
+              AND d.decided_at > clock_timestamp() - interval '1 day'""",
+                    (workflow_id, workflow_id, env))
+        reruns = dict(cur.fetchone())
+        cur.execute("""
+            SELECT c.target_path, c.from_value, c.to_value
+            FROM decision d
+            JOIN outcome o ON o.decision_id = d.decision_id AND o.env = %s
+            JOIN candidate c ON c.candidate_id = d.candidate_id
+            WHERE d.action = 'adjust' AND d.mode <> 'observe'
+              AND d.decided_at > clock_timestamp() - interval '1 hour'""", (env,))
+        adjusts = [(r["target_path"], r["from_value"], r["to_value"]) for r in cur.fetchall()]
+        cur.execute("""SELECT count(DISTINCT job_id) AS n FROM failures
+                       WHERE job_id IS NOT NULL
+                         AND collected_at > clock_timestamp() - make_interval(secs => %s::float8)""",
+                    (trip_window_s,))
+        failing = cur.fetchone()["n"]
+    conn.commit()
+    return {"pauses": pauses, "reruns": reruns, "adjusts": adjusts, "failing_jobs": failing}

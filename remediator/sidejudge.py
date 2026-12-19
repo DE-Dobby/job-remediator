@@ -36,7 +36,7 @@ import datetime
 import json
 import time
 
-from remediator import config, core, ledger
+from remediator import config, core, governor, ledger
 
 PENDING, JUDGED, DONE = "pending", "judged", "done"
 _COLUMNS = ("queue_id", "scheduler", "workflow_id", "task_id", "job", "job_type", "run_key",
@@ -111,6 +111,17 @@ def rerun(run: core.RunIdentity) -> str:
     return f"re-run: cleared {len(cleared)} task instance(s) in Airflow"
 
 
+def _paused(run: core.RunIdentity) -> str | None:
+    """Why a re-run decided earlier must not be made now: a pause set since (the kill
+    switch is read at the re-run too, for a retry_after that waited)."""
+    earlier = core._stored_decision(run)
+    conn = ledger.connect()
+    try:
+        return governor.paused_reason(conn, run, earlier.error_code if earlier else None)
+    finally:
+        conn.close()
+
+
 def backoff_s(tries: int) -> int:
     """Seconds before a row whose work raised is tried again: 30s, doubling, at most 1h."""
     return min(30 * 2 ** max(tries - 1, 0), 3600)
@@ -150,6 +161,9 @@ def work(row: dict, apply: bool = True, log=print, rerun=rerun) -> dict:
             if d.delay_s:
                 log(f"queue {row['queue_id']}: re-run in {d.delay_s}s")
                 return upd
+        held = _paused(run)
+        if held:                                     # paused since the decision was made
+            return {**upd, "state": DONE, "applied": f"not re-run: {held}"}
         return {**upd, "state": DONE, "applied": rerun(run)}
     except Exception as exc:                         # noqa: BLE001
         tries = row["tries"] + 1

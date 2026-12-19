@@ -46,7 +46,7 @@ from remediator import config
 from remediator.redact import redact
 
 CHANNELS = ("slack", "webhook")
-KINDS = ("escalate", "held", "incident", "test")
+KINDS = ("escalate", "held", "incident", "budget", "trip", "test")
 SIGNATURE_HEADER = "X-Remediator-Signature"
 EVENT_HEADER = "X-Remediator-Event"
 SCHEMA_VERSION = 1
@@ -62,6 +62,11 @@ NEXT_STEP = {
             "(rerun_safe: yes) or re-run the task by hand.",
     "incident": "Several failures share one cause. Look at the shared resource first; "
                 "the failures in it are not re-run until someone has.",
+    "budget": "Automatic re-runs are stopped for this window; failures are left for a person. "
+              "See `remediator report`; raise the limit (docs/safety-limits.md) only if the "
+              "load is expected.",
+    "trip": "Automatic re-runs are paused. Find what many jobs share (the catalog, storage, "
+            "the cluster), then `remediator resume`; `remediator paused` lists the pauses.",
     "test": "Nothing to do: this is a test message from `remediator notify test`.",
 }
 
@@ -204,10 +209,13 @@ def slack_payload(ev: Event) -> dict:
     """The body of a Slack incoming webhook: a readable mrkdwn message."""
     e = _slack_escape
     icon = {"escalate": ":rotating_light:", "held": ":octagonal_sign:",
-            "incident": ":fire:", "test": ":white_check_mark:"}[ev.kind]
+            "incident": ":fire:", "budget": ":no_entry:", "trip": ":fire:",
+            "test": ":white_check_mark:"}[ev.kind]
     head = {"escalate": "Needs a person: not re-run automatically",
             "held": "Re-run held: not safe to run again without a person",
             "incident": "Incident: several failures, one suspected cause",
+            "budget": "Re-run budget used up: automatic re-runs are stopped",
+            "trip": "Automatic re-runs paused: many jobs failed at once",
             "test": "Test message from the remediator"}[ev.kind]
     lines = [f"{icon} *{head}*"]
     ident = [("Job", ev.job), ("DAG", ev.dag), ("Task", ev.task), ("Run", ev.run),

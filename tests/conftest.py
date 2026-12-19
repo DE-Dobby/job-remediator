@@ -137,6 +137,7 @@ class FakeLedger:
         self.policy = {"policy_id": 1, "mode": "shadow", "t_reject": None, "t_accept": None}
         self.provenance = provenance or {}
         self.clock = 0
+        self.pauses = []
 
     def connect(self):
         return self
@@ -456,6 +457,32 @@ class FakeLedger:
 
     def now(self, conn):
         return core._now()
+
+    # --- pauses and budgets (the SQL is covered by test_governor_db.py). Every decision
+    # here counts as made within the last hour.
+    def add_pause(self, conn, scope, target, reason, by, expires_s=None, source="manual"):
+        target = "" if scope == "global" else target
+        p = next((p for p in self.pauses if (p["scope"], p["target"]) == (scope, target)), None)
+        if p:
+            return p, False
+        p = {"pause_id": len(self.pauses) + 1, "scope": scope, "target": target,
+             "reason": reason, "paused_by": by, "source": source, "expires_at": None}
+        self.pauses.append(p)
+        return p, True
+
+    def govern_snapshot(self, conn, workflow_id, error_code, env, trip_window_s):
+        reruns = [d for d in self.decisions if d["action"] != "escalate" and d["mode"] != "observe"]
+        in_dag = [d for d in reruns if d["run"].workflow_id == workflow_id]
+        adjusts = [(c["target_path"], c["from_value"], c["to_value"]) for d in reruns
+                   if d["action"] == "adjust"
+                   for c in self.candidates if c["candidate_id"] == d["candidate_id"]]
+        return {"pauses": [p for p in self.pauses if p["scope"] == "global"
+                           or (p["scope"], p["target"]) in (("dag", workflow_id),
+                                                            ("error_type", error_code))],
+                "reruns": {"global_hour": len(reruns), "global_day": len(reruns),
+                           "dag_hour": len(in_dag), "dag_day": len(in_dag)},
+                "adjusts": adjusts,
+                "failing_jobs": len({f["ids"].job_id for f in self.failures if f["ids"]})}
 
     def recurrences(self, conn, failure_id, as_of, window_s):
         f = self.failures[failure_id - 1]

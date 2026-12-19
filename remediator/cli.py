@@ -39,6 +39,10 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator policy history [ERROR_TYPE] [--judge J]     # every change, newest first
     remediator policy rollback ERROR_TYPE [--judge J] [--to POLICY_ID]
     remediator notify test [--channel slack|webhook|log]   # send a test message
+    remediator pause [--dag D | --error-type E] [--for 2h] [--reason T]
+                                                           # the kill switch: stop automatic re-runs
+    remediator resume [--dag D | --error-type E | --all]   # end a pause
+    remediator paused [--json]                             # active pauses and the budgets
 
     remediator judge-pending [--observe] [--loop] [--interval S] [--limit N]
                                                            # the side judge (async mode)
@@ -65,7 +69,7 @@ import sys
 import psycopg2
 import yaml
 
-from remediator import (commit_check, config, core, dbinit, demo, jev_eval, jobtypes, kube, learn,
+from remediator import (commit_check, config, core, dbinit, demo, governor, jev_eval, jobtypes, kube, learn,
                         ledger, notify, promotion,
                         model, rules, sidejudge)
 from remediator.errors import JobNotFound
@@ -601,6 +605,22 @@ def main(argv: list[str] | None = None) -> int:
                                      "what each answered")
     n.add_argument("--channel", choices=["log", *notify.CHANNELS],
                    help="only this channel, even when REMEDIATOR_NOTIFY does not name it")
+    p = sub.add_parser("pause", help="kill switch: stop automatic re-runs (everywhere, for one "
+                                     "DAG or one error type); decisions escalate instead")
+    p.add_argument("--dag", help="only this dag_id")
+    p.add_argument("--error-type", help="only this error type")
+    p.add_argument("--for", dest="for_", metavar="DURATION",
+                   help="end by itself after 90s, 30m, 12h or 2d (default: until `resume`)")
+    p.add_argument("--reason", default="", help="why, shown in the escalations")
+    p.add_argument("--by", help="who (default: the user running this)")
+    p = sub.add_parser("resume", help="end a pause (the global one unless --dag, --error-type "
+                                      "or --all)")
+    p.add_argument("--dag")
+    p.add_argument("--error-type")
+    p.add_argument("--all", action="store_true", help="end every pause")
+    p.add_argument("--by")
+    p = sub.add_parser("paused", help="the active pauses and the budgets' limits")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("errors", help="the new-error inbox: failures no catalogued exception "
                                       "explains, and promoting the ones a person resolved")
     esub_ = p.add_subparsers(dest="errors_cmd", required=True)
@@ -737,6 +757,23 @@ def main(argv: list[str] | None = None) -> int:
         return graph_cli.run(args)
     if args.cmd == "notify":
         return notify_command(args)
+    if args.cmd in ("pause", "resume", "paused"):
+        try:
+            conn = ledger.connect()
+            try:
+                if args.cmd == "pause":
+                    print(governor.pause_command(conn, args.dag, args.error_type, args.reason,
+                                                 args.for_, args.by))
+                elif args.cmd == "resume":
+                    print(governor.resume_command(conn, args.dag, args.error_type, args.all,
+                                                  args.by))
+                else:
+                    print(governor.paused_lines(conn, args.json))
+            finally:
+                conn.close()
+        except (psycopg2.Error, RuntimeError, ValueError) as exc:
+            raise SystemExit(f"{args.cmd}: {str(exc).strip()}")
+        return 0
     if args.cmd == "policy":
         try:
             return policy_command(args)

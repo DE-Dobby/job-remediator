@@ -41,8 +41,8 @@ import datetime
 import fnmatch
 from typing import Callable
 
-from remediator import (advice, candidates, commit_check, config, jev, jobtypes, ledger,
-                        llm_judge, model, notify, promotion, rules, shadow)
+from remediator import (advice, candidates, commit_check, config, governor, jev, jobtypes,
+                        ledger, llm_judge, model, notify, promotion, rules, shadow)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
@@ -726,7 +726,8 @@ def _strongest_mode(policies: dict[str, dict]) -> str:
 
 def _tell(conn, run: RunIdentity, cls: dict, row: dict, failure_id: int,
           action: str, reason: str, refused: str | None, group: dict | None,
-          advised: str | None, log, own_alert: bool = True) -> None:
+          advised: str | None, log, own_alert: bool = True,
+          governed: "governor.Verdict | None" = None) -> None:
     """Tell a person about a decision, once. Never raises and never changes the decision.
 
     A failure that is escalated (kind 'escalate', or 'held' when a re-run was refused for
@@ -736,6 +737,10 @@ def _tell(conn, run: RunIdentity, cls: dict, row: dict, failure_id: int,
     is in an incident.
     """
     try:
+        if governed is not None and governed.key:
+            # A budget or a trip is one message per window or per pause, not one per failure.
+            notify.notify(governor.event(governed, run), conn, log)
+            return
         incident = (group or {}).get("incident_id")
         if incident and (action == rules.ESCALATE or group.get("alert")):
             kind = "incident"
@@ -898,6 +903,12 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         if not stop and sug.get("action") in rules.AS_IS:
             stop = _recurring(conn, fid, cls, ev.get("resource"), as_of)
             recurring = stop is not None
+        # The kill switch and the global budgets: the last word on any automatic re-run,
+        # asked only when the decision would re-run and is not just being recorded.
+        governed = None
+        if not stop and not record_only and sug.get("action") != rules.ESCALATE:
+            governed = governor.check(conn, run, cls, sug, log, ledger)
+            stop = governed.reason if governed else stop
         group = _group(conn, fid, cls, as_of, log, ev.get("resource"), recurring)
         if not (group and group.get("incident_id")) and (gctx or {}).get("infra_group"):
             group = gctx["infra_group"]                 # an outage: one incident, one alert
@@ -1059,7 +1070,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         text = advised["text"] if advised else None
         if not record_only:
             _tell(conn, run, cls, row, fid, action, reason, refused, group, text, log,
-                  getattr(jt, "own_alert", lambda c: True)(cls))
+                  getattr(jt, "own_alert", lambda c: True)(cls), governed)
         return Decision(not stop, with_advice(reason, text), cls["error_code"], fid, applied,
                         action, delay_s, row["decision_id"],
                         group["incident_id"] if group else None,

@@ -11,7 +11,11 @@ the channels, what a message holds, and what the remediator promises about it. T
 |---|---|---|
 | `escalate` | a decision hands a failure to a person: the rule escalates, a cap is reached, the failure recurs, or a judge in `suggest`/`auto` rejected the re-run ([judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)) | failure |
 | `held` | a re-run was refused because the job's outputs are not declared safe to write twice ([rerun-safety.md](rerun-safety.md)) | failure |
+| `budget` | a re-run budget was used up ([safety-limits.md](safety-limits.md)); the failures it stops are escalated | limit and window (hour or day) |
+| `trip` | many distinct jobs failed at once and the remediator paused its automatic re-runs ([safety-limits.md](safety-limits.md)) | pause |
 | `incident` | the first failure of a suspected incident ([ontology.md](ontology.md)) that alerts, and any escalation inside an incident | incident |
+
+A failure stopped by a **pause** is an ordinary `escalate`, with the pause's reason in it.
 
 A failure that belongs to an incident is told as the incident's message, so a hundred jobs
 failing on one catalog outage are one message plus the ones before the incident formed. A

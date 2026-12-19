@@ -22,11 +22,7 @@ DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
 SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
-MIGRATIONS = ("03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql",
-              "05-ops-migrate-ontology.sql", "06-ops-migrate-resource-incidents.sql",
-              "07-ops-migrate-recurrence.sql", "08-ops-migrate-rerun-safety.sql",
-              "09-ops-migrate-rerun-evidence.sql", "10-ops-migrate-relative-steps.sql",
-              "11-ops-migrate-judge-queue.sql", "12-ops-migrate-advice.sql", "13-ops-migrate-model.sql", "14-ops-migrate-graph.sql", "15-ops-migrate-llm-judge.sql", "16-ops-migrate-conservative-rules.sql", "17-ops-migrate-exception-fixes.sql", "18-ops-migrate-learning.sql", "19-ops-migrate-notify-promotion.sql")
+MIGRATIONS = tuple(sorted(f.name for f in SQL.glob("*-ops-migrate-*.sql")))
 T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
 
 

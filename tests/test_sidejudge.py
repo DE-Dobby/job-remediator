@@ -44,6 +44,8 @@ def side(monkeypatch):
 
     monkeypatch.setattr(core, "judge", judge)
     monkeypatch.setattr(core, "stop_unit", stop_unit)
+    state["paused"] = None
+    monkeypatch.setattr(sidejudge, "_paused", lambda run: state["paused"])
     return {"seen": seen, "state": state,
             "work": lambda row=ROW, apply=True: sidejudge.work(dict(row), apply, lambda m: None,
                                                                rerun)}
@@ -57,6 +59,13 @@ def test_a_queued_failure_is_judged_stopped_and_re_run(side):
     assert (run.job, run.run_key, run.attempt, run.workflow_id, run.task_id) == (
         "orders", "r1", 1, "spark_orders", "run")
     assert side["seen"]["stopped"] == [run] and side["seen"]["rerun"] == [run]
+
+
+def test_a_pause_set_after_the_decision_stops_the_re_run(side):
+    side["state"]["paused"] = "paused (global): incident"
+    upd = side["work"]()
+    assert upd["state"] == "done" and upd["applied"] == "not re-run: paused (global): incident"
+    assert side["seen"]["rerun"] == []
 
 
 def test_an_escalation_is_left_failed(side):

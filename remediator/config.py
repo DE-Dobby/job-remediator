@@ -104,6 +104,16 @@ for a package installed with pip it is the working directory.
                               Its key, REMEDIATOR_ADVICE_API_KEY, is read from the process
                               environment only
     REMEDIATOR_OUTPUTS_FILE   declared write targets (default: <repo>/config/job_outputs.yaml)
+    REMEDIATOR_BUDGET_RERUNS_PER_HOUR / _PER_DAY   most automatic re-runs (adjust, retry,
+                              retry_after) the ledger may decide per hour / per day, all
+                              DAGs together; 0: no limit. Defaults 30 / 200
+    REMEDIATOR_BUDGET_DAG_RERUNS_PER_HOUR / _PER_DAY   the same for one DAG: 6 / 20
+    REMEDIATOR_BUDGET_MEMORY_MB_PER_HOUR   most memory, summed over the memory settings an
+                              'adjust' raised in one hour; 0: no limit. Default 65536
+    REMEDIATOR_TRIP_JOBS / _WINDOW_S / _PAUSE_S   that many distinct jobs failing within the
+                              window pauses every automatic re-run (an incident) for the
+                              pause's length; _JOBS 0 turns the trip off. Defaults 10 / 300 /
+                              3600 (docs/safety-limits.md)
     REMEDIATOR_MODEL          the small classifier: off (default) | shadow | suggest | auto.
                               shadow and above score and store; suggest and auto are the
                               highest mode its policy row (remediator policy) may act in
@@ -276,6 +286,18 @@ COMMIT_CHECK_TIMEOUT_S = float(get("REMEDIATOR_COMMIT_CHECK_TIMEOUT_S", "60"))
 # A snapshot is stamped by the driver that commits it, the attempt is timed by the
 # cluster or the scheduler. A placeholder, not a measured value.
 ICEBERG_CLOCK_SKEW_S = float(get("REMEDIATOR_ICEBERG_CLOCK_SKEW_S", "300"))
+
+
+# The kill switch's budgets (docs/safety-limits.md). Conservative placeholders, not measured
+# values: they only stop a storm, a day's normal re-runs stay far below them. 0 is no limit.
+BUDGET_RERUNS_PER_HOUR = int(get("REMEDIATOR_BUDGET_RERUNS_PER_HOUR", "30"))
+BUDGET_RERUNS_PER_DAY = int(get("REMEDIATOR_BUDGET_RERUNS_PER_DAY", "200"))
+BUDGET_DAG_RERUNS_PER_HOUR = int(get("REMEDIATOR_BUDGET_DAG_RERUNS_PER_HOUR", "6"))
+BUDGET_DAG_RERUNS_PER_DAY = int(get("REMEDIATOR_BUDGET_DAG_RERUNS_PER_DAY", "20"))
+BUDGET_MEMORY_MB_PER_HOUR = int(get("REMEDIATOR_BUDGET_MEMORY_MB_PER_HOUR", "65536"))
+TRIP_JOBS = int(get("REMEDIATOR_TRIP_JOBS", "10"))
+TRIP_WINDOW_S = int(get("REMEDIATOR_TRIP_WINDOW_S", "300"))
+TRIP_PAUSE_S = int(get("REMEDIATOR_TRIP_PAUSE_S", "3600"))
 
 
 def commit_check_command(name: str) -> str | None:

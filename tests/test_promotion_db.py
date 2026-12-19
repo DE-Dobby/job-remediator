@@ -56,8 +56,8 @@ def history_replay(db, cases):
 # ---------------------------------------------------------------- the schema
 
 def test_the_migration_can_run_again_and_keeps_one_active_policy_per_judge(db):
-    for name in ("05-ops-migrate-ontology.sql", "19-ops-migrate-notify-promotion.sql",
-                 "05-ops-migrate-ontology.sql", "19-ops-migrate-notify-promotion.sql"):
+    for name in ("05-ops-migrate-ontology.sql", "20-ops-migrate-notify-promotion.sql",
+                 "05-ops-migrate-ontology.sql", "20-ops-migrate-notify-promotion.sql"):
         with db["conn"].cursor() as cur:
             cur.execute((SQL / name).read_text())
         db["conn"].commit()
