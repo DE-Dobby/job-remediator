@@ -32,15 +32,16 @@ OV, PM, MB = "executor.memoryOverhead", "conf.spark.executor.pyspark.memory", \
 CASES: dict[str, dict] = {}
 
 
-def add(id, hold, payload, rec, split, knobs, batch=None):
+def add(id, hold, payload, rec, split, knobs, batch=None, extra=None, timeout=420):
     start = {"executor.memory": "512m", OV: "384m",
-             "conf.spark.sql.execution.arrow.maxRecordsPerBatch": str(rec)}
+             "conf.spark.sql.execution.arrow.maxRecordsPerBatch": str(rec), **(extra or {})}
     if batch:
         start[MB] = batch
     CASES[id] = dict(id=id, family=id[0], job="cv_udf_hold", split=split,
                      level=hold or batch, env={"HOLD_MB": str(hold), "PAYLOAD": str(payload),
                                                "ROWS": "400000"},
-                     start=start, knobs=knobs, expect="python_mem|jvm_overhead", runtime="k3d")
+                     start=start, knobs=knobs, expect="python_mem|jvm_overhead", runtime="k3d",
+                     timeout=timeout)
 
 
 # U: the Python task holds HOLD_MB that no batch setting shrinks; V... W: the batch is the
@@ -48,9 +49,26 @@ def add(id, hold, payload, rec, split, knobs, batch=None):
 for i, (hold, split) in enumerate([(300, "dev"), (500, "dev"), (800, "heldout")], 1):
     add(f"U{i}", hold, 2000, 10000, split,
         {OV: ["512m", "768m", "1g", "1536m", "2g"], PM: ["512m", "1g", "2g"]})
-for i, (batch, split) in enumerate([("512m", "dev"), ("1g", "dev"), ("2g", "heldout")], 1):
-    add(f"W{i}", 0, 20000, 100000, split,
+# W3 hung, and its first reading was a Python hang, which the evidence did not support (docs/config-validation.md): it
+# is dev now; W4 and W5 are fresh held-out cases of the same shape, made before that check
+for i, (batch, pay, rec, split) in enumerate([("512m", 20000, 100000, "dev"),
+                                              ("1g", 20000, 100000, "dev"),
+                                              ("2g", 20000, 100000, "dev"),
+                                              ("3g", 20000, 150000, "heldout"),
+                                              ("2g", 30000, 100000, "heldout")], 1):
+    add(f"W{i}", 0, pay, rec, split,
         {OV: ["768m", "1g", "1536m", "2g"], MB: ["256m", "64m", "16m"]}, batch=batch)
+
+
+# L: the same memory holder, but Spark may fail a task 100 times: the executor is killed
+# (OOMKilled), replaced and killed again until the scheduler's deadline passes. The run is
+# judged as a timeout, with the application still running (harness deadline 120 s).
+for i, (hold, split) in enumerate([(600, "dev"), (800, "dev"), (700, "heldout"),
+                                   (900, "heldout")], 1):
+    add(f"L{i}", hold, 2000, 10000, split,
+        {OV: ["512m", "768m", "1g", "1536m", "2g"], PM: ["512m", "1g", "2g"]},
+        extra={"conf.spark.task.maxFailures": "100",
+               "conf.spark.executor.maxNumFailures": "1000"}, timeout=120)
 
 
 def _spec(case: dict, cfg: dict) -> dict:
@@ -69,13 +87,13 @@ def cost(spec: dict, seconds: float) -> dict:
     return {"core_h": cores * seconds / 3600, "gb_h": gb * seconds / 3600}
 
 
-def run_once(case: dict, cfg: dict, name: str, timeout: int = 420) -> dict:
+def run_once(case: dict, cfg: dict, name: str, timeout: int | None = None) -> dict:
     spec = _spec(case, cfg)
     manifest = submit.build_manifest(CFG, case["job"], spec, name, {})
     submit.sync_jobs_configmap()
     submit.kubectl("apply", "-f", "-", stdin=yaml.safe_dump(manifest))
     t0 = time.time()
-    state, _ = submit.wait(name, timeout)
+    state, _ = submit.wait(name, timeout or case.get("timeout", 420))
     secs = time.time() - t0
     return {"state": state, "ok": state == "COMPLETED", "seconds": round(secs, 1),
             **cost(spec, secs)}
@@ -131,9 +149,14 @@ def run_loop(case: dict, tag: str, rules_file=None, max_tries: int = 3) -> dict:
             submit.kubectl("-n", submit.NAMESPACE, "delete", "sparkapplication", name,
                            "--wait=false", check=False)
             break
-        decision = core.judge(run, log=lambda m: None, jev_client=None, llm_client=None)
+        # a run that is still going when the harness's deadline passes is judged the way the
+        # scheduler's timeout is: with signal="timeout", while the application is still there
+        decision = core.judge(run, log=lambda m: None, jev_client=None, llm_client=None,
+                              signal="timeout" if r["state"] == "TIMEOUT" else None)
+        last = core.ledger.decisions[-1] if core.ledger.decisions else {}
         rec.update(error_code=decision.error_code, action=decision.action,
-                   applied=decision.applied, reason=decision.reason[:300])
+                   applied=decision.applied, reason=decision.reason[:300],
+                   mode=last.get("failure_mode"), evidence=last.get("evidence"))
         submit.kubectl("-n", submit.NAMESPACE, "delete", "sparkapplication", name,
                        "--wait=false", check=False)
         if not decision.retry:
@@ -173,8 +196,8 @@ def main(argv=None) -> None:
                 r = run_loop(case, f"{a.name}-{cid}", a.rules, a.max_tries)
                 rec = {k: r[k] for k in ("ok", "attempts", "final_cfg", "seconds", "core_h",
                                          "gb_h", "stopped")}
-                rec["trace"] = [{k: x.get(k) for k in ("attempt", "rc", "error_code", "action",
-                                                       "applied", "seconds")} for x in r["records"]]
+                rec["trace"] = [{k: x.get(k) for k in ("attempt", "rc", "error_code", "mode",
+                                                       "action", "applied", "seconds", "evidence")} for x in r["records"]]
             else:
                 rec = baseline(arm, case, orc, f"{a.name}-{cid}-{arm}")
             rec.update(case=cid, family=case["family"], split=case["split"], arm=arm, rep=0,

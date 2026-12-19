@@ -20,6 +20,11 @@ import json
 from config_validation import cases as cs, harness as h, sweep
 
 
+def num(v: str) -> float:
+    """A grid value as a number: '120s' is 120, '200' is 200."""
+    return float(str(v).rstrip("s"))
+
+
 def order(knob: str, grid: list[str]) -> list[str]:
     """Values from the weakest to the strongest setting of the knob."""
     if knob in (cs.EM, cs.DM):
@@ -28,22 +33,35 @@ def order(knob: str, grid: list[str]) -> list[str]:
         return sorted(grid, key=lambda v: -float(v))          # lower threshold = stronger
     if knob == cs.RS:
         return sorted(grid, key=lambda v: float("inf") if v == "0" else h.mib(v))
-    return sorted(grid, key=float)
+    if not all(str(v)[:1].isdigit() for v in grid):
+        return list(grid)                 # a codec or the like: the case lists it weakest first
+    return sorted(grid, key=num)
+
+
+def values(case: dict, knob: str) -> list[str]:
+    """A knob's grid, weakest first. A memory value under the start config's own can fix
+    nothing, so it is not run (cases added after the first oracle runs only)."""
+    grid = order(knob, case["knobs"][knob])
+    start = case["start"].get(knob)
+    if case.get("trim") and knob in (cs.EM, cs.DM) and start:
+        grid = [v for v in grid if h.mib(v) >= h.mib(start)]
+    return grid
 
 
 def run_case(case: dict) -> dict:
     jobs = []
-    for knob, grid in case["knobs"].items():
-        for v in order(knob, grid):
+    for knob in case["knobs"]:
+        for v in values(case, knob):
             jobs.append((case, {knob: v}, f"or_{case['id']}_{knob}_{v}"))
     # the start config itself, to confirm it fails
     jobs.insert(0, (case, {}, f"or_{case['id']}_start"))
-    res = sweep.run_many(jobs)
+    lanes = (case["lane"],) if "lane" in case else sweep.LANES
+    res = sweep.run_many(jobs, lanes)
     out = {"case": case["id"], "start": case["start"], "start_ok": res[0]["ok"], "knobs": {}}
     it = iter(res[1:])
-    for knob, grid in case["knobs"].items():
+    for knob in case["knobs"]:
         runs = []
-        for v in order(knob, grid):
+        for v in values(case, knob):
             r = next(it)
             runs.append({"value": v, "ok": r["ok"], "seconds": r["seconds"], "gb_h": r["gb_h"],
                          "core_h": r["core_h"]})
@@ -55,8 +73,8 @@ def run_case(case: dict) -> dict:
     out["pairs"], out["pair_fixers"] = {}, []
     for a, b in case.get("pairs", ()):
         jobs = [(case, {a: va, b: vb}, f"or_{case['id']}_{a}_{va}_{b}_{vb}")
-                for va in order(a, case["knobs"][a]) for vb in order(b, case["knobs"][b])]
-        res = sweep.run_many(jobs)
+                for va in values(case, a) for vb in values(case, b)]
+        res = sweep.run_many(jobs, lanes)
         out["pairs"][f"{a}|{b}"] = [{"a": j[1][a], "b": j[1][b], "ok": r["ok"], "gb_h": r["gb_h"]}
                                     for j, r in zip(jobs, res)]
         if any(r["ok"] for r in res):

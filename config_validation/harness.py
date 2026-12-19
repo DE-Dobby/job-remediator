@@ -70,8 +70,9 @@ def env() -> dict:
 def build_args(case: dict, cfg: dict, master: str) -> list[str]:
     """spark-submit arguments for a case at a config."""
     c = {**case["start"], **cfg}
-    args = ["--master", master, "--total-executor-cores", str(EXECUTORS),
-            "--executor-cores", "1", "--driver-memory", str(c.get("driver.memory", "1g")),
+    cores = int(case.get("cores", 1))
+    args = ["--master", master, "--total-executor-cores", str(EXECUTORS * cores),
+            "--executor-cores", str(cores), "--driver-memory", str(c.get("driver.memory", "1g")),
             "--executor-memory", str(c.get("executor.memory", "1g"))]
     confs = dict(BASE_CONF)
     confs["spark.eventLog.dir"] = f"file://{events_dir(lane_of(master))}"
@@ -90,13 +91,22 @@ def build_args(case: dict, cfg: dict, master: str) -> list[str]:
 def cost(cfg: dict, case: dict, seconds: float) -> dict:
     """Core-hours and GB-hours for one attempt, from what was asked for (not measured)."""
     c = {**case["start"], **cfg}
-    cores = EXECUTORS * 1 + 1
+    cores = EXECUTORS * int(case.get("cores", 1)) + 1
     gb = (EXECUTORS * mib(c.get("executor.memory", "1g")) + mib(c.get("driver.memory", "1g"))) / 1024
     return {"core_h": cores * seconds / 3600, "gb_h": gb * seconds / 3600}
 
 
+def _fresh_disk(case: dict) -> None:
+    """A case that runs on the small volume (config_validation/disk.py) starts each attempt
+    with it empty."""
+    if case.get("small_disk"):
+        from config_validation import disk
+        disk.clear()
+
+
 def run_raw(case: dict, cfg: dict, tag: str, master: str, timeout: int = 400) -> dict:
     """One spark-submit with no remediator. Returns rc, seconds and the log's path."""
+    _fresh_disk(case)
     args = build_args(case, cfg, master)
     logdir = DATA / "runs" / "raw"
     logdir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +182,7 @@ def run_loop(case: dict, master: str, tag: str, rules_file=None, max_tries: int 
         run = core.RunIdentity(case["id"], "cv-run", n, scheduler="cv", workflow_id="cv",
                                task_id=case["id"])
         lines: list[str] = []
+        _fresh_disk(case)
         res = spark_submit.submit(case["id"], base, run=run, emit=lines.append, echo=False,
                                   env=env(), history_url=history_url(lane_of(master)) if history else None, spark_submit="spark-submit")
         (log_dir / f"attempt{n}.txt").write_text("\n".join(lines))
@@ -183,9 +194,10 @@ def run_loop(case: dict, master: str, tag: str, rules_file=None, max_tries: int 
         _write_task_log(lines, run, True, log_dir)
         decision = core.judge(run, log=lambda m: None, jev_client=None, llm_client=None)
         core.stop_unit(run, log=lambda m: None)
+        last = core.ledger.decisions[-1] if core.ledger.decisions else {}
         rec.update(error_code=decision.error_code, action=decision.action,
                    applied=decision.applied, reason=decision.reason[:300],
-                   retry=decision.retry)
+                   retry=decision.retry, mode=last.get("failure_mode"))
         attempts.append(rec)
         if not decision.retry:
             break

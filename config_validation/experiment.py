@@ -22,6 +22,8 @@ import time
 from config_validation import cases as cs, cluster, harness as h
 
 MAXCFG = {cs.EM: "5g", cs.DM: "6g", cs.SP: "800", cs.RS: "0"}
+# what "the largest config" means for a knob only some cases have (used where the case lists it)
+MAXCFG_EXTRA = {cs.NT: "600s", cs.CM: "500", cs.CA: "60s"}
 KNOB_OF = {  # rule target_path -> case knob key
     "executor.memory": cs.EM, "driver.memory": cs.DM, "conf.spark.sql.shuffle.partitions": cs.SP,
     "conf.spark.sql.autoBroadcastJoinThreshold": cs.BT, "conf.spark.driver.maxResultSize": cs.RS,
@@ -68,7 +70,8 @@ def run_baseline(arm: str, case: dict, master: str, tag: str, orc: dict | None) 
         dbl = {k: f"{int(h.mib(case['start'][k]) * 2)}m" for k in MEMORY_KNOBS if k in case["start"]}
         steps = [({}, 1), (dbl, 1)]
     elif arm == "maxcfg":
-        steps = [({}, 1), (MAXCFG, 1)]
+        steps = [({}, 1), ({**MAXCFG, **{k: v for k, v in MAXCFG_EXTRA.items()
+                                         if k in case["knobs"]}}, 1)]
     elif arm == "oracle":
         if not orc:
             return {"skipped": "no oracle"}
@@ -102,7 +105,7 @@ def run_baseline(arm: str, case: dict, master: str, tag: str, orc: dict | None) 
 
 def run_case(case: dict, arms: list[str], lane: int, name: str, rules, max_tries: int,
              rep: int) -> list[dict]:
-    master = cluster.url(lane)
+    master = cluster.url(case.get("lane", lane))        # some cases need a lane of their own
     orc = oracle_of(case["id"])
     out = []
     for arm in arms:
@@ -112,8 +115,8 @@ def run_case(case: dict, arms: list[str], lane: int, name: str, rules, max_tries
             r = h.run_loop(case, master, tag, rules_file=rules, max_tries=max_tries)
             rec = {k: r[k] for k in ("ok", "attempts", "final_cfg", "seconds", "core_h", "gb_h",
                                      "stopped")}
-            rec["trace"] = [{k: a.get(k) for k in ("attempt", "rc", "error_code", "action",
-                                                   "applied", "seconds")} for a in r["records"]]
+            rec["trace"] = [{k: a.get(k) for k in ("attempt", "rc", "error_code", "mode",
+                                                   "action", "applied", "seconds")} for a in r["records"]]
         else:
             rec = run_baseline(arm, case, master, tag, orc)
         rec.update(case=case["id"], family=case["family"], split=case["split"], arm=arm,

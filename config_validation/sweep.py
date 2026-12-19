@@ -6,7 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 from config_validation import cluster, harness as h
 
-LANES = (0, 1)
+import os
+
+LANES = tuple(int(x) for x in os.environ.get("CV_LANES", "0,1").split(","))   # cases that share a path or a store need one lane
 
 
 def run_many(jobs: list[tuple[dict, dict, str]], lanes=LANES) -> list[dict]:

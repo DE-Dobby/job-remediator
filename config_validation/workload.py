@@ -23,6 +23,16 @@ PARAMS = {
     "udf_hold": dict(rows=200_000, hold_mb=200, payload=64, scan=4, mode="pandas"),
     "bcast": dict(rows=500_000, payload=512, path="/tmp/cv_bcast", probe=1_000_000_000, hint=0),
     "collect": dict(rows=1_000_000, payload=64, scan=8),
+    # chaos: a job of sleeping tasks and a fault injected into one executor of its own
+    # application: SIGSTOP for `hold` seconds (a long GC pause, a network stall) or SIGKILL,
+    # `at` seconds after stage number `stage` starts (0: the map side, 1: the reduce side)
+    "chaos": dict(tasks=8, task_s=12, mode="pause", at=4, hold=40, stage=0, once=""),
+    # readfiles: many small S3 objects read with a bounded connection pool (S3A over an
+    # endpoint that answers slowly)
+    "readfiles": dict(path="s3a://cvdata/small", parts=64),
+    # spill: a big shuffle onto a small local disk
+    "writefiles": dict(path="s3a://cvdata/out", rows=200_000, payload=512, scan=2),
+    "spill": dict(rows=4_000_000, payload=256, keys=1_000_000, scan=16),
 }
 
 
@@ -91,7 +101,91 @@ def collect(spark, rows, payload, scan):
     print(f"JOB collected={n}", flush=True)
 
 
-KINDS = {"group_list": group_list, "udf_hold": udf_hold, "bcast": bcast, "collect": collect}
+def _executor_pids(port: str) -> list[int]:
+    """Pids of the executors of the application whose driver listens on `port`."""
+    import subprocess
+    out = subprocess.run(["pgrep", "-f", rf"CoarseGrainedExecutorBackend.*CoarseGrainedScheduler@[^ ]*:{port}( |$)"],
+                         capture_output=True, text=True).stdout.split()
+    return [int(x) for x in out]
+
+
+def _inject(sc, mode, at, hold, stage, once):
+    """Wait for stage number `stage` (counting the stages seen), then act on one executor."""
+    import os, signal, time, pathlib
+    port = sc.getConf().get("spark.driver.port")
+    seen: list[int] = []
+    tracker = sc.statusTracker()
+    while len(seen) <= stage:
+        for sid in tracker.getActiveStageIds():
+            if sid not in seen:
+                seen.append(sid)
+        time.sleep(0.2)
+    time.sleep(at)
+    if once and pathlib.Path(once).exists():
+        return
+    pids = _executor_pids(port)
+    if not pids:
+        print("CHAOS no executor found", flush=True)
+        return
+    if once:
+        pathlib.Path(once).write_text(str(pids[0]))
+    print(f"CHAOS {mode} pid {pids[0]} for {hold}s", flush=True)
+    if mode == "kill":
+        os.kill(pids[0], signal.SIGKILL)
+    else:
+        os.kill(pids[0], signal.SIGSTOP)
+        time.sleep(hold)
+        os.kill(pids[0], signal.SIGCONT)
+        print("CHAOS resumed", flush=True)
+
+
+def chaos(spark, tasks, task_s, mode, at, hold, stage, once):
+    """Two stages of sleeping tasks (a shuffle between them); a fault is injected into one
+    executor while stage `stage` runs. With the fault the job fails the way a lost executor
+    or a failed shuffle fetch does (the case sets spark.task.maxFailures=1)."""
+    import threading
+    from pyspark.sql import functions as F
+    if mode != "none":
+        threading.Thread(target=_inject, args=(spark.sparkContext, mode, at, hold, stage, once),
+                         daemon=True).start()
+    per = max(1, int(task_s * 1000 / 100))                       # rows per task, 100 ms each
+    nap = F.expr("reflect('java.lang.Thread', 'sleep', 100L)")
+    df = (spark.range(0, tasks * per, 1, tasks)
+          .select((F.col("id") % 64 + F.coalesce(F.length(nap), F.lit(0))).alias("k"),
+                  _payload(F, 1024).alias("p")))
+    out = (df.groupBy("k").agg(F.count("*").alias("c"), F.collect_list("p").alias("ps"))
+           .select("k", "c", (F.size("ps") + F.coalesce(F.length(F.expr(
+               "reflect('java.lang.Thread', 'sleep', 1000L)")), F.lit(0))).alias("m")))
+    out.write.format("noop").mode("overwrite").save()
+
+
+def readfiles(spark, path, parts):
+    """Read `parts` small objects in parallel through S3A; every read holds a pooled
+    connection. The case's endpoint adds latency, the pool is `fs.s3a.connection.maximum`."""
+    df = spark.read.parquet(path)
+    print("JOB rows", df.count(), flush=True)
+
+
+def writefiles(spark, path, rows, payload, scan):
+    """Write about rows x payload bytes through S3A: a file bigger than the multipart size
+    goes up as parallel part uploads, each of which takes a pooled connection."""
+    from pyspark.sql import functions as F
+    df = spark.range(0, rows, 1, scan).select("id", _payload(F, payload).alias("p"))
+    df.write.mode("overwrite").parquet(path)
+    print("JOB written", flush=True)
+
+
+def spill(spark, rows, payload, keys, scan):
+    from pyspark.sql import functions as F
+    df = spark.range(0, rows, 1, scan).select((F.col("id") % keys).alias("k"),
+                                              _payload(F, payload).alias("p"))
+    # the hash of p needs p after the exchange, so the whole row crosses the shuffle
+    (df.repartition("k").select(F.sha2(F.col("p"), 256).alias("h"))
+     .write.format("noop").mode("overwrite").save())
+
+
+KINDS = {"group_list": group_list, "udf_hold": udf_hold, "bcast": bcast, "collect": collect,
+         "chaos": chaos, "readfiles": readfiles, "writefiles": writefiles, "spill": spill}
 
 
 def main(argv: list[str]) -> int:

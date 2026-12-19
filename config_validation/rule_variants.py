@@ -3,6 +3,10 @@ named changes applied. Each change is one hypothesis from a failure seen on dev 
 docs/config-validation.md lists them with before/after.
 
     python -m config_validation.rule_variants v1 > $DATA/rules/v1.json
+
+v1 - v3 are applied to the seed as it was before the first validation (rules/v0.json in the
+data directory); the seed in the repo already has them (it is `final`). v4* are applied to
+the repo's seed as it is.
 """
 from __future__ import annotations
 
@@ -89,7 +93,54 @@ def v3(d: dict) -> dict:
     return d
 
 
-VARIANTS = {"v0": lambda d: d, "v1": v1, "v2": v2, "v3": v3}
+def _insert_first(rules: list, code: str, rule: dict) -> None:
+    """Put `rule` before every rule of the same error_code (rules are read in list order)."""
+    at = next(i for i, r in enumerate(rules) if r["error_code"] == code)
+    rules.insert(at, rule)
+
+
+def _next_id(rules: list) -> int:
+    return max(r["rule_id"] for r in rules) + 1
+
+
+def v4_result_size(d: dict) -> dict:
+    """driver, `spark.driver.maxResultSize` exceeded (mode max_result_size): raise that limit
+    (doubling, never `0`), and only when it has no step left go on to driver.memory."""
+    rs = d["rules"]
+    drv = _rule(rs, error_code="driver", target_path="driver.memory")
+    _insert_first(rs, "driver", {**drv, "rule_id": _next_id(rs), "condition": "mode:max_result_size",
+                                 "target_path": "conf.spark.driver.maxResultSize",
+                                 "step_default": "1g", "fall_through": True,
+                                 "step_by": {"round": "256m", "factor": 2, "ceiling": "16g",
+                                             "max_factor": 8}})
+    return d
+
+
+def v4_skew(d: dict) -> dict:
+    """skew_partition, a hot key (mode skew_hot_key): the executor heap first, since more
+    partitions cannot split one key; the partition count stays first for every other mode."""
+    rs = d["rules"]
+    mem = _rule(rs, error_code="skew_partition", target_path="executor.memory")
+    _insert_first(rs, "skew_partition", {**mem, "rule_id": _next_id(rs), "condition": "mode:skew_hot_key"})
+    return d
+
+
+def v5(d: dict) -> dict:
+    """v4 and a memory step of 2 instead of 1.5 for the executor and driver heaps: two steps
+    then reach the 4x cap in the three attempts there are (1.5 needs four)."""
+    d = v4(d)
+    for r in d["rules"]:
+        if r["target_path"] in ("executor.memory", "driver.memory") and r.get("step_by"):
+            r["step_by"]["factor"] = 2
+    return d
+
+
+def v4(d: dict) -> dict:
+    return v4_skew(v4_result_size(d))
+
+
+VARIANTS = {"v0": lambda d: d, "v1": v1, "v2": v2, "v3": v3, "v4": lambda d: v4(d), "v5": v5,
+            "v4_result_size": v4_result_size, "v4_skew": v4_skew}
 
 if __name__ == "__main__":
     json.dump(VARIANTS[sys.argv[1]](base()), sys.stdout, indent=1)

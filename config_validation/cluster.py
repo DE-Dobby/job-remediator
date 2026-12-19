@@ -18,6 +18,9 @@ import time
 from config_validation import harness as h
 
 WORKER_CORES, WORKER_MEM = 4, "12g"
+# The lane whose worker keeps its executors' shuffle and spill files on a small volume (a disk
+# image made by `disk.py attach`): the disk-space cases run there
+SMALL_DISK_LANE = 3
 
 
 def _paths(lane: int):
@@ -34,6 +37,10 @@ def _env(lane: int) -> dict:
     e = h.env()
     e.update(SPARK_LOCAL_IP="127.0.0.1", SPARK_WORKER_DIR=str(d / "work"),
              SPARK_LOG_DIR=str(d / "logs"), SPARK_PID_DIR=str(d / "pids"))
+    if lane == SMALL_DISK_LANE:
+        from config_validation import disk
+        disk.clear()
+        e["SPARK_LOCAL_DIRS"] = str(disk.LOCAL)       # the worker makes its executors' dirs here
     return e
 
 
@@ -80,9 +87,9 @@ def stop(lane: int) -> None:
 
 if __name__ == "__main__":
     op, lanes = sys.argv[1], [int(x) for x in sys.argv[2:]] or [0]
-    if op == "stop":
-        subprocess.run(["pkill", "-f", "deploy.history.HistoryServer"])
     for ln in lanes:
+        if op == "stop":              # this lane's History Server only: a run on another lane needs its own
+            subprocess.run(["pkill", "-f", f"history.ui.port={18080 + ln} "])
         if op == "start":
             print(start_history(ln))
         print(start(ln) if op == "start" else stop(ln))

@@ -13,7 +13,10 @@ from config_validation import harness as h
 
 FAMILY = {"H": "heap (few huge groups)", "P": "too few shuffle partitions",
           "S": "hot-key skew", "B": "broadcast too big", "C": "driver collect", "D": "driver heap (hinted broadcast)",
-          "U": "python UDF holds memory (k3d)", "W": "python UDF big batch (k3d)"}
+          "U": "python UDF holds memory (k3d)", "W": "python UDF big batch (k3d)",
+          "R": "result size limit (large driver)", "N": "small driver (512m)",
+          "E": "executor lost (paused)", "K": "S3 connection pool", "G": "local disk full",
+          "L": "executors OOMKilled in a loop (k3d)"}
 ARMS = ["ours", "retry3", "double", "maxcfg", "oracle"]
 
 
