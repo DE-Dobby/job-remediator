@@ -394,4 +394,4 @@ def test_a_task_that_ran_spark_submit_through_the_wrapper_is_judged_as_a_spark_j
     [d] = world["ledger"].decisions
     assert (d["action"], out.action) == ("adjust", RetryAction.RETRY)
     assert [(o["target_path"], o["value"]) for o in world["ledger"].overrides] == [
-        ("driver.memory", "1536m")]
+        ("driver.memory", "2g")]

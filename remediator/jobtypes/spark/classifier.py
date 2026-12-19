@@ -147,6 +147,26 @@ def _timed_out(ev: dict, why: list[str]) -> tuple[str, str]:
                    f"driver is past the tasks and has not finished the write")
         return "hang_stuck_commit", "write_after_tasks"
 
+    # Executors killed by the kernel over and over while the job keeps running: Spark
+    # replaces each one and retries the task (a high task.maxFailures and executor failure
+    # limit keep it from giving up), so the job never fails and never finishes. The cause is
+    # the one of a failed job whose executor was OOMKilled, and so is the lever. Whether the
+    # memory is Python's is known only from the plan, which a running job's History
+    # Server entry may not have yet; with no Python operator in it the type is jvm_overhead.
+    killed = [e for e in ev.get("oom_killed") or []
+              if e.get("reason") == "OOMKilled" or not _evicted(e)]
+    if len(killed) >= KILL_LOOP_PODS:
+        why.append(f"{len(killed)} executor pods OOMKilled (exit 137) and the job is still "
+                   f"running: it replaces them and retries, and is killed again")
+        failed = max((s.get("tasks_failed") or 0 for s in stages), default=0)
+        if failed:
+            why.append(f"{failed} failed task attempt(s) in the active stage")
+        if (ev.get("history") or {}).get("sql_has_python"):
+            why.append("Python operator in the SQL plan")
+            return "python_mem", "container_sigkill"
+        why.append("no Python operator is known in the SQL plan")
+        return "jvm_overhead", "container_sigkill"
+
     # No executor is running, and something is waiting for one.
     if not ex.get("running") and not ex.get("registered") and not busy:
         pending, pods = ex.get("pending") or 0, ex.get("pods") or 0
@@ -249,6 +269,17 @@ def _wide_rows(s: dict) -> bool:
     width = top / max(s.get("read_max_records") or 0, 1)
     width_rest = rest / max(s.get("read_rest_records") or 0, 1)
     return width >= SKEW_RATIO * width_rest
+
+
+UNREAD_BLOCK_HEAP_MB = 512      # a driver heap this small or smaller
+# executor pods killed (137) in a job that is still running, to call it a kill loop
+KILL_LOOP_PODS = 3
+
+
+def _unread_block(log: dict) -> bool:
+    """True when an exception of the log says `unread block data`."""
+    return any("unread block data" in (e.get("message") or "")
+               for e in log.get("exceptions") or [])
 
 
 def _skewed_stage(stages: list[dict], cfg: dict) -> tuple[dict, str, str] | None:
@@ -411,6 +442,19 @@ def classify(ev: dict) -> dict:
         why.append("OutOfMemoryError with no executor exit 52: the driver heap")
         why.append(f"driver memory={cfg.get('driver_memory')}")
         return out("driver", "driver_heap")
+
+    # 5b) `IllegalStateException: unread block data` while the driver reads a task result is
+    #     the driver heap running out inside the result getter thread when the heap is as
+    #     small as this (config_validation: every such case in the small-driver families was
+    #     fixed by more driver heap, none by anything else). On a larger heap, or with
+    #     another message, the same text is as often a serializer or version mismatch that
+    #     memory does not touch, so it stays unknown.
+    if (_unread_block(log) and not exec_jvm_oom
+            and 0 < _mib(cfg.get("driver_memory")) <= UNREAD_BLOCK_HEAP_MB):
+        why.append("driver log: unread block data while reading a task result")
+        why.append(f"driver memory={cfg.get('driver_memory')} (at most "
+                   f"{UNREAD_BLOCK_HEAP_MB}m: read as the heap running out)")
+        return out("driver", "result_unread_block")
 
     # 6) Executor JVM OOM (52). Exit 52 covers every OutOfMemoryError
     #   , so heap and off-heap are told apart by content.

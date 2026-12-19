@@ -13,7 +13,7 @@ def test_the_three_samples_end_in_an_adjustment_a_delay_and_a_block():
     ruleset, cases = demo.load()
     got = [demo.judge(c, ruleset) for c in cases]
     assert [(r["sug"]["action"], r["decision"]) for r in got] == [
-        ("adjust", "adjust driver.memory 1g -> 1536m, then re-run"),
+        ("adjust", "adjust driver.memory 1g -> 2g, then re-run"),
         ("retry_after", "re-run as-is after 120s"),
         ("retry_after", "escalate (no re-run)")]
     assert "declared rerun_safe=no" in got[2]["reason"]

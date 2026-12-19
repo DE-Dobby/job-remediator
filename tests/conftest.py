@@ -33,7 +33,7 @@ import pytest
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 JOBS = ("udf_oom_killed", "udf_pyspark_memory", "jdbc_single_partition",
-        "skew_agg", "ansi_error", "driver_broadcast")
+        "skew_agg", "partitions_8", "ansi_error", "driver_broadcast")
 # fixture -> (error_code, failure_mode, the rule's action)
 NAMED = {
     "commit_conflict": ("commit_conflict", "commit_failed", "retry_after"),

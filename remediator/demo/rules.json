@@ -65,7 +65,7 @@
       "jitter_s": null,
       "step_by": {
         "round": "256m",
-        "factor": 1.5,
+        "factor": 2,
         "ceiling": "64g",
         "max_factor": 4
       },
@@ -198,6 +198,27 @@
       "fall_through": false
     },
     {
+      "rule_id": 59,
+      "error_code": "skew_partition",
+      "condition": "mode:skew_hot_key",
+      "target_path": "executor.memory",
+      "direction": "up",
+      "steps": null,
+      "step_default": null,
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": {
+        "round": "256m",
+        "factor": 2,
+        "ceiling": "64g",
+        "max_factor": 4
+      },
+      "fall_through": false
+    },
+    {
       "rule_id": 9,
       "error_code": "skew_partition",
       "condition": "not_moved:conf.spark.sql.shuffle.partitions",
@@ -233,7 +254,7 @@
       "jitter_s": null,
       "step_by": {
         "round": "256m",
-        "factor": 1.5,
+        "factor": 2,
         "ceiling": "64g",
         "max_factor": 4
       },
@@ -283,6 +304,27 @@
       "fall_through": false
     },
     {
+      "rule_id": 58,
+      "error_code": "driver",
+      "condition": "mode:max_result_size",
+      "target_path": "conf.spark.driver.maxResultSize",
+      "direction": "up",
+      "steps": null,
+      "step_default": "1g",
+      "action": "adjust",
+      "delay_s": null,
+      "max_retries": null,
+      "allowed_delays": null,
+      "jitter_s": null,
+      "step_by": {
+        "round": "256m",
+        "factor": 2,
+        "ceiling": "16g",
+        "max_factor": 8
+      },
+      "fall_through": true
+    },
+    {
       "rule_id": 11,
       "error_code": "driver",
       "condition": "mode:broadcast_build&conf_set:spark.sql.autoBroadcastJoinThreshold",
@@ -317,7 +359,7 @@
       "jitter_s": null,
       "step_by": {
         "round": "256m",
-        "factor": 1.5,
+        "factor": 2,
         "ceiling": "64g",
         "max_factor": 4
       },

@@ -80,13 +80,13 @@ def db(monkeypatch, evidence):
 
 
 def test_adjust_then_success(db):
-    submitted, d = db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    submitted, d = db["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
     assert submitted == [{}, {PARTITIONS: "200"}] and d is None
     assert db["q"]("""SELECT a.try_number, a.state, a.settings, a.decision_id, a.unit_name,
                              a.core_hours IS NOT NULL
                       FROM attempt a ORDER BY a.try_number""") == [
-        (1, "FAILED", {}, None, "skew_agg-monday-t1", True),
-        (2, "COMPLETED", {PARTITIONS: "200"}, 1, "skew_agg-monday-t2", True)]
+        (1, "FAILED", {}, None, "partitions_8-monday-t1", True),
+        (2, "COMPLETED", {PARTITIONS: "200"}, 1, "partitions_8-monday-t2", True)]
     assert db["q"]("""SELECT d.action, d.decided_by, d.mode, d.error_code, d.classifier_ver,
                              o.status, o.env, c.kind, c.to_value, c.eligible
                       FROM decision d JOIN outcome o USING (decision_id)
@@ -94,15 +94,15 @@ def test_adjust_then_success(db):
         ("adjust", "rule", "shadow", "skew_partition", "test", "succeeded", "reproduction",
          "adjust", "200", True)]
     assert db["q"]("SELECT decision, attempt_id IS NOT NULL FROM failures") == [("adjust", True)]
-    submitted, _ = db["play"]("skew_agg", "tuesday", {1: None})
+    submitted, _ = db["play"]("partitions_8", "tuesday", {1: None})
     assert submitted == [{PARTITIONS: "200"}]                    # verified by monday's run
 
 
 def test_observe_records_the_decision_and_writes_no_override(db, monkeypatch, evidence):
     """Record only: the same failure judge() answers with an override leaves none."""
-    jt = FixtureJobType(evidence, {1: "skew_agg"})
+    jt = FixtureJobType(evidence, {1: "partitions_8"})
     monkeypatch.setattr(jobtypes, "get", lambda name: jt)
-    run = RunIdentity("skew_agg", "watched", 1, scheduler="test")
+    run = RunIdentity("partitions_8", "watched", 1, scheduler="test")
     jt.submit(run, {})
     assert core.observe(run, log=db["log"].append) is None
     assert core.observe(run, log=db["log"].append) is None          # again: nothing new
@@ -137,11 +137,11 @@ def test_a_failure_recurring_across_runs_is_escalated_and_alerts_once(db, monkey
 
 
 def test_judging_twice_changes_nothing(db):
-    _, first = db["play"]("skew_agg", "r1", {1: "skew_agg"})
+    _, first = db["play"]("partitions_8", "r1", {1: "partitions_8"})
     counts = "SELECT (SELECT count(*) FROM failures), (SELECT count(*) FROM decision), " \
              "(SELECT count(*) FROM job_overrides), (SELECT count(*) FROM candidate)"
     before = db["q"](counts)
-    again = core.judge(RunIdentity("skew_agg", "r1", 1, scheduler="test"), log=lambda m: None)
+    again = core.judge(RunIdentity("partitions_8", "r1", 1, scheduler="test"), log=lambda m: None)
     assert again == first and db["q"](counts) == before == [(1, 1, 1, 1)]
     assert db["q"]("SELECT status FROM outcome") == [("pending",)]
 
@@ -203,7 +203,7 @@ def test_a_job_declared_unsafe_is_not_rerun_unless_nothing_was_written(db):
     submitted, refused = db["play"]("appender", "r1", {1: "network_connection_refused", 2: None})
     assert (refused.action, len(submitted)) == ("escalate", 1)
     assert refused.reason.startswith("re-run refused: an output of this job is declared rerun_safe=no")
-    _, adjust = db["play"]("appender", "r2", {1: "skew_agg"})
+    _, adjust = db["play"]("appender", "r2", {1: "partitions_8"})
     assert adjust.action == "escalate"
     _, allowed = db["play"]("appender", "r3", {1: "quota_exceeded"})   # never submitted
     assert allowed.action == "retry_after" and "nothing was written" in allowed.reason
@@ -375,33 +375,33 @@ def test_a_kept_override_is_stepped_back_after_enough_runs_and_removed_at_the_or
     # This is about stepping a kept value back, so the partition rule is the plain one that
     # keeps doubling (the shipped rule moves to the executor heap after one try).
     db["q"]("UPDATE remediation_rules SET condition = NULL "
-            "WHERE error_code = 'skew_partition' AND priority = 1 RETURNING 1")
-    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: "skew_agg", 3: None})
+            "WHERE error_code = 'skew_partition' AND priority = 2 RETURNING 1")
+    db["play"]("partitions_8", "monday", {1: "partitions_8", 2: "partitions_8", 3: None})
     assert _kept(db) == [(PARTITIONS, "400", "8", 0, False, True)]
     assert db["q"]("SELECT original_value FROM decision ORDER BY decision_id") == [("8",), ("8",)]
     for n in range(5):
-        assert db["play"]("skew_agg", f"ok{n}", {1: None})[0] == [{PARTITIONS: "400"}]
+        assert db["play"]("partitions_8", f"ok{n}", {1: None})[0] == [{PARTITIONS: "400"}]
     assert _kept(db) == [(PARTITIONS, "400", "8", 5, False, True)]
     # The sixth run tries 200 and completes: 200 is the kept value now.
-    assert db["play"]("skew_agg", "probe1", {1: None})[0] == [{PARTITIONS: "200"}]
+    assert db["play"]("partitions_8", "probe1", {1: None})[0] == [{PARTITIONS: "200"}]
     assert _kept(db) == [(PARTITIONS, "200", "8", 0, False, True)]
     assert db["q"]("SELECT settings FROM attempt ORDER BY attempt_id DESC LIMIT 1") == [
         ({PARTITIONS: "200"},)]
     for n in range(5):
-        db["play"]("skew_agg", f"ok2{n}", {1: None})
+        db["play"]("partitions_8", f"ok2{n}", {1: None})
     # Then the job's own 8: no setting is submitted, and the override goes.
-    assert db["play"]("skew_agg", "probe2", {1: None})[0] == [{}]
+    assert db["play"]("partitions_8", "probe2", {1: None})[0] == [{}]
     assert _kept(db) == []
     assert _stepdowns(db) == [("400", "200", "8", "successes", "succeeded", False),
                               ("200", "8", "8", "successes", "succeeded", False)]
-    assert db["play"]("skew_agg", "after", {1: None})[0] == [{}]
+    assert db["play"]("partitions_8", "after", {1: None})[0] == [{}]
 
 
 def test_a_step_back_that_fails_goes_back_up_is_held_and_tried_again_when_expired(db):
-    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    db["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
     for n in range(5):
-        db["play"]("skew_agg", f"ok{n}", {1: None})
-    submitted, d = db["play"]("skew_agg", "probe", {1: "skew_agg", 2: None})
+        db["play"]("partitions_8", f"ok{n}", {1: None})
+    submitted, d = db["play"]("partitions_8", "probe", {1: "partitions_8", 2: None})
     assert submitted == [{}, {PARTITIONS: "200"}] and d is None
     assert _stepdowns(db) == [("200", "8", "8", "successes", "failed_same", True)]
     assert _kept(db) == [(PARTITIONS, "200", "8", 1, True, True)]
@@ -414,34 +414,34 @@ def test_a_step_back_that_fails_goes_back_up_is_held_and_tried_again_when_expire
                    f"the kept 200", "8", "succeeded", "8", "200")]
     assert db["q"]("SELECT count(*) FROM job_overrides") == [(1,)]
     # Judging the failed step-down again returns the same decision and changes nothing.
-    again = core.judge(RunIdentity("skew_agg", "probe", 1, scheduler="test"),
+    again = core.judge(RunIdentity("partitions_8", "probe", 1, scheduler="test"),
                        log=db["log"].append, jev_client=None)
     assert again.applied == {PARTITIONS: "200"} and len(_stepdowns(db)) == 1
     for n in range(6):                                           # held: not tried again
-        assert db["play"]("skew_agg", f"held{n}", {1: None})[0] == [{PARTITIONS: "200"}]
+        assert db["play"]("partitions_8", f"held{n}", {1: None})[0] == [{PARTITIONS: "200"}]
     db["q"]("UPDATE job_overrides SET expires_at = now() - interval '1 second' RETURNING 1")
-    assert db["play"]("skew_agg", "expired", {1: None})[0] == [{}]
+    assert db["play"]("partitions_8", "expired", {1: None})[0] == [{}]
     assert _stepdowns(db)[-1] == ("200", "8", "8", "expired", "succeeded", False)
     assert _kept(db) == []
 
 
 def test_a_job_declared_unsafe_keeps_its_override_past_the_expiry(db):
-    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
-    run = RunIdentity("skew_agg", "monday", 1, scheduler="test")
+    db["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
+    run = RunIdentity("partitions_8", "monday", 1, scheduler="test")
     ledger.sync_outputs(db["conn"], [{
         "scheduler": run.scheduler, "workflow_id": run.workflow_id, "task_id": run.job,
         "outputs": [{"kind": "iceberg_table", "identifier": "lake.t", "rerun_safe": "no"}]}])
     db["q"]("UPDATE job_overrides SET expires_at = now() - interval '1 second', successes = 9 "
             "RETURNING 1")
-    assert db["play"]("skew_agg", "later", {1: None})[0] == [{PARTITIONS: "200"}]
+    assert db["play"]("partitions_8", "later", {1: None})[0] == [{PARTITIONS: "200"}]
     assert _stepdowns(db) == []
 
 
 def test_an_attempt_that_was_never_judged_closes_its_step_down_as_unobserved(db, monkeypatch,
                                                                               evidence):
-    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    db["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
     db["q"]("UPDATE job_overrides SET successes = 5 RETURNING 1")
-    run = RunIdentity("skew_agg", "probe", 1, scheduler="test")
+    run = RunIdentity("partitions_8", "probe", 1, scheduler="test")
     assert core.overrides_for(run, log=db["log"].append) == {}
     assert core.overrides_for(run, log=db["log"].append) == {}
     assert core.overrides_for(dataclasses.replace(run, attempt=2), log=db["log"].append) == {
@@ -452,9 +452,9 @@ def test_an_attempt_that_was_never_judged_closes_its_step_down_as_unobserved(db,
 
 def test_the_overrides_command_lists_and_clears(db, capsys):
     from remediator import cli
-    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None}, workflow_id="dag_a")
-    db["play"]("skew_agg", "monday", {1: "driver_broadcast", 2: None}, workflow_id="dag_b")
-    db["play"]("skew_agg", "tuesday", {1: None}, workflow_id="dag_a")
+    db["play"]("partitions_8", "monday", {1: "partitions_8", 2: None}, workflow_id="dag_a")
+    db["play"]("partitions_8", "monday", {1: "driver_broadcast", 2: None}, workflow_id="dag_b")
+    db["play"]("partitions_8", "tuesday", {1: None}, workflow_id="dag_a")
     capsys.readouterr()
     assert cli.main(["overrides", "list"]) == 0
     out = capsys.readouterr().out.splitlines()
@@ -462,38 +462,38 @@ def test_the_overrides_command_lists_and_clears(db, capsys):
                               "expires", "note"]
     today = db["q"]("SELECT to_char(now(), 'YYYY-MM-DD'), "
                     "to_char(now() + interval '30 days', 'YYYY-MM-DD')")[0]
-    assert out[1].split() == ["test/dag_a/skew_agg", PARTITIONS, "8", "200", today[0], "1",
+    assert out[1].split() == ["test/dag_a/partitions_8", PARTITIONS, "8", "200", today[0], "1",
                               today[1]]
-    assert out[2].split() == ["test/dag_b/skew_agg", "driver.memory", "1g", "1536m", today[0],
+    assert out[2].split() == ["test/dag_b/partitions_8", "driver.memory", "1g", "2g", today[0],
                               "0", today[1]]
     assert out[3] == "2 kept override(s)"
-    assert cli.main(["overrides", "list", "--job", "skew_agg", "--workflow", "dag_b",
+    assert cli.main(["overrides", "list", "--job", "partitions_8", "--workflow", "dag_b",
                      "--json"]) == 0
     [row] = json.loads(capsys.readouterr().out)
     assert (row["workflow_id"], row["target_path"], row["original_value"], row["value"],
-            row["held"], row["expired"]) == ("dag_b", "driver.memory", "1g", "1536m", False, False)
+            row["held"], row["expired"]) == ("dag_b", "driver.memory", "1g", "2g", False, False)
     # The name alone means two jobs: clear refuses to guess.
     with pytest.raises(SystemExit) as exc:
-        cli.main(["overrides", "clear", "skew_agg"])
-    assert "names 2 jobs (test/dag_a/skew_agg, test/dag_b/skew_agg)" in str(exc.value)
+        cli.main(["overrides", "clear", "partitions_8"])
+    assert "names 2 jobs (test/dag_a/partitions_8, test/dag_b/partitions_8)" in str(exc.value)
     with pytest.raises(SystemExit):
         cli.main(["overrides", "clear", "no_such_job"])
-    assert cli.main(["overrides", "clear", "skew_agg", "--workflow", "dag_a",
+    assert cli.main(["overrides", "clear", "partitions_8", "--workflow", "dag_a",
                      "--setting", "executor.memory"]) == 0           # not a kept setting
-    assert cli.main(["overrides", "clear", "skew_agg", "--workflow", "dag_a"]) == 0
+    assert cli.main(["overrides", "clear", "partitions_8", "--workflow", "dag_a"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out == ["0 kept override(s) deleted for skew_agg (executor.memory)",
-                   "1 kept override(s) deleted for skew_agg (every setting)"]
-    assert db["play"]("skew_agg", "wednesday", {1: None}, workflow_id="dag_a")[0] == [{}]
-    assert db["play"]("skew_agg", "wednesday", {1: None}, workflow_id="dag_b")[0] == [
-        {"driver.memory": "1536m"}]
+    assert out == ["0 kept override(s) deleted for partitions_8 (executor.memory)",
+                   "1 kept override(s) deleted for partitions_8 (every setting)"]
+    assert db["play"]("partitions_8", "wednesday", {1: None}, workflow_id="dag_a")[0] == [{}]
+    assert db["play"]("partitions_8", "wednesday", {1: None}, workflow_id="dag_b")[0] == [
+        {"driver.memory": "2g"}]
 
 
 def test_cleanup_reads_from_the_ledger_which_units_are_done_with(db, monkeypatch, evidence):
     """One run: attempt 1 failed and was judged, attempt 2 completed. Their units may go;
     a unit whose failure is only stored (the CLI, no decision), one the ledger has never
     seen and one in another cluster may not."""
-    db["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    db["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
     rows = db["q"]("SELECT unit_cluster, unit_namespace, unit_uid, unit_name, state FROM attempt "
                    "ORDER BY try_number")
     cluster, namespace = rows[0][0], rows[0][1]
@@ -547,3 +547,18 @@ def test_the_model_in_shadow_stores_its_features_through_the_real_ledger(db, mon
                      FROM judgment""") == [
         ("model", "no_model", None, "1", "commit_conflict", "retry_after")]
     assert db["q"]("SELECT count(*) FROM judgment WHERE features::text ~ 'orders'") == [(0,)]
+
+
+def test_reclassify_replays_a_decision_with_the_settings_its_run_had_already_changed(db, capsys):
+    """The second failure of a run was judged knowing the first one moved the partition
+    count (so the executor heap came next). `make reclassify` has to give the rules the same
+    overrides, or it reports a difference that is not one."""
+    from remediator import cli
+    submitted, decision = db["play"]("partitions_8", "monday",
+                                     {1: "partitions_8", 2: "partitions_8", 3: None})
+    assert [list(s) for s in submitted] == [[], [PARTITIONS], [PARTITIONS, "executor.memory"]]
+    rows = db["q"]("SELECT suggest_path FROM failures ORDER BY failure_id")
+    assert [r[0] for r in rows] == [PARTITIONS, "executor.memory"]
+    capsys.readouterr()
+    assert cli.main(["reclassify"]) == 0
+    assert "0 of 2 changed" in capsys.readouterr().out

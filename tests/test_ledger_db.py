@@ -75,12 +75,12 @@ def db_now(conn):
     return q(conn, "SELECT clock_timestamp()")[0][0]
 
 
-def run_of(job="skew_agg", key="r1", attempt=1, dag=None, **kw):
+def run_of(job="partitions_8", key="r1", attempt=1, dag=None, **kw):
     return RunIdentity(job, key, attempt, scheduler="airflow:test",
                        workflow_id=dag or f"dag_{job}", task_id="run", **kw)
 
 
-def fail(conn, evidence, run, fixture="skew_agg", minutes=0.0, uid=None):
+def fail(conn, evidence, run, fixture="partitions_8", minutes=0.0, uid=None):
     """Store one failed attempt of `run` as the collector would have seen it.
 
     Returns:
@@ -135,7 +135,7 @@ def test_migrations_keep_old_rows_and_can_run_twice(base):
     _run(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
     assert q(base, "SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') "
                    "FROM error_types") == [(48 + 1, 40 + 1)]
-    assert q(base, "SELECT count(*) FROM remediation_rules") == [(57 + 1,)]
+    assert q(base, "SELECT count(*) FROM remediation_rules") == [(59 + 1,)]
     assert q(base, "SELECT action FROM remediation_rules WHERE error_code = 'old'") == [("adjust",)]
     # Old rows are still there. The failure's name stands in for the uid it never had.
     assert q(base, "SELECT unit_uid, attempt_id, decision FROM failures") == [
@@ -202,7 +202,8 @@ OLD_SEED = {   # (error_code, priority) -> the fixed steps the seed had before m
     ("driver", 0): '["512m","768m","1g","1536m"]',
     ("python_mem", 1): '["256m","512m","1g"]',
     ("jvm_overhead", 1): '["384m","1g","2g"]',
-    ("skew_partition", 1): '["200","400","800"]',
+    # skew_partition's partition rule was priority 1; it is 2 since migration 20 (the fresh
+    # seed this test starts from has it there), so it is not reverted here
     ("disk_space", 1): '["200","400","800"]',
 }
 
@@ -232,7 +233,7 @@ def test_migration_10_converts_the_seeded_steps_and_leaves_changed_rules(conn):
 
 
 def test_the_original_value_is_kept_with_the_decision_and_the_override(conn, evidence):
-    """skew_agg runs with 8 partitions: 200, then 400 in the same run, are both steps from
+    """partitions_8 runs with 8 partitions: 200, then 400 in the same run, are both steps from
     an original of 8, and the run after next still knows it."""
     fid, ids, cls, sug = fail(conn, evidence, run_of())
     assert (sug["suggest_from"], sug["suggest_to"], sug["original"]) == ("8", "200", "8")
@@ -240,7 +241,7 @@ def test_the_original_value_is_kept_with_the_decision_and_the_override(conn, evi
     [o] = ledger.read_overrides(conn, ids)
     assert (o["value"], o["original_value"]) == ("200", "8")
     # The next attempt failed with 200: its step is taken with the original in hand.
-    ev = evidence("skew_agg")
+    ev = evidence("partitions_8")
     ev["config"]["conf"]["spark.sql.shuffle.partitions"] = "200"
     again = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
                           SPARK.current_value, None, {PARTITIONS: o["original_value"]})
@@ -330,9 +331,9 @@ def test_signals_are_stored_under_fixed_keys(conn, evidence):
 
 
 def test_a_failure_stored_from_outside_is_adopted_by_its_attempt(conn, evidence):
-    ev = evidence("skew_agg")
-    ev.update(app_name="skew_agg-r1-t1", unit={"cluster": "c1", "namespace": "spark",
-                                               "uid": "uid-skew_agg-r1-t1"})
+    ev = evidence("partitions_8")
+    ev.update(app_name="partitions_8-r1-t1", unit={"cluster": "c1", "namespace": "spark",
+                                               "uid": "uid-partitions_8-r1-t1"})
     cls = SPARK.classify(ev)
     outside = ledger.store_failure(conn, ev, cls, {"action": "adjust"}, None, None)
     assert q(conn, "SELECT attempt_id, job_id FROM failures") == [(None, None)]
@@ -429,7 +430,7 @@ def test_the_next_attempt_carries_the_decision_and_its_real_settings(conn, evide
     assert q(conn, """SELECT try_number, state, decision_id, settings, unit_uid, unit_name,
                              submitted_at IS NOT NULL, duration_s
                       FROM attempt ORDER BY try_number""") == [
-        (1, "FAILED", None, {}, "uid-skew_agg-r1-t1", "skew_agg-r1-t1", True, 147.0),
+        (1, "FAILED", None, {}, "uid-partitions_8-r1-t1", "partitions_8-r1-t1", True, 147.0),
         (2, "COMPLETED", d["decision_id"], {PARTITIONS: "200"}, "uid-2", "skew-agg-t2", True, 60.0)]
     assert outcome(conn, d["decision_id"]) == "succeeded"
     # A third attempt does not execute a decision that already has its attempt.

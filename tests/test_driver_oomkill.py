@@ -57,7 +57,7 @@ def test_the_lever_is_the_drivers_overhead(healthy, ruleset):
     # The other driver modes keep their lever.
     sug = rules.choose("driver", *ruleset("driver"), ev["config"], "broadcast_build",
                        classifier.current_value, classifier.default_value)
-    assert (sug["suggest_path"], sug["suggest_to"]) == ("driver.memory", "1536m")
+    assert (sug["suggest_path"], sug["suggest_to"]) == ("driver.memory", "2g")
 
 
 @pytest.mark.parametrize("app_type,memory,conf,overhead", [

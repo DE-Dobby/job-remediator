@@ -206,10 +206,10 @@ def test_queued_judged_and_re_run_against_the_ledger(db, evidence, monkeypatch):
     from remediator import jobtypes
     from tests.conftest import FixtureJobType
 
-    jt = FixtureJobType(evidence, {1: "skew_agg", 2: None})
+    jt = FixtureJobType(evidence, {1: "partitions_8", 2: None})
     monkeypatch.setattr(jobtypes, "get", lambda name: jt)
-    run = core.RunIdentity("skew_agg", "monday", 1, scheduler="airflow:test",
-                           workflow_id="spark_skew_agg", task_id="run")
+    run = core.RunIdentity("partitions_8", "monday", 1, scheduler="airflow:test",
+                           workflow_id="spark_partitions_8", task_id="run")
     jt.submit(run, core.overrides_for(run, log=lambda m: None))
     core.record_attempt(run, {}, False, log=lambda m: None)
 
@@ -222,8 +222,8 @@ def test_queued_judged_and_re_run_against_the_ledger(db, evidence, monkeypatch):
     assert reruns == [run]
     assert sidejudge.run_once(log=lambda m: None) == []        # nothing left
     # the next try, started by the clear, reads the override as any try does
-    nxt = core.RunIdentity("skew_agg", "monday", 2, scheduler="airflow:test",
-                           workflow_id="spark_skew_agg", task_id="run")
+    nxt = core.RunIdentity("partitions_8", "monday", 2, scheduler="airflow:test",
+                           workflow_id="spark_partitions_8", task_id="run")
     assert core.overrides_for(nxt, log=lambda m: None) == {PARTITIONS: "200"}
     [(state, decision_id)] = db["q"]("SELECT state, decision_id FROM judge_queue")
     assert state == "done" and decision_id

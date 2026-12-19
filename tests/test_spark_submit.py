@@ -342,8 +342,8 @@ def test_an_adjusted_setting_is_applied_to_the_next_attempt(loop, stub):
     assert (d.suggest_path if hasattr(d, "suggest_path") else None) in (None, "driver.memory")
     res, d = loop(2, output="done\n", rc=0)
     args = stub["call"]()["args"]
-    assert args[args.index("--driver-memory") + 1] == "1536m"
-    assert res.settings == {"driver.memory": "1536m"}
+    assert args[args.index("--driver-memory") + 1] == "2g"
+    assert res.settings == {"driver.memory": "2g"}
 
 
 def test_a_step_starts_from_the_value_the_wrapper_knows(loop, stub):
@@ -353,7 +353,7 @@ def test_a_step_starts_from_the_value_the_wrapper_knows(loop, stub):
     assert d.action == "adjust"
     loop(2, output="done\n", rc=0, args=args)
     got = stub["call"]()["args"]
-    assert got[got.index("--driver-memory") + 1] == "6g"
+    assert got[got.index("--driver-memory") + 1] == "8g"
 
 
 def test_a_job_nobody_declared_safe_is_held_by_default(loop, monkeypatch):

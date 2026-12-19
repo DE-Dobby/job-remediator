@@ -98,7 +98,7 @@ which is what fixed it.
 
 | Setting (error type) | `step_by` |
 |---|---|
-| `executor.memory` (`heap`), `driver.memory` (`driver`) | factor 1.5, round 256m, max_factor 4, ceiling 64g |
+| `executor.memory` (`heap`), `driver.memory` (`driver`) | factor 2, round 256m, max_factor 4, ceiling 64g |
 | `driver.memoryOverhead` (`driver`, container killed) | factor 1.5, round 128m, at_least 512m, max_factor 4, ceiling 16g |
 | `executor.memoryOverhead` (`jvm_overhead`) | factor 2, round 128m, max_factor 8, ceiling 16g |
 | `spark.executor.pyspark.memory` (`python_mem`) | factor 2, round 128m, max_factor 4, ceiling 16g |
