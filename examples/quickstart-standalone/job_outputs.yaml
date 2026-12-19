@@ -7,6 +7,7 @@ jobs:
     workflow_id: demo_spark_standalone
     task_id: oom_wrapper
     job: oom_wrapper
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/oom_wrapper.ok
@@ -16,6 +17,7 @@ jobs:
     workflow_id: demo_spark_standalone
     task_id: oom_args
     job: oom_args
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/oom_args.ok
@@ -25,6 +27,7 @@ jobs:
     workflow_id: demo_spark_standalone
     task_id: oom_plain
     job: oom_plain
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/oom_plain.ok
@@ -34,6 +37,7 @@ jobs:
     workflow_id: demo_spark_standalone
     task_id: oversized_executor
     job: oversized_executor
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/oversized.ok
@@ -43,6 +47,7 @@ jobs:
     workflow_id: demo_spark_standalone
     task_id: iceberg_load
     job: iceberg_load
+    external_writes: idempotent
     outputs:
       - kind: iceberg_table
         identifier: lake.sales.orders_demo
@@ -52,6 +57,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: freshness_monitor
     job: freshness_monitor
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/freshness_monitor.ok
@@ -61,6 +67,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: http_rate_limited
     job: http_rate_limited
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/http_rate_limited.ok
@@ -70,6 +77,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: http_unavailable
     job: http_unavailable
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/http_unavailable.ok
@@ -79,6 +87,7 @@ jobs:
     workflow_id: demo_retries_zero
     task_id: managed_503
     job: managed_503
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/report503.ok
@@ -88,6 +97,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: db_closed_port
     job: db_closed_port
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/db_closed_port.ok
@@ -97,6 +107,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: db_deadlock
     job: db_deadlock
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/db_deadlock.ok
@@ -106,6 +117,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: s3_slowdown
     job: s3_slowdown
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/s3_slowdown.ok
@@ -115,6 +127,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: iceberg_commit_conflict
     job: iceberg_commit_conflict
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/iceberg_commit_conflict.ok
@@ -124,6 +137,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: ssh_closed_port
     job: ssh_closed_port
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/ssh_closed_port.ok
@@ -133,6 +147,7 @@ jobs:
     workflow_id: demo_plain_tasks
     task_id: ssh_remote_127
     job: ssh_remote_127
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /out/ssh_remote_127.ok

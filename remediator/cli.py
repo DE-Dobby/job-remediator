@@ -182,12 +182,25 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
     jobs = data.get("jobs") or []
     kinds = ("iceberg_table", "path", "jdbc_table")
     modes = ("append", "overwrite_partition", "merge", "unknown")
+    if data.get("review_required"):
+        raise ValueError("review the draft before loading it")
+    seen = set()
     for j in jobs:
+        key = (j.get("scheduler"), j.get("workflow_id") or "", j.get("task_id"))
+        if key in seen or j.get("external_writes", "unknown") not in (
+                "unknown", "none", "unsafe", "idempotent"):
+            raise ValueError(f"{path}: duplicate job or invalid external_writes")
+        seen.add(key)
+        targets = set()
         for field in ("scheduler", "task_id"):
             if not j.get(field):
                 raise ValueError(f"{path}: a job is missing '{field}'")
         for o in j.get("outputs") or []:
             where = f"{path}: {j['task_id']}"
+            target = (o.get("kind"), o.get("identifier"))
+            if target in targets:
+                raise ValueError(f"{where}: duplicate output")
+            targets.add(target)
             # YAML reads a bare yes/no as a boolean.
             if isinstance(o.get("rerun_safe"), bool):
                 o["rerun_safe"] = "yes" if o["rerun_safe"] else "no"
@@ -702,6 +715,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workflow", default="", help="workflow id (Airflow dag_id)")
     p.add_argument("--task", default="", help="task id; defaults to the job name")
     p.add_argument("--map-index", type=int, default=-1)
+    p = sub.add_parser("review-server", help="serve confirmation forms on loopback")
+    p.add_argument("--port", type=int, default=8799)
+    p = sub.add_parser("draft-outputs", help="print a review-only Spark output draft")
+    p.add_argument("file", type=pathlib.Path)
+    for field in ("scheduler", "workflow", "task"):
+        p.add_argument("--" + field, required=True)
     p = sub.add_parser("declare-outputs", help="load the declared write targets of jobs")
     p.add_argument("file", nargs="?", type=pathlib.Path, default=config.OUTPUTS_FILE)
     sub.add_parser("outcomes", help="close pending outcomes whose observation window passed")
@@ -774,6 +793,15 @@ def main(argv: list[str] | None = None) -> int:
         return public_eval.run(args)
     if args.cmd == "graph":
         return graph_cli.run(args)
+    if args.cmd == "review-server":
+        from remediator.review import serve
+        return serve(args.port)
+    if args.cmd == "draft-outputs":
+        from remediator.draft import draft
+        with args.file.open() as lines:
+            print(yaml.safe_dump(draft(lines, args.scheduler, args.workflow, args.task),
+                                 sort_keys=False))
+        return 0
     if args.cmd == "notify":
         return notify_command(args)
     if args.cmd == "doctor":

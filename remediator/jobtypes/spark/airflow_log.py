@@ -155,6 +155,7 @@ def collect(app_name: str) -> dict:
         "history": {"failed_stages": hist.get("failed_stages") or [],
                     "executor_peaks": hist.get("executor_peaks") or [],
                     "sql_ops": hist.get("sql_ops") or [],
+                    "sql_writes": hist.get("sql_writes") or [],
                     "sql_has_python": bool(hist.get("sql_has_python"))},
         "task": task,
         # Only a task that never ran points at something: the scheduler it could not reach.

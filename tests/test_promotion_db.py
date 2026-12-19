@@ -61,7 +61,7 @@ def test_the_migration_can_run_again_and_keeps_one_active_policy_per_judge(db):
         with db["conn"].cursor() as cur:
             cur.execute((SQL / name).read_text())
         db["conn"].commit()
-    [(index,)] = rows(db, "SELECT indexdef FROM pg_indexes WHERE indexname = 'cascade_policy_one_active'")
+    [(index,)] = rows(db, "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname = 'cascade_policy_one_active'")
     assert "(scope, judge)" in index
     assert rows(db, "SELECT scope, judge, mode, active FROM cascade_policy") == [
         ("all", "jev", "shadow", True)]
@@ -278,7 +278,7 @@ def test_auto_picks_the_accepted_alternative_in_the_ledger(db, monkeypatch):
     promotion.set_policy(db["conn"], "commit_conflict", "jev", "auto", 0.2, 0.8)
     fake = FakeJev(lambda s: 0.9 if ALT in s["candidate"]["action"] else 0.5)
     ledger_outputs = [{"scheduler": "test", "workflow_id": "", "task_id": "orders", "job": "orders",
-                       "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
+                       "external_writes": "none", "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
                                     "write_mode": "merge", "rerun_safe": "yes"}]}]
     ledger.sync_outputs(db["conn"], ledger_outputs)
     _, d = db["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)

@@ -154,7 +154,7 @@ def test_retry_chain_outcomes_and_caps(db):
 
 def test_commit_conflict_group_and_shadow_scores(db):
     writers = [{"scheduler": "test", "workflow_id": "", "task_id": j, "job": j,
-                "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
+                "external_writes": "none", "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
                              "write_mode": "merge", "rerun_safe": "yes"}]}
                for j in ("writer_a", "writer_b", "writer_c")]
     assert ledger.sync_outputs(db["conn"], writers)["opened"] == 3
@@ -223,6 +223,7 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
     from remediator import commit_check, config
     assert ledger.sync_outputs(db["conn"], [
         {"scheduler": "test", "workflow_id": "", "task_id": "appender", "job": "appender",
+         "external_writes": "none",
          "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.events",
                       "write_mode": "append", "rerun_safe": "no", "commit_check": "snapshot"},
                      {"kind": "path", "identifier": "s3a://lake/audit/", "rerun_safe": "yes",
@@ -232,7 +233,10 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
                       "write_evidence": "off"}]}])["opened"] == 3
     db["q"]("UPDATE job_output SET valid_from = '2026-01-01' RETURNING 1")
     job_id = db["q"]("SELECT job_id FROM job WHERE task_id = 'appender'")[0][0]
-    assert ledger.job_outputs(db["conn"], job_id, ledger.now(db["conn"])) == [
+    declared = ledger.job_outputs(db["conn"], job_id, ledger.now(db["conn"]))
+    assert [o["external_writes"] for o in declared] == ["none", "none"]
+    assert [{k: v for k, v in o.items() if k not in ("revision", "write_mode", "external_writes")}
+            for o in declared] == [
         {"kind": "iceberg_table", "identifier": "lake.sales.events", "rerun_safe": "no",
          "commit_check": "snapshot", "write_evidence": "on"},
         {"kind": "path", "identifier": "s3a://lake/audit/", "rerun_safe": "yes",
@@ -240,7 +244,7 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
 
     def wrote(state, code):
         return lambda ev: ev.update(writes={"state": state, "code": code})
-    asked, answer = [], ["committed"]
+    asked, answer = [], ["not_committed"]
     monkeypatch.setattr(config, "commit_check_command", lambda name: "check {identifier}")
     monkeypatch.setattr(commit_check.subprocess, "run", lambda argv, **kw: asked.append(argv[1])
                         or commit_check.subprocess.CompletedProcess(argv, 0, answer[0], ""))
@@ -248,13 +252,16 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
                            mutate=wrote("none", "write_stage_not_started"))
     _, after = db["play"]("appender", "r2", {1: "udf_oom_killed"},
                           mutate=wrote("finished", "write_completed"))
-    assert (before.action, after.action, asked) == ("adjust", "escalate", [])
+    assert (before.action, after.action) == ("adjust", "escalate")
+    assert asked == ["lake.sales.events", "s3a://lake/audit/"]
+    asked.clear()
+    answer[0] = "committed"
     _, committed = db["play"]("appender", "r3", {1: "udf_oom_killed"},
                               mutate=wrote("started", "write_stage_started"))
     answer[0] = "not_committed"
     _, clean = db["play"]("appender", "r4", {1: "udf_oom_killed"},
                           mutate=wrote("started", "write_stage_started"))
-    assert (committed.action, clean.action) == ("escalate", "adjust")
+    assert (committed.action, clean.action) == ("escalate", "escalate")
     assert asked == ["lake.sales.events", "lake.sales.events", "s3a://lake/audit/"]
     # A job that writes outside Spark: what Spark ran does not clear it.
     _, outside = db["play"]("loader", "r1", {1: "udf_oom_killed"},
@@ -265,9 +272,9 @@ def test_what_the_attempt_showed_about_its_write_decides_and_is_stored(db, monke
         ("adjust", "no", None, "write_stage_not_started"),
         ("escalate", "no", "declared_unsafe", "write_completed"),
         ("escalate", "no", "declared_unsafe", "committed"),
-        ("adjust", "no", None, "not_committed"),
+        ("escalate", "no", "declared_unsafe", "write_stage_started"),
         ("escalate", "no", "declared_unsafe", "evidence_off")]
-    assert db["q"]("SELECT count(*) FROM job_overrides") == [(2,)]
+    assert db["q"]("SELECT count(*) FROM job_overrides") == [(1,)]
     # Turning it back on closes the declaration and opens a new one.
     assert ledger.sync_outputs(db["conn"], [
         {"scheduler": "test", "workflow_id": "", "task_id": "loader", "job": "loader",

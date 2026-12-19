@@ -349,7 +349,7 @@ def test_q3_a_failure_outside_the_window_is_not_grouped(db):
 
 def test_q4_and_q6_count_what_followed_for_neighbours_and_find_lookalikes(db):
     declared = [{"scheduler": "test", "workflow_id": "", "task_id": j, "job": j,
-                 "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
+                 "external_writes": "none", "outputs": [{"kind": "iceberg_table", "identifier": "lake.sales.orders",
                               "write_mode": "merge", "rerun_safe": "yes"}]}
                 for j in ("writer_a", "writer_b", "writer_c")]
     ledger.sync_outputs(db["conn"], declared)

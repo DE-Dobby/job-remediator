@@ -20,6 +20,11 @@ flowchart LR
   S -->|no| H["a person is told<br/>reason + evidence"]
 ```
 
+[Review a failure](docs/review.md) explains how to draft output declarations from Spark
+logs, declare effects outside Spark, and optionally enable Slack or webhook approvals
+and feedback. Run `remediator db-init` and review `external_writes` before upgrading
+acting workers. Workers need Airflow API access for the final recheck.
+
 ## In 30 seconds
 
 No cluster, database, key or network; Python 3.10 or newer:
@@ -163,6 +168,8 @@ remediator report --days 7              # what it saw and did; jobs without decl
 remediator pause [--dag D] [--for 2h]   # the kill switch; remediator resume, remediator paused
 remediator overrides list               # settings it changed and kept
 remediator notify test                  # try the Slack / webhook channels
+remediator draft-outputs --help         # review a Spark event log or plan
+remediator review-server --help         # optional approval and feedback forms
 remediator policy show                  # judges' modes per error type (advanced)
 ```
 

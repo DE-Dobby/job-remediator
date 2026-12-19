@@ -31,8 +31,8 @@ Both run right before the re-run is made, not when it was decided: a decision ca
    failure, or a side judge that took it, fails the task instead of retrying it again.
 
 A claim is written down as `done` when Airflow cleared the task, `refused` when it answered
-that there was nothing to clear, and `retry` when the scheduler could not be reached before
-anything happened. Only a `retry` claim may be taken again, and only by the same decision.
+that there was nothing to clear or when the outcome is uncertain. See the
+[dispatch audit](review.md) for safety checks before claiming and execution.
 
 ## What is left to a person
 

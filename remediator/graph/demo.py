@@ -497,11 +497,11 @@ def run(dsn: str | None = None, out_dir=None, use_jev: bool = True, keep: bool =
             # One declared output, valid long before the scenario, next to the found ones.
             ledger.sync_outputs(conn, [{"scheduler": SCHEDULER, "workflow_id": "sales",
                                         "task_id": "writer_c", "job": "writer_c",
-                                        "job_type": JOB_TYPE_NAME, "outputs": [
+                                        "job_type": JOB_TYPE_NAME, "external_writes": "none", "outputs": [
                 {"kind": "iceberg_table", "identifier": "lake.sales.orders",
                  "write_mode": "merge", "rerun_safe": "yes"}]},
                 {"scheduler": SCHEDULER, "workflow_id": "ingest", "task_id": "clicks_feeder",
-                 "job": "clicks_feeder", "job_type": JOB_TYPE_NAME, "outputs": [
+                 "job": "clicks_feeder", "job_type": JOB_TYPE_NAME, "external_writes": "none", "outputs": [
                 {"kind": "iceberg_table", "identifier": "lake.sales.clicks",
                  "write_mode": "append", "rerun_safe": "yes"}]}])
             with conn.cursor() as cur:

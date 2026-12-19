@@ -322,8 +322,8 @@ def test_a_job_declared_unsafe_is_rerun_or_escalated_on_what_the_catalog_says(wo
                             "lake.sales.orders", "no", commit_check="iceberg")
     started = lambda ev: ev.update(writes={"state": "started", "code": "write_stage_started"})
     _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"}, mutate=started)
-    assert d.action == "adjust" and "says this attempt did not commit" in d.reason
-    assert world["ledger"].decisions[-1]["rerun_evidence"] == "not_committed"
+    assert d.action == "escalate" and "late commit" in d.reason
+    assert world["ledger"].decisions[-1]["rerun_evidence"] == "write_stage_started"
     assert calls[0][4] == "--table=lake.sales.orders" and calls[0][5].startswith("--app-id=spark-")
 
     said[:] = ["why: a snapshot of the table carries this attempt's application id", "committed"]

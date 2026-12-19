@@ -274,3 +274,38 @@ class Remediate(RetryPolicy):
             log.exception("could not stop the job of try %s", run.attempt)
             return (f"the attempt's job is still running and could not be stopped "
                     f"({type(exc).__name__}: {exc})")
+
+
+def before_retry(context, *, task_log=False):
+    """Airflow pre_execute hook. Check again after any scheduler delay."""
+    from contextlib import closing
+    from airflow.sdk.exceptions import AirflowFailException
+    from remediator import dispatch, ledger
+
+    ti = context["ti"]
+    if ti.try_number <= 1:
+        return
+    try:
+        with closing(ledger.connect()) as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT c.decision_id FROM rerun_claim c
+                               JOIN job_run r USING (job_run_id) JOIN job j USING (job_id)
+                               WHERE j.scheduler=%s AND j.workflow_id=%s AND j.task_id=%s
+                               AND r.external_run_id=%s AND r.map_index=%s AND c.try_number=%s
+                               AND c.generation=0 AND c.state IN ('claimed','done')""",
+                            (config.SCHEDULER, ti.dag_id, ti.task_id, ti.run_id,
+                             ti.map_index, ti.try_number - 1))
+                claim = cur.fetchone()
+            if not claim:
+                return
+            row = dispatch.decision(conn, claim[0])
+            use_airflow_log_dir()
+            run = core.RunIdentity(**dispatch.target(row))
+            if task_log and run.job_type == "spark":
+                config.SPARK_COLLECTOR = ("airflow_api" if config.AIRFLOW_LOG_SOURCE == "api"
+                                          else "airflow_log")
+            held = dispatch.validate(conn, run, claim[0], "before_execute", None)
+    except Exception as exc:
+        raise AirflowFailException(f"Cannot verify retry ({type(exc).__name__})") from exc
+    if held:
+        raise AirflowFailException(f"Retry held: {held}")

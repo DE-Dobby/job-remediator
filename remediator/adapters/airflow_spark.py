@@ -56,6 +56,8 @@ class RemediatedSparkJob(SparkKubernetesOperator):
         self.render = render
         self.template = template
         self._timed_out = False
+        from remediator.adapters.airflow import before_retry
+        kwargs.setdefault("pre_execute", before_retry)
         super().__init__(application_file="placeholder", **kwargs)
 
     def execute(self, context):

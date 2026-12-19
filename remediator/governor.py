@@ -80,7 +80,7 @@ def _window(now: datetime.datetime, per: str) -> str:
     return f"{now:%Y-%m-%dT%H}" if per == "hour" else f"{now:%Y-%m-%d}"
 
 
-def check(conn, run, cls: dict, sug: dict, log=print, led=ledger) -> Verdict | None:
+def check(conn, run, cls: dict, sug: dict, log=print, led=ledger, exclude=None) -> Verdict | None:
     """Return why this judgment's re-run must not be made, or None to let it through.
 
     Args:
@@ -95,7 +95,8 @@ def check(conn, run, cls: dict, sug: dict, log=print, led=ledger) -> Verdict | N
     """
     code = cls.get("error_code")
     dag = run.workflow_id or ""
-    snap = led.govern_snapshot(conn, dag, code, config.ENV, max(config.TRIP_WINDOW_S, 1))
+    snap = led.govern_snapshot(conn, dag, code, config.ENV, max(config.TRIP_WINDOW_S, 1),
+                               **({"exclude": exclude} if exclude is not None else {}))
     if snap["pauses"]:
         p = snap["pauses"][0]
         key = f"trip:{p['pause_id']}" if p["source"] == "auto" else None

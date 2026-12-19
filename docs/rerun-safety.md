@@ -10,33 +10,12 @@ job's declared outputs (`config/job_outputs.yaml`, loaded with `make outputs`) a
 | `no` on any output | `escalate`, unless the attempt cannot have written anything |
 | `unknown`, or the job is not listed | `REMEDIATOR_RERUN_UNKNOWN`: `escalate` (default, also written `hold`) treats it like `no`; `allow` re-runs as before |
 
-## The default is to hold
+## Final dispatch check
 
-A re-run nobody declared safe is not made. Since this default, a job with no declared
-outputs is escalated after a failure that may have left a write, like a job declared
-`no`; the decision says `re-run refused: this job's outputs are not declared re-run
-safe`. The same hold applies, with the same setting, whenever it is not known that a
-re-run is safe:
-
-| Case | What happens by default | With `REMEDIATOR_RERUN_UNKNOWN=allow` |
-|---|---|---|
-| the job has no declared outputs | escalated | re-run |
-| the declaration cannot be read (ledger error) | read as `unknown`: escalated | re-run |
-| the judgment raises (`core.judge`, `RemediateTask` or `Remediate`) | the task fails; Airflow's own retry does not start | Airflow's own retry settings apply |
-| the failure cannot be queued for the side judge (async mode) | the task fails; no run is made | Airflow's own retry settings apply |
-| a declared output is `rerun_safe: no` | escalated | escalated: the setting never loosens a declared `no` |
-
-In every case an attempt that cannot have written anything (the driver never started,
-the submit was refused) is still re-run, and a job declared `yes` on every output is
-re-run as before. A task that is only observed (`REMEDIATOR_POLICY=observe`) is never
-held by this: observing does not change what Airflow does. A failure that no rule knows
-(`unknown`) is stored and the task keeps its own retries, as before.
-
-To go back to the old behaviour for everything that is not declared, set
-`REMEDIATOR_RERUN_UNKNOWN=allow` in the environment or `.env`. Prefer declaring the
-jobs that are safe (`config/job_outputs.yaml`, `make outputs`): that holds only the
-ones that are not. The Airflow reproduction stack (`infra/airflow/env.sh`) sets `allow`
-for itself, because its jobs write nothing and are not declared.
+The table describes the rule recommendation. The [dispatch check](review.md) applies
+even under `REMEDIATOR_RERUN_UNKNOWN=allow` or a listed no-write error. A missing
+declaration blocks a started task. Each job needs an explicit external write assessment.
+The scheduler's own retries for observed tasks remain independent.
 
 ## When an attempt cannot have written
 
@@ -51,7 +30,7 @@ order; the first that answers decides.
   `quota_exceeded` at submission is);
 - the Airflow task runner never started the task body (`scheduler_api_unreachable`).
 
-**2. Had it reached its write?** For a Spark job that ran and has ended, the History
+**2. Had it reached its write?** Only with a reviewed scope and `external_writes: none` can a Spark plan support a pre-write finding. For a Spark job that ran and has ended, the History
 Server's record of the attempt is read: its SQL queries with their plans, its jobs and
 its stages, next to the commit lines of the driver log.
 
@@ -60,10 +39,10 @@ its stages, next to the commit lines of the driver log.
 | no query that writes was started | `no_write_query` | yes |
 | each query that writes failed before its write stage started | `write_stage_not_started` | yes |
 | a query that writes completed; the log shows a finished commit | `write_completed`, `commit_logged` | no |
-| the write stage launched a task; a command ran; a stage ran `foreach` or `saveAs`, or recorded output; the log shows a commit started | `write_stage_started`, `command_ran`, `side_effect_stage`, `output_recorded`, `commit_started` | no, unless question 3 clears it |
-| the History Server did not answer, the event log was never closed (a killed driver), or queries, jobs or stages are missing | `no_history`, `event_log_incomplete`, `executions_missing`, `jobs_missing` | no, unless question 3 clears it |
+| the write stage launched a task; a command ran; a stage ran `foreach` or `saveAs`, or recorded output; the log shows a commit started | `write_stage_started`, `command_ran`, `side_effect_stage`, `output_recorded`, `commit_started` | no |
+| the History Server did not answer, the event log was never closed (a killed driver), or queries, jobs or stages are missing | `no_history`, `event_log_incomplete`, `executions_missing`, `jobs_missing` | no |
 | the job was still running when it was read (a timeout) | `still_running` | no |
-| a task log, or evidence collected before this was read | `no_evidence` | no, unless question 3 clears it |
+| a task log, or evidence collected before this was read | `no_evidence` | no |
 
 A query writes if its plan has one of Spark's write nodes. For a V2 write (`AppendData`,
 `OverwriteByExpression`, `OverwritePartitionsDynamic`, `ReplaceData`, `WriteDelta`) and
@@ -99,11 +78,9 @@ The command is split like a shell would and run without one, with `{identifier}`
 `{kind}`, `{app_id}` (the Spark application id), `{unit}`, `{job}`, `{run_key}`,
 `{attempt}`, `{started_at}` and `{failed_at}` filled in. It must exit 0 and print
 `not_committed` or `committed` as its last line, within
-`REMEDIATOR_COMMIT_CHECK_TIMEOUT_S` (60). The re-run goes ahead only if every output of
-the job has a check and every check says `not_committed`
-(`rerun_evidence = not_committed`). One `committed` refuses (`committed`). Anything else
-is no answer and the refusal stands: no check declared, no command set, another exit
-code or last line, a timeout, a placeholder with no value for this attempt.
+`REMEDIATOR_COMMIT_CHECK_TIMEOUT_S` (60). A positive result blocks the retry. A negative result is a
+point-in-time observation only. It never clears an uncertain write. Any configured
+check that fails or gives no answer blocks dispatch.
 
 ### The built-in check for Iceberg tables
 
@@ -168,25 +145,9 @@ takes the listed error types as write-free for every job.
 
 ## A job that writes outside Spark
 
-Question 2 sees only writes made through Spark's own writers. A job that writes with
-its own client (a database driver or an HTTP call inside a UDF or `foreachPartition`, an
-upload from the driver) leaves nothing in the plan, so it is read as **having written
-nothing** and, declared `no`, would be re-run after it had already written. Say so on
-the job's output:
-
-```yaml
-outputs:
-  - kind: jdbc_table
-    identifier: crm.contacts
-    rerun_safe: "no"
-    write_evidence: "off"     # default "on"
-```
-
-Load it with `make outputs`. One output with `write_evidence: "off"` turns question 2
-off for that job (`rerun_evidence = evidence_off`): it is re-run only if the attempt
-never started, or if its `commit_check` says it did not commit. To turn it off for
-every job, set `REMEDIATOR_WRITE_EVIDENCE=off` (default `on`) in the environment of
-the process that judges, or in `.env`.
+Question 2 sees only Spark writers. Declare `external_writes` at the job level as
+[described here](review.md). Any output with `write_evidence: "off"` disables plan
+proof for the whole job. Setting `REMEDIATOR_WRITE_EVIDENCE=off` disables it globally.
 
 ## What is stored
 
@@ -201,18 +162,9 @@ written`). `make failures` shows the safety next to each failure and lists both 
 a second table. An existing ledger needs `make ops-db` or `remediator db-init` once more
 (migration 08 adds the first two columns, 09 the third and `job_output.write_evidence`).
 
-## Why `unknown` defaults to `allow`
+## Historical cluster results
 
-Only the three commit-conflict writers are declared today: `escalate` would stop every
-re-run of every other job, including the nine reproduction jobs that write nothing,
-until each is declared. With `allow`, a job is protected from the moment someone
-declares it `no`, and this counts the re-runs that went ahead undeclared:
-
-```sql
-SELECT count(*) FROM decision WHERE rerun_safe = 'unknown' AND action <> 'escalate';
-```
-
-## Run on the cluster
+These runs predate the dispatch check and the stricter late-commit policy.
 
 k3d on one machine, 2026-12-14, Spark 4.1.4 with adaptive execution.
 

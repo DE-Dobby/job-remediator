@@ -384,7 +384,9 @@ def asis_retries(conn, ids: Ids, run) -> int:
                        JOIN failures f ON f.failure_id = d.failure_id
                        JOIN attempt  a ON a.attempt_id = f.attempt_id
                        WHERE a.job_run_id = %s AND a.generation = %s AND a.try_number < %s
-                         AND d.action IN ('retry', 'retry_after')""",
+                         AND (d.action IN ('retry', 'retry_after') OR
+                              (d.action='escalate' AND EXISTS (SELECT FROM rerun_claim rc
+                                   WHERE rc.decision_id=d.decision_id)))""",
                     (ids.job_run_id, run.generation, run.attempt))
         return cur.fetchone()[0]
 
@@ -969,14 +971,15 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
                                   reason, suggestion_id, error_code, failure_mode, classifier_ver,
                                   rerun_safe, rerun_refused, rerun_evidence, original_value,
-                                  advice)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  advice, output_snapshot)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
                     (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
                      d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
                      d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
                      d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused"),
-                     d.get("rerun_evidence"), d.get("original"), _json(d.get("advice"))))
+                     d.get("rerun_evidence"), d.get("original"), _json(d.get("advice")),
+                     _json(d.get("output_snapshot"))))
         row = cur.fetchone()
         if row is None:
             conn.rollback()
@@ -1052,13 +1055,14 @@ def job_outputs(conn, job_id: int, at) -> list[dict]:
     commit_check, write_evidence}], in a fixed order."""
     with conn.cursor() as cur:
         cur.execute("""SELECT ds.kind, ds.identifier, o.rerun_safe, o.commit_check,
-                              o.write_evidence
+                              o.write_evidence, o.external_writes, o.write_mode, extract(epoch FROM o.valid_from)
                        FROM job_output o JOIN dataset ds USING (dataset_id)
                        WHERE o.job_id = %s AND o.source = 'declared' AND o.valid_from <= %s
                          AND (o.valid_to IS NULL OR o.valid_to > %s)
                        ORDER BY ds.kind, ds.identifier""", (job_id, at, at))
         rows = [{"kind": k, "identifier": i, "rerun_safe": s, "commit_check": c,
-                 "write_evidence": w} for k, i, s, c, w in cur.fetchall()]
+                 "write_evidence": w, "external_writes": e, "write_mode": m,
+                 "revision": str(t)} for k, i, s, c, w, e, m, t in cur.fetchall()]
     conn.commit()
     return rows
 
@@ -1081,6 +1085,7 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
     stats = {"opened": 0, "closed": 0, "kept": 0}
     want: dict[tuple[int, int], tuple] = {}
     with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(7203951126)")
         for j in declared:
             job_id = _job_id(cur, j["scheduler"], j.get("workflow_id") or "", j["task_id"],
                              j.get("job") or j["task_id"], j.get("job_type", "spark"),
@@ -1091,9 +1096,10 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
                                RETURNING dataset_id""", (o["kind"], o["identifier"]))
                 want[(job_id, cur.fetchone()[0])] = (
                     o.get("write_mode") or "unknown", o.get("rerun_safe") or "unknown",
-                    o.get("commit_check"), o.get("write_evidence") or "on")
+                    o.get("commit_check"), o.get("write_evidence") or "on",
+                    j.get("external_writes", "unknown"))
         cur.execute("""SELECT job_id, dataset_id, valid_from, write_mode, rerun_safe, commit_check,
-                              write_evidence
+                              write_evidence, external_writes
                        FROM job_output WHERE source = 'declared' AND valid_to IS NULL""")
         for job_id, dataset_id, valid_from, *props in cur.fetchall():
             if want.get((job_id, dataset_id)) == tuple(props):
@@ -1104,12 +1110,12 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
                            WHERE job_id = %s AND dataset_id = %s AND source = 'declared'
                              AND valid_from = %s""", (job_id, dataset_id, valid_from))
             stats["closed"] += 1
-        for (job_id, dataset_id), (mode, safe, check, evidence) in want.items():
+        for (job_id, dataset_id), (mode, safe, check, evidence, external) in want.items():
             cur.execute("""INSERT INTO job_output (job_id, dataset_id, valid_from, source,
                                                    write_mode, rerun_safe, commit_check,
-                                                   write_evidence)
-                           VALUES (%s,%s, now(), 'declared', %s,%s,%s,%s)""",
-                        (job_id, dataset_id, mode, safe, check, evidence))
+                                                   write_evidence, external_writes)
+                           VALUES (%s,%s, now(), 'declared', %s,%s,%s,%s,%s)""",
+                        (job_id, dataset_id, mode, safe, check, evidence, external))
             stats["opened"] += 1
     conn.commit()
     return stats
@@ -1382,6 +1388,7 @@ def add_pause(conn, scope: str, target: str, reason: str, by: str, expires_s: fl
     """
     target = "" if scope == "global" else target
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(7203951126)")
         _expire_pauses(cur)
         cur.execute("""
             INSERT INTO pause (scope, target, reason, paused_by, source, expires_at)
@@ -1428,7 +1435,7 @@ def list_pauses(conn, since_days: float | None = None) -> list[dict]:
 
 
 def govern_snapshot(conn, workflow_id: str, error_code: str | None, env: str,
-                    trip_window_s: float) -> dict:
+                    trip_window_s: float, exclude=None) -> dict:
     """What the kill switch and the budgets read for one decision that would re-run.
 
     Returns:
@@ -1447,17 +1454,18 @@ def govern_snapshot(conn, workflow_id: str, error_code: str | None, env: str,
                        ORDER BY pause_id""", (workflow_id, error_code or ""))
         pauses = [dict(r) for r in cur.fetchall()]
         cur.execute("""
-            SELECT count(*) FILTER (WHERE d.decided_at > clock_timestamp() - interval '1 hour') AS global_hour,
+            SELECT count(*) FILTER (WHERE greatest(d.decided_at, rc.claimed_at) > clock_timestamp() - interval '1 hour') AS global_hour,
                    count(*) AS global_day,
-                   count(*) FILTER (WHERE j.workflow_id = %s AND d.decided_at > clock_timestamp() - interval '1 hour') AS dag_hour,
+                   count(*) FILTER (WHERE j.workflow_id = %s AND greatest(d.decided_at, rc.claimed_at) > clock_timestamp() - interval '1 hour') AS dag_hour,
                    count(*) FILTER (WHERE j.workflow_id = %s) AS dag_day
-            FROM decision d
+            FROM decision d LEFT JOIN rerun_claim rc USING (decision_id)
             JOIN outcome o ON o.decision_id = d.decision_id AND o.env = %s
             JOIN failures f ON f.failure_id = d.failure_id
             LEFT JOIN job j ON j.job_id = f.job_id
-            WHERE d.action <> 'escalate' AND d.mode <> 'observe'
-              AND d.decided_at > clock_timestamp() - interval '1 day'""",
-                    (workflow_id, workflow_id, env))
+            WHERE (d.action <> 'escalate' OR rc.claim_id IS NOT NULL)
+              AND d.decision_id IS DISTINCT FROM %s AND d.mode <> 'observe'
+              AND greatest(d.decided_at, rc.claimed_at) > clock_timestamp() - interval '1 day'""",
+                    (workflow_id, workflow_id, env, exclude))
         reruns = dict(cur.fetchone())
         cur.execute("""
             SELECT c.target_path, c.from_value, c.to_value
@@ -1465,7 +1473,8 @@ def govern_snapshot(conn, workflow_id: str, error_code: str | None, env: str,
             JOIN outcome o ON o.decision_id = d.decision_id AND o.env = %s
             JOIN candidate c ON c.candidate_id = d.candidate_id
             WHERE d.action = 'adjust' AND d.mode <> 'observe'
-              AND d.decided_at > clock_timestamp() - interval '1 hour'""", (env,))
+              AND d.decision_id IS DISTINCT FROM %s
+              AND d.decided_at > clock_timestamp() - interval '1 hour'""", (env, exclude))
         adjusts = [(r["target_path"], r["from_value"], r["to_value"]) for r in cur.fetchall()]
         cur.execute("""SELECT count(DISTINCT job_id) AS n FROM failures
                        WHERE job_id IS NOT NULL
@@ -1482,9 +1491,7 @@ def claim_rerun(conn, decision_id: int, ids: Ids, run, via: str, by: str) -> dic
     """Claim the one re-run of a failed attempt (rerun_guard.py).
 
     Returns:
-        {'claimed': True, 'claim_id'} for the first caller, and again for the same decision
-        when its claim is in state 'retry' (the scheduler could not be reached before
-        anything happened); otherwise {'claimed': False, 'existing': the claim row}.
+        Only the first caller wins. Legacy retry rows also block replay.
     """
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
@@ -1494,12 +1501,6 @@ def claim_rerun(conn, decision_id: int, ids: Ids, run, via: str, by: str) -> dic
             ON CONFLICT DO NOTHING RETURNING claim_id""",
                     (decision_id, ids.job_run_id, run.attempt, run.generation, via, by))
         row = cur.fetchone()
-        if row is None:
-            cur.execute("""UPDATE rerun_claim SET state = 'claimed', claimed_by = %s,
-                                  claimed_at = now(), via = %s, finished_at = NULL
-                           WHERE decision_id = %s AND state = 'retry' RETURNING claim_id""",
-                        (by, via, decision_id))
-            row = cur.fetchone()
         if row is None:
             cur.execute("""SELECT * FROM rerun_claim WHERE decision_id = %s
                               OR (job_run_id = %s AND try_number = %s AND generation = %s)

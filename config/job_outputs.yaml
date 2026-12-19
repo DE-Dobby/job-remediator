@@ -6,6 +6,8 @@
 # A job is identified by (scheduler, workflow_id, task_id), the same ids the scheduler
 # adapter reports: REMEDIATOR_SCHEDULER, the Airflow dag_id and task_id.
 #
+#   external_writes  job-level review of effects outside Spark. Choose none,
+#                    idempotent, unsafe or unknown (default). See docs/review.md.
 #   kind          iceberg_table | path | jdbc_table
 #   identifier    catalog.namespace.table, or the path
 #   write_mode    append | overwrite_partition | merge | unknown
@@ -39,6 +41,7 @@
 #     workflow_id: spark_orders_daily
 #     task_id: run
 #     job: orders_daily
+#     external_writes: none
 #     outputs:
 #       - kind: iceberg_table
 #         identifier: lake.sales.orders
@@ -48,6 +51,7 @@
 #     workflow_id: spark_events_hourly
 #     task_id: run
 #     job: events_hourly
+#     external_writes: none
 #     outputs:
 #       - kind: iceberg_table
 #         identifier: lake.sales.events
@@ -84,6 +88,7 @@ jobs:
     workflow_id: spark_commit_conflict_a
     task_id: run
     job: commit_conflict_a
+    external_writes: none
     outputs: &orders
       - kind: iceberg_table
         identifier: lake.repro.orders

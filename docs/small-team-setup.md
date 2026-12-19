@@ -38,8 +38,8 @@ waits are in the ledger and you can change them like any rule.
 
 Everything above is held back for a task whose outputs are not declared safe to run twice
 ([re-run safety](rerun-safety.md)): a monitor reads and writes nothing, but only you know
-that. List your monitors and checks in `job_outputs.yaml`, or put the error types that never
-write in `REMEDIATOR_NO_WRITE_ERRORS`.
+that. List your monitors and checks in `job_outputs.yaml` and review
+[external writes and final dispatch requirements](review.md).
 
 ## Turning it on
 

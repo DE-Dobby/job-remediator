@@ -159,6 +159,7 @@ def test_nothing_else_about_the_task_changes(settings):
     for task, was in zip(dag.tasks, before):
         now = dict(vars(task))
         assert was.pop("retry_policy") is None and now.pop("retry_policy") is not None
+        assert was.pop("_pre_execute_hook") is None and callable(now.pop("_pre_execute_hook"))
         assert now == was
         assert (task.retries, task.retry_delay) == (4, datetime.timedelta(seconds=90))
 

@@ -445,6 +445,7 @@ class FakeLedger:
 
     def job_outputs(self, conn, job_id, at):
         return [{"kind": "iceberg_table", "identifier": d, "rerun_safe": safe,
+                 "external_writes": "none",
                  "commit_check": self.checks.get((job_id, d), (None, "on"))[0],
                  "write_evidence": self.checks.get((job_id, d), (None, "on"))[1]}
                 for d, safe in sorted(self.outputs.get(job_id, {}).items())]

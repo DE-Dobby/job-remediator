@@ -5,6 +5,7 @@ jobs:
     workflow_id: quickstart_flaky_report
     task_id: build_report
     job: build_report
+    external_writes: idempotent
     outputs:
       - kind: path
         identifier: /opt/airflow/out/report.csv
@@ -14,6 +15,7 @@ jobs:
     workflow_id: quickstart_charge_customer
     task_id: charge
     job: charge
+    external_writes: unsafe
     outputs:
       - kind: path
         identifier: /opt/airflow/out/charges.log

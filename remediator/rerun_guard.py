@@ -57,19 +57,26 @@ def moved(ti: dict | None, attempt: int) -> str | None:
     return None
 
 
-def claim(run, decision_id: int, via: str, led=ledger) -> tuple[int | None, str | None]:
+def claim(run, decision_id: int, via: str, led=ledger, *, stack=None, approval=None) -> tuple[int | None, str | None]:
     """Claim the re-run of a decided attempt.
 
     Returns:
         (claim_id, None) when this caller may re-run; (None, why) when it may not. The
         ledger being unreachable raises: nothing is re-run on a guess.
     """
+    from remediator import dispatch
     conn = led.connect()
+    if stack is not None:
+        stack.callback(conn.close)
     try:
+        held = dispatch.validate(conn, run, decision_id, via, approval)
+        if held:
+            return None, held
         ids = led.ensure_run(conn, run)
         got = led.claim_rerun(conn, decision_id, ids, run, via, worker())
     finally:
-        conn.close()
+        if stack is None:
+            conn.close()
     if got["claimed"]:
         return got["claim_id"], None
     c = got["existing"]

@@ -140,6 +140,7 @@ class Event:
     members: int | None = None
     advice: str | None = None
     log_line: str | None = None
+    actions: dict = dataclasses.field(default_factory=dict)
 
     def __post_init__(self):
         self.title = _clean(self.title, 200)
@@ -241,12 +242,21 @@ def slack_payload(ev: Event) -> dict:
     if ids:
         lines.append(f"_{ids}_")
     text = "\n".join(lines)
+    if ev.actions:
+        from remediator.review import LABELS
+        return {"text": text, "blocks": [
+            {"type": "section", "text": {"type": "mrkdwn", "text": text[:3000]}},
+            {"type": "actions", "elements": [
+                {"type": "button", "action_id": purpose, "url": url,
+                 "text": {"type": "plain_text", "text": LABELS[purpose]}}
+                for purpose, url in ev.actions.items()]}]}
     return {"text": text}
 
 
 def webhook_payload(ev: Event) -> dict:
     """The body of the generic webhook. Field names are the contract; see docs/notify.md."""
     return {
+        **({"actions": ev.actions} if ev.actions else {}),
         "schema": SCHEMA_VERSION, "event": ev.kind, "key": ev.key,
         "sent_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "title": ev.title, "job": ev.job, "dag": ev.dag, "task": ev.task, "run": ev.run,
@@ -402,6 +412,13 @@ def notify(ev: Event, conn=None, log=print, only: tuple[str, ...] | None = None)
         names = ("log", *channels()) if only is None else tuple(only)
     except Exception:                      # noqa: BLE001
         names = ("log",)
+    if conn is not None and set(names) & set(CHANNELS) and _env("REMEDIATOR_REVIEW_URL"):
+        try:
+            from remediator import review
+            ev = dataclasses.replace(ev, actions=review.issue(conn, ev))
+        except Exception:
+            _rollback(conn)
+            log("Review links unavailable")
     results = []
     for name in names:
         try:

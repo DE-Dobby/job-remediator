@@ -10,7 +10,7 @@ Only these requests are made, all of them GET:
     /api/v2/dags/{dag}/dagRuns/{run}/taskInstances/{task}[/{map}]       one task instance:
                                          its state and try number, before a re-run
 
-and one POST, by the side judge only (sidejudge.py), to re-run a task it decided to
+and one POST through the side judge (including approved retries), to re-run a task it decided to
 re-run; that needs an account that may edit the DAG:
 
     /api/v2/dags/{dag}/clearTaskInstances                                clear_task()
@@ -173,7 +173,7 @@ def task_instance(dag_id: str, run_id: str, task_id: str, map_index: int = -1) -
 
 def clear_task(dag_id: str, run_id: str, task_id: str, map_index: int = -1) -> list[dict]:
     """Clear one failed task instance so the scheduler runs it again, with the next try
-    number. Its downstream tasks are cleared with it and the DAG run is set running
+    number. Its downstream tasks are left alone and the DAG run is set running
     again, as `Clear` in the UI does. Only a task instance that is failed is cleared.
 
     Returns:
@@ -182,7 +182,7 @@ def clear_task(dag_id: str, run_id: str, task_id: str, map_index: int = -1) -> l
     task = [task_id, map_index] if map_index >= 0 else task_id
     got = post(f"/api/v2/dags/{_q(dag_id)}/clearTaskInstances", {
         "dry_run": False, "dag_run_id": run_id, "task_ids": [task], "only_failed": True,
-        "include_downstream": True, "include_upstream": False, "include_future": False,
+        "include_downstream": False, "include_upstream": False, "include_future": False,
         "include_past": False, "reset_dag_runs": True})
     return got.get("task_instances") or []
 
@@ -194,6 +194,11 @@ def _q(segment: str) -> str:
 def _ti_path(ident: dict) -> str:
     return (f"/api/v2/dags/{_q(ident['dag_id'])}/dagRuns/{_q(ident['run_id'])}"
             f"/taskInstances/{_q(ident['task_id'])}")
+
+
+def invalidate_log(name: str) -> None:
+    """Never reuse judgment-time evidence during dispatch."""
+    _logs.pop(name, None)
 
 
 def log_records(name: str, ident: dict) -> list[dict]:

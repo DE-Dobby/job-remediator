@@ -61,6 +61,19 @@ UNKNOWN = "unknown"
 POLL_S = 0.2
 
 
+class BeforeRetry:
+    """Run the execution gate before any existing pre-execute hook."""
+
+    def __init__(self, previous=None):
+        self.previous = previous
+
+    def __call__(self, context):
+        from remediator.adapters.airflow import before_retry
+        before_retry(context, task_log=True)
+        if self.previous:
+            self.previous(context)
+
+
 def task_policy(task) -> None:
     """Give a covered task its retry policy. Never raises: an exception here would stop
     Airflow from loading the DAG."""
@@ -69,6 +82,8 @@ def task_policy(task) -> None:
             return
         dag = task.get_dag() if hasattr(task, "get_dag") else getattr(task, "dag", None)
         mode = covers(task.dag_id, task.task_id, getattr(dag, "tags", None) or ())
+        if mode == ACT:
+            task._pre_execute_hook = BeforeRetry(getattr(task, "_pre_execute_hook", None))
         if mode:
             tags = getattr(dag, "tags", None) or ()
             task.retry_policy = RemediateTask(mode, task.dag_id, task.task_id,
@@ -191,7 +206,10 @@ class RemediateTask(RetryPolicy):
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
         if max_tries is not None and try_number > max_tries:
             return self._no_retries_left(run, d, exception)
-        refused = claim_retry(run, d)         # one re-run per failed attempt, whoever asks
+        try:
+            refused = claim_retry(run, d)
+        except Exception as exc:
+            return RetryDecision.fail(reason=f"Retry check failed ({type(exc).__name__})")
         if refused:
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {refused}")
         delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None

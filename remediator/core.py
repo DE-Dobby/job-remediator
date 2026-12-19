@@ -582,46 +582,47 @@ def _committed(jt, ev: dict, run: RunIdentity, outputs: list[dict] | None,
         return commit_check.UNKNOWN, ""
 
 
-def _rerun_check(conn, jt, ev: dict, cls: dict, run: RunIdentity, job_id: int, safety: str,
-                 action: str, as_of, log) -> tuple[str | None, str | None, str | None, str | None]:
-    """Decide whether the rule's re-run may go ahead (rerun_gate), on what the failed
-    attempt shows.
+def plan_covers(outputs):
+    return bool(outputs) and all(o.get("external_writes") == "none" and
+                                 o.get("write_evidence") != "off" for o in outputs)
 
-    The attempt itself is read first: it never started, or it failed before its write.
-    If that does not clear it, and it is not known to have written, the outputs are
-    asked whether it committed; every one has to say no. A job that was still running
-    when it was read is not asked: it can commit after the answer.
 
-    An output declared `write_evidence: off` says the job writes where the attempt's
-    record does not show it. Such a job is cleared only if the attempt never started,
-    or by its commit checks; so is a job whose outputs cannot be read.
-
-    Returns:
-        (why the re-run is refused, or None; 'declared_unsafe' or 'not_declared_safe';
-        the note of a re-run that goes ahead although the outputs are not safe; the
-        evidence that allowed or refused it, for decision.rerun_evidence. All None when
-        the outputs are safe and nothing had to be asked).
-    """
+def _rerun_check(jt, ev: dict, cls: dict, run: RunIdentity, safety: str,
+                 action: str, log, outputs) -> tuple[str | None, str | None, str | None, str | None]:
+    """A negative snapshot cannot exclude a late commit."""
     w = _written(jt, ev, cls)
-    outputs: list[dict] | None = []
-    if safety != "yes" and not (w["verdict"] == "none" and w["code"] == "not_started"):
-        outputs = _outputs(conn, job_id, as_of, log)
-        if w["verdict"] == "none" and (
-                outputs is None or any(o.get("write_evidence") == "off" for o in outputs)):
+    if w["verdict"] == "some" and safety != "no":
+        return ("re-run refused: a completed write was observed", "not_declared_safe",
+                None, w["code"])
+    if safety == "yes" and outputs and any(
+            o.get("external_writes") not in ("none", "idempotent") for o in outputs):
+        safety = "no"
+        if w["code"] != "not_started":
+            return ("re-run refused: external writes are unsafe or unreviewed",
+                    "declared_unsafe", None, "evidence_off")
+    if safety != "yes" and w["code"] != "not_started":
+        if w["verdict"] == "none" and not plan_covers(outputs):
             w = {"verdict": "maybe", "code": "evidence_off",
                  "why": ("the job's outputs could not be read" if outputs is None else
-                         "an output of this job declares write_evidence off: what it "
-                         "writes is not in the attempt's record")}
+                         "an output of this job declares write_evidence off or external "
+                         "writes are unresolved")}
     no_write = w["why"] if w["verdict"] == "none" else None
     stop, refused, note = rerun_gate(safety, action, cls, no_write,
                                      seen=None if no_write else w["why"])
     if not stop:
+        checks = [o for o in outputs or [] if o.get("commit_check") is not None]
+        if checks:
+            answer, said = _committed(jt, ev, run, checks, log)
+            if answer != commit_check.NOT_COMMITTED:
+                return ("re-run refused: " + (said or "commit check unavailable"),
+                        "declared_unsafe" if safety == "no" else "not_declared_safe",
+                        None, "committed" if answer == commit_check.COMMITTED else "no_evidence")
         return None, None, note, (w["code"] if no_write else "listed_error") if note else None
     evidence = w["code"]
     if w["verdict"] == "maybe" and w["code"] != "still_running":
         answer, said = _committed(jt, ev, run, outputs, log)
         if answer == commit_check.NOT_COMMITTED:
-            return None, None, rerun_gate(safety, action, cls, said)[2], "not_committed"
+            said += " at lookup time, but a late commit remains possible"
         if answer == commit_check.COMMITTED:
             evidence = "committed"
         if said and "no output" not in said:
@@ -883,10 +884,11 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         # Re-run safety: asked only when a re-run is what would happen next.
         rerun = _rerun_safety(conn, ids.job_id, as_of, log)
         safety = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
+        snapshot = _outputs(conn, ids.job_id, as_of, log)
         refused = note = write_seen = None
         if not stop:
             stop, refused, note, write_seen = _rerun_check(
-                conn, jt, ev, cls, run, ids.job_id, safety, sug["action"], as_of, log)
+                jt, ev, cls, run, safety, sug["action"], log, snapshot)
         if not stop and sug.get("action") != rules.ESCALATE:
             stop = graph_context.caution(gctx, cls)        # an upstream run failed (Q2)
             if not stop and sug.get("action") != rules.RETRY:     # a retry is held below
@@ -1062,7 +1064,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "original": sug.get("original") if action == rules.ADJUST else None,
             "stepdown": stepdown,
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
-            "rerun_evidence": write_seen,
+            "rerun_evidence": write_seen, "output_snapshot": snapshot,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
             "env": config.ENV, "usage": (ev["state"], *jt.usage(ev)), "advice": advised})
         if not made:                       # another call decided this failure first

@@ -15,7 +15,7 @@ import urllib.request
 
 import pytest
 
-from remediator import config, core, ledger, rerun_guard, sidejudge
+from remediator import config, core, jobtypes, ledger, rerun_guard, sidejudge
 from tests.conftest import REAL_URLOPEN
 from tests.test_flow_db import db  # noqa: F401  (the fixture: a migrated schema)
 
@@ -53,7 +53,9 @@ class FakeAirflow:
                 path = urllib.parse.urlparse(self.path).path
                 if path.endswith(f"/dagRuns/{RUN}/taskInstances/{TASK}"):
                     with outer.lock:
-                        return self._send(200, {"state": outer.state,
+                        return self._send(200, {"dag_id": DAG, "dag_run_id": RUN,
+                                                "task_id": TASK, "map_index": -1,
+                                                "state": outer.state,
                                                 "try_number": outer.try_number})
                 self._send(404, {})
 
@@ -99,6 +101,14 @@ def airflow(monkeypatch):
     airflow_api._token.clear()
     yield fake
     fake.close()
+
+
+@pytest.fixture(autouse=True)
+def reviewed(db, monkeypatch):
+    monkeypatch.setattr(config, "SCHEDULER", "airflow:test")
+    ledger.sync_outputs(db["conn"], [
+        dict(scheduler="airflow:test", workflow_id=DAG, task_id=TASK, external_writes="none",
+             outputs=[dict(kind="path", identifier="local/out", rerun_safe="yes")])])
 
 
 @pytest.fixture
@@ -152,14 +162,14 @@ def test_a_task_instance_that_is_gone_is_not_cleared(db, airflow, decided, monke
     assert "no longer exists" in sidejudge._make(run, did, sidejudge.rerun, lambda m: None)
 
 
-def test_an_unreachable_scheduler_is_tried_again_by_the_same_decision(db, airflow, decided):
+def test_an_ambiguous_clear_is_never_replayed(db, airflow, decided):
     run, did = decided
     airflow.down = 1
     with pytest.raises(Exception, match="503"):
         sidejudge._make(run, did, sidejudge.rerun, lambda m: None)
-    assert claims(db) == [("retry", "side_judge")] and airflow.clears == 0
-    assert sidejudge._make(run, did, sidejudge.rerun, lambda m: None).startswith("re-run")
-    assert airflow.clears == 1 and claims(db) == [("done", "side_judge")]
+    assert claims(db) == [("refused", "side_judge")] and airflow.clears == 0
+    assert "already claimed" in sidejudge._make(run, did, sidejudge.rerun, lambda m: None)
+    assert airflow.clears == 0
 
 
 def test_a_worker_that_died_holding_the_claim_is_not_repeated(db, airflow, decided):
@@ -196,7 +206,7 @@ def test_one_claim_per_attempt_even_for_another_decision_of_it(db, airflow, deci
 
 # ---------------------------------------------------------------- several processes
 
-def _race(dsn, schema, run, did, url, barrier, out):
+def _race(dsn, schema, run, did, url, barrier, out, ev):
     """One worker process: connect to the ledger, wait for the others, try to re-run."""
     import os as _os
     _os.environ["REMEDIATOR_AIRFLOW_API_URL"] = url
@@ -204,6 +214,13 @@ def _race(dsn, schema, run, did, url, barrier, out):
     import psycopg2
     from remediator import ledger as led
     from remediator import sidejudge as sj
+    from tests.conftest import FixtureJobType
+    jt = FixtureJobType(lambda _: ev, {1: "skew_agg"})
+    jt.submit(run, {})
+    jt.collect = lambda *args, **kwargs: ev
+    jobtypes.get = lambda name: jt
+    config.ENV = "reproduction"
+    config.SCHEDULER = run.scheduler
     led.connect = lambda: psycopg2.connect(dsn, options=f"-c search_path={schema}")
     try:
         barrier.wait(30)
@@ -215,8 +232,10 @@ def _race(dsn, schema, run, did, url, barrier, out):
 def race(db, airflow, run, did, n=6):
     ctx = multiprocessing.get_context("spawn")
     barrier, out = ctx.Barrier(n), ctx.Queue()
+    jt = jobtypes.get("spark")
+    ev = jt.collect(jt.find(run))
     procs = [ctx.Process(target=_race, args=(DSN, db["schema"], run, did, airflow.url,
-                                             barrier, out)) for _ in range(n)]
+                                             barrier, out, ev)) for _ in range(n)]
     for p in procs:
         p.start()
     said = [out.get(timeout=120) for _ in procs]
@@ -281,3 +300,54 @@ def test_the_whole_side_judge_path_with_a_restart(db, airflow, evidence, monkeyp
     [again] = sidejudge.run_once(log=lambda m: None)
     assert again["applied"].startswith("not re-run: re-run already claimed")
     assert airflow.clears == 1
+
+
+@pytest.mark.parametrize("via", [rerun_guard.SIDE_JUDGE, rerun_guard.AIRFLOW_RETRY])
+@pytest.mark.parametrize("change", ["committed", "lookup_failure", "late", "undeclared", "new_target"])
+def test_every_dispatch_rechecks_after_judgment(db, airflow, monkeypatch, via, change):
+    from remediator import commit_check
+
+    output = dict(kind="path", identifier="local/out", rerun_safe="yes", commit_check="check")
+    declaration = dict(scheduler="airflow:test", workflow_id=DAG, task_id=TASK,
+                       external_writes="none", outputs=[output])
+    ledger.sync_outputs(db["conn"], [declaration])
+    monkeypatch.setattr(commit_check, "ask_all", lambda *a: (
+        commit_check.NOT_COMMITTED, "snapshot empty at judgment"))
+    _, d = db["play"]("skew_agg", RUN, {1: "skew_agg"}, scheduler="airflow:test",
+                      workflow_id=DAG, task_id=TASK)
+    assert d.retry
+    run = core.RunIdentity("skew_agg", RUN, 1, scheduler="airflow:test", workflow_id=DAG,
+                           task_id=TASK)
+    jt = jobtypes.get("spark")
+    ev = jt.collect(jt.find(run))
+    monkeypatch.setattr(jt, "collect", lambda *args, **kwargs: ev)
+    if change == "late":
+        ev["writes"] = {"state": "finished", "code": "write_completed"}
+    if change == "undeclared":
+        ev.setdefault("history", {})["sql_writes"] = [["path", "other"]]
+    if change == "new_target":
+        declaration["outputs"].append(dict(output, identifier="other"))
+        ledger.sync_outputs(db["conn"], [declaration])
+    verdict = {"committed": commit_check.COMMITTED, "lookup_failure": commit_check.UNKNOWN}
+    monkeypatch.setattr(commit_check, "ask_all", lambda *a: (
+        verdict.get(change, commit_check.NOT_COMMITTED), "test check"))
+    assert rerun_guard.claim(run, d.decision_id, via)[1]
+    assert airflow.clears == 0 and claims(db) == []
+    assert db["q"]("SELECT allowed FROM dispatch_audit") == [(False,)]
+
+
+def test_pause_after_native_retry_decision_stops_task_body(db, airflow, decided):
+    pytest.importorskip("airflow")
+    from types import SimpleNamespace
+    from airflow.sdk.exceptions import AirflowFailException
+    from remediator.adapters.airflow import before_retry
+
+    run, did = decided
+    airflow.state = "running"
+    assert rerun_guard.claim(run, did, rerun_guard.AIRFLOW_RETRY)[0]
+    airflow.try_number = 2
+    ledger.add_pause(db["conn"], "dag", DAG, "maintenance", "test")
+    ti = SimpleNamespace(try_number=2, run_id=RUN, dag_id=DAG, task_id=TASK, map_index=-1)
+    with pytest.raises(AirflowFailException, match="paused"):
+        before_retry({"ti": ti})
+    assert db["q"]("SELECT allowed FROM dispatch_audit ORDER BY checked_at") == [(True,), (False,)]

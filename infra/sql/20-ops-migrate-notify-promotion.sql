@@ -17,7 +17,8 @@ ALTER TABLE cascade_policy ADD CONSTRAINT cascade_policy_judge_check
 -- one of this name exists, so the new definition keeps the old name.
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'cascade_policy_one_active'
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema()
+                   AND indexname = 'cascade_policy_one_active'
                    AND indexdef LIKE '%(scope, judge)%') THEN
     DROP INDEX IF EXISTS cascade_policy_one_active;
     CREATE UNIQUE INDEX cascade_policy_one_active ON cascade_policy (scope, judge) WHERE active;

@@ -363,21 +363,20 @@ def test_evidence_that_was_not_collected_refuses_as_before(world):
     assert last(world)["rerun_evidence"] == "no_evidence"
 
 
-def test_the_evidence_is_not_asked_for_a_job_that_is_safe_or_undeclared(world):
+def test_a_completed_write_blocks_even_idempotent_or_permissive_retries(world):
     declare(world, "orders", "yes")
     world["play"]("orders", "r1", {1: "udf_oom_killed"}, mutate=wrote("finished", "write_completed"))
     world["play"]("other", "r1", {1: "udf_oom_killed"}, mutate=wrote("finished", "write_completed"))
     assert [(d["action"], d["rerun_evidence"]) for d in world["ledger"].decisions] == [
-        ("adjust", None), ("adjust", None)]
+        ("escalate", "write_completed"), ("escalate", "write_completed")]
 
 
-def test_the_strict_setting_lets_an_undeclared_job_that_wrote_nothing_run(world, monkeypatch):
-    """Under REMEDIATOR_RERUN_UNKNOWN=escalate a job that writes nothing is re-run once
-    the attempt shows it."""
+def test_undeclared_scope_cannot_be_proved_by_a_plan(world, monkeypatch):
+
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
     _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"},
                             mutate=wrote("none", "no_write_query"))
-    assert d.action == "adjust" and last(world)["rerun_evidence"] == "no_write_query"
+    assert d.action == "escalate" and last(world)["rerun_evidence"] == "evidence_off"
     _, _, d = world["play"]("skew_agg", "r2", {1: "skew_agg"},
                             mutate=wrote("started", "write_stage_started"))
     assert d.action == "escalate" and last(world)["rerun_refused"] == "not_declared_safe"
@@ -400,17 +399,14 @@ def checked(world, check="snapshot", dataset=ORDERS, safe="no"):
                             commit_check=check)
 
 
-def test_an_output_that_says_the_attempt_did_not_commit_allows_the_rerun(world, checks):
+def test_negative_snapshot_cannot_rule_out_late_commit(world, checks):
     table, calls = checks
     table["snapshot"] = "not_committed"
     checked(world)
     _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
                             mutate=wrote("started", "write_stage_started"))
-    assert d.action == "adjust"
-    assert d.reason == ("retrying with the adjustment (re-run safety is 'no', but the "
-                        "commit_check of every output (1) says this attempt did not commit: "
-                        "nothing was written)")
-    assert (last(world)["rerun_refused"], last(world)["rerun_evidence"]) == (None, "not_committed")
+    assert d.action == "escalate" and "late commit" in d.reason
+    assert last(world)["rerun_evidence"] == "write_stage_started"
     [argv] = calls                                  # asked once, about this attempt
     assert argv[:2] == ["snapshot", ORDERS] and argv[2].startswith("spark-")
 
@@ -451,13 +447,13 @@ def test_a_write_that_finished_is_not_asked_about(world, checks):
     assert last(world)["rerun_evidence"] == "write_completed"
 
 
-def test_an_attempt_that_wrote_nothing_needs_no_check(world, checks):
+def test_commit_check_overrides_plan_proof(world, checks):
     table, calls = checks
     table["snapshot"] = "committed"
     checked(world)
     _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
                             mutate=wrote("none", "write_stage_not_started"))
-    assert d.action == "adjust" and not calls
+    assert d.action == "escalate" and calls and last(world)["rerun_evidence"] == "committed"
 
 
 def test_a_check_that_breaks_keeps_the_refusal(world, checks, monkeypatch):
@@ -520,13 +516,13 @@ def test_such_a_job_is_still_rerun_when_the_attempt_never_started(world):
     assert d.action == "retry_after" and last(world)["rerun_evidence"] == "not_started"
 
 
-def test_such_a_job_can_still_be_cleared_by_its_commit_check(world, checks):
+def test_external_write_cannot_be_cleared_by_a_negative_snapshot(world, checks):
     table, _ = checks
     table["rows_of_run"] = "not_committed"
     outside(world, commit_check="rows_of_run")
     _, _, d = world["play"]("orders", "r1", {1: "udf_oom_killed"},
                             mutate=wrote("none", "no_write_query"))
-    assert d.action == "adjust" and last(world)["rerun_evidence"] == "not_committed"
+    assert d.action == "escalate" and "late commit" in d.reason
 
 
 def test_outputs_that_cannot_be_read_do_not_clear_a_job(world, monkeypatch):

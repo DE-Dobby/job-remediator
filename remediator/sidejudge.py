@@ -35,11 +35,12 @@ scheduler the decision is recorded and the row says it was not applied.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import time
 
-from remediator import config, core, governor, ledger, rerun_guard
+from remediator import config, core, ledger, rerun_guard
 
 PENDING, JUDGED, DONE = "pending", "judged", "done"
 _COLUMNS = ("queue_id", "scheduler", "workflow_id", "task_id", "job", "job_type", "run_key",
@@ -153,57 +154,34 @@ def rerun(run: core.RunIdentity) -> str:
     return f"re-run: cleared {len(cleared)} task instance(s) in Airflow"
 
 
-def _paused(run: core.RunIdentity) -> str | None:
-    """Why a re-run decided earlier must not be made now: a pause set since (the kill
-    switch is read at the re-run too, for a retry_after that waited)."""
-    earlier = core._stored_decision(run)
-    conn = ledger.connect()
-    try:
-        return governor.paused_reason(conn, run, earlier.error_code if earlier else None)
-    finally:
-        conn.close()
-
-
-def _begin(run: core.RunIdentity, decision_id: int | None) -> tuple[int | None, str | None]:
-    """Everything that must hold right before a re-run is asked for.
-
-    Returns:
-        (claim_id, None) to go ahead (claim_id is None for a scheduler that is not asked),
-        or (None, why) when the re-run must not be made. Raises when the scheduler or the
-        ledger cannot be asked: the row is tried again later, nothing was re-run.
-    """
-    held = _paused(run)
-    if held:                                         # paused since the decision was made
-        return None, held
+def _begin(run, decision_id, stack, approval=None):
+    """Validate and claim while holding the dispatch lock through the scheduler call."""
     if not run.scheduler.startswith("airflow"):
         return None, None                            # rerun() says it cannot ask
     if decision_id is None:
         return None, "the decision of this attempt is not known"
-    from remediator.jobtypes import airflow_api
-    why = rerun_guard.moved(airflow_api.task_instance(
-        run.workflow_id, run.run_key, run.task_id, run.map_index), run.attempt)
-    if why:
-        return None, why
-    return rerun_guard.claim(run, decision_id, rerun_guard.SIDE_JUDGE)
+    return rerun_guard.claim(run, decision_id, rerun_guard.SIDE_JUDGE,
+                             stack=stack, approval=approval)
 
 
 def _end(claim_id: int | None, state: str, detail: str = "") -> None:
     rerun_guard.finish(claim_id, state, detail)
 
 
-def _make(run: core.RunIdentity, decision_id: int | None, rerun, log) -> str:
+def _make(run: core.RunIdentity, decision_id: int | None, rerun, log, approval=None) -> str:
     """Re-run the task once: check, claim, ask the scheduler, write down what happened."""
-    claim_id, why = _begin(run, decision_id)
-    if why:
-        log(f"{run.workflow_id}.{run.task_id} try {run.attempt}: not re-run: {why}")
-        return f"not re-run: {why}"
-    try:
-        said = rerun(run)
-    except Exception as exc:                         # noqa: BLE001
-        _end(claim_id, "retry", f"{type(exc).__name__}: {exc}")
-        raise
-    _end(claim_id, "done" if said.startswith("re-run") else "refused", said)
-    return said
+    with contextlib.ExitStack() as stack:
+        claim_id, why = _begin(run, decision_id, stack, approval)
+        if why:
+            log(f"{run.workflow_id}.{run.task_id} try {run.attempt}: not re-run: {why}")
+            return f"not re-run: {why}"
+        try:
+            said = rerun(run)
+        except Exception as exc:                         # noqa: BLE001
+            _end(claim_id, "refused", f"clear outcome uncertain ({type(exc).__name__})")
+            raise
+        _end(claim_id, "done" if said.startswith("re-run") else "refused", said)
+        return said
 
 
 def backoff_s(tries: int) -> int:
