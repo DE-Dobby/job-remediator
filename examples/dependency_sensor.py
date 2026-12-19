@@ -1,12 +1,12 @@
 """Airflow 3 DAG helper. Import in a DAG and call inside its context."""
 
 
-def recovery_sensor(registration, *, task_id="recover_partitions", timeout=7200):
+def recovery_sensor(registration, *, task_id="recover_partitions", timeout=7200, poke_interval=60):
     """registration() returns trusted (journal, steps, jobs, files) for this run."""
     from airflow.exceptions import AirflowFailException
     from airflow.sdk import task
 
-    @task.sensor(task_id=task_id, poke_interval=60, mode="reschedule", timeout=timeout, retries=0)
+    @task.sensor(task_id=task_id, poke_interval=poke_interval, mode="reschedule", timeout=timeout, retries=0)
     def recover():
         from remediator.dependency_recovery import tick
 

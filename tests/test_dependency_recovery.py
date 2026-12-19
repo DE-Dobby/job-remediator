@@ -157,7 +157,7 @@ def test_plan_cannot_remove_input(local):
 
 
 @pytest.mark.parametrize("block", ["observe", "escalate", "external", "unsafe", "started", "cap",
-                                   "pause", "budget", "moved", "delay", "due", "allow"])
+                                   "command", "pause", "budget", "moved", "delay", "due", "allow"])
 def test_standard_dispatch(batch, monkeypatch, block):
     args, alerts = batch
     _, _, jobs, files = args
@@ -166,6 +166,8 @@ def test_standard_dispatch(batch, monkeypatch, block):
     for k, r in jobs.items():
         output = dict(kind="path", identifier=str(files[k].path), write_mode="overwrite_partition",
                       rerun_safe="yes", external_writes="unsafe" if block == "external" else "none")
+        if block == "command":
+            output["commit_check"] = "external"
         rows[r.decision_id] = dict(vars(r.run), job_id=r.decision_id, job_run_id=1,
                                    env=dr.config.ENV, state="FAILED", current_attempt=True,
                                    action="escalate" if block == "escalate" else "retry",

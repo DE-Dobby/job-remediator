@@ -25,6 +25,9 @@ logs, declare effects outside Spark, and optionally enable Slack or webhook appr
 and feedback. Run `remediator db-init` and review `external_writes` before upgrading
 acting workers. Workers need Airflow API access for the final recheck.
 
+[Plan corrected dates and recover failed partitions](docs/dependency-recovery.md#use-a-date-plan)
+walks through orders, refunds, monthly totals and a seven-day window.
+
 ## In 30 seconds
 
 No cluster, database, key or network; Python 3.10 or newer:

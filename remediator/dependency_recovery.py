@@ -37,6 +37,8 @@ class Retry:
     requires: tuple[Key, ...]
     deadline: float
     transform: Callable[[dict[Key, bytes]], bytes]
+    action: str | None = None
+    causes: tuple[Key, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,7 +103,9 @@ def _authorize(retry, file, stack):
                                               "command_ran", "side_effect_stage", "output_recorded")):
             return None, Result("held", "no safe automatic retry decision")
         outputs = row["output_snapshot"] or []
-        if len(outputs) != 1 or any(outputs[0].get(k) != v for k, v in {
+        if len(outputs) != 1 or outputs[0].get("commit_check") is not None:
+            return None, Result("held", "expected one local output without a commit hook")
+        if any(outputs[0].get(k) != v for k, v in {
             "kind": "path", "identifier": str(file.path), "external_writes": "none",
             "rerun_safe": "yes", "write_mode": "overwrite_partition",
         }.items()):
@@ -148,10 +152,22 @@ def _validate(steps, jobs, files):
             paths.add(path)
     for step in steps:
         key = step["job"], step["partition"]
+        if key not in jobs:
+            raise ValueError("unregistered step")
         retry = jobs[key]
         required = [(r["job"], r["partition"]) for r in step["requires"]]
+        if retry.action is not None or retry.causes or "action" in step or "causes" in step:
+            causes = tuple((r["job"], r["partition"]) for r in step.get("causes", []))
+            if ("causes" not in step or step.get("action") != retry.action
+                    or causes != retry.causes or len(set(causes)) != len(causes)
+                    or not set(causes).issubset(required)
+                    or retry.action != ("recompute" if required else "recollect")
+                    or bool(required) != bool(causes)):
+                raise ValueError("unreviewed action or causes")
         if (key in order or key not in files or retry.run.job != key[0]
-                or not math.isfinite(retry.deadline) or retry.decision_id <= 0
+                or not math.isfinite(retry.deadline)
+                or type(retry.decision_id) is not int or retry.decision_id <= 0
+                or len(set(retry.requires)) != len(retry.requires)
                 or len(set(required)) != len(required) or set(required) != set(retry.requires)
                 or any(k not in files or (k in jobs and k not in order) for k in required)):
             raise ValueError("plan does not match registered DAG")
@@ -199,8 +215,10 @@ def _proof(data, snapshots):
 def _advance(db, key, jobs, files, results, verified):
     retry, output = jobs[key], files[key]
     did = retry.decision_id
-    identity = json.dumps([key, asdict(retry.run), [(k, asdict(files[k])) for k in
-                           (key, *retry.requires)]], default=str)
+    contract = [key, asdict(retry.run), [(k, asdict(files[k])) for k in (key, *retry.requires)]]
+    if retry.action:
+        contract.extend([retry.action, retry.causes])
+    identity = json.dumps(contract, default=str)
     with db:
         db.execute("INSERT OR IGNORE INTO recovery VALUES (?,?,?,'waiting','',NULL)",
                    (did, identity, retry.deadline))

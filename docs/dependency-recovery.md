@@ -84,6 +84,58 @@ zero-argument callable loads the four values above for the same failed batch eac
 time. For separate success signals split independent components into separate sensors.
 Do not run a component while any of its registered prerequisites are omitted.
 
+## Use a date plan
+
+From a fresh checkout on a POSIX host with Python 3.12, run
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install '.[test]'
+python -m remediator.reprocessing_plan examples/reprocessing/net.json orders 2023-12-31 --mode corrected
+python examples/reprocessing/recover.py
+python -m pytest -q tests/test_planned_recovery.py
+```
+
+The [example](../examples/reprocessing/recover.py) has two entry points.
+The standalone comparison uses temporary files and SQLite and simulates
+authorization in its own process. It compares 182 output records per case,
+including refunds statistics and January totals. A December 31 correction
+selects net, December and seven windows ending through January 6. Opposite
+changes on December 15 and 16 select eleven partitions, four with changed
+values. The planner only knows dependencies.
+
+For a deployed, reviewed retry use the example's `registration` function
+with the [net declaration](../examples/reprocessing/net.json) beside it.
+Follow the deployment steps above first. Keep this directory and generation
+exclusive to the batch. The producer publishes each committed input once.
+
+```python
+from examples.reprocessing.recover import registration
+from remediator.dependency_recovery import publish, tick
+
+args = registration(root, day, since, deadline, run, decision_id, transform)
+files = args[-1]
+# In the respective producers
+publish(("orders", day), files["orders", day], orders_bytes)
+publish(("refunds", day), files["refunds", day], refunds_bytes)
+# In the recovery worker, or return args from the sensor callback
+results = tick(*args)
+```
+
+Here `root` is an existing resolved directory, and the caller supplies the
+failed attempt, decision and reviewed date-validating transform. Both inputs
+are pinned to v2. Only orders caused the change. The planner's `requires`
+includes refunds too. Register `Retry(..., action="recompute", causes=(orders,))`
+independently of the plan. Pin causes in planner order. A source step under
+`recollect` requires a separately authorized source retry with empty causes
+and inputs. An action describes the operation only. A new backfill or first
+attempt belongs to the normal scheduler. Never invent failed attempts.
+Use the entire planned batch only when each step has its own eligible retry.
+An unknown plan, missing registration or mismatched contract requires review
+before running. Invalid registrations raise before any dispatch. File retries
+reject configured commit hooks. No command is needed to check these outputs.
+
 ## Failure boundaries
 
 * The producer writes and syncs the data, then a JSON list containing job, partition,

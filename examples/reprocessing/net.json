@@ -1,0 +1,9 @@
+{
+  "timezone": "Asia/Seoul", "day_start": "00:00",
+  "available_from": "2023-12-01", "as_of": "2024-01-31",
+  "jobs": {
+    "orders": {"grain": "day", "depends_on": {}},
+    "refunds": {"grain": "day", "depends_on": {}},
+    "net": {"grain": "day", "depends_on": {"orders": "same", "refunds": "same"}}
+  }
+}
