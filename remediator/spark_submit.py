@@ -34,8 +34,9 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 
 from remediator import config, core, verification as checks
@@ -366,11 +367,10 @@ def _history(name: str, app_id: str | None, tail: str, url: str, emit, verified=
 
 def submit(job: str | None, args: list[str], context=None, *, spark_submit: str | None = None,
            history_url: str | None = None, echo: bool = True, env=None, run=None,
-           emit=_emit, verification=None, **given) -> Result:
+           emit=_emit, verification=None, expected_rows=None, **given) -> Result:
     """Run spark-submit with the remediator's settings applied for this job and attempt.
 
-    Ordinary submissions fall back to the given arguments when the ledger is
-    unreachable. Verified submissions require the ledger. Check Result.ok for
+    Named submissions need a readable ledger for output declarations. Check Result.ok for
     driver and output failures.
 
     Args:
@@ -385,7 +385,8 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         env: the environment of spark-submit (default: this process's).
         run: a core.RunIdentity, instead of reading one.
         emit: where log lines go (default: print, which an Airflow task logs).
-        verification: optional exclusive final append contract (docs/verification.md).
+        verification: optional final append contract (docs/verification.md).
+        expected_rows: independent post-filter count for a declared Iceberg append.
         **given: workflow_id, task_id, run_key, attempt, for a run not under Airflow.
 
     Returns:
@@ -395,17 +396,24 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     use_task_log()
     run = run or identity(job, context, **given)
     name = run.job
+    declarations = []
+    if expected_rows is not None and (type(expected_rows) is not int or expected_rows < 0
+                                      or verification is not None or not run.identified):
+        raise checks.ContractRequired("expected_rows needs a named ordinary load and nonnegative count")
     try:
         settings = (core.overrides_for(run, log=emit, verifying=True) if verification is not None
-                    else core.overrides_for(run, log=emit))
+                    else core.overrides_for(run, log=emit, declarations=declarations))
     except checks.ContractRequired:
         raise
     except Exception as exc:                   # noqa: BLE001
-        if verification is not None:
-            raise
+        if verification is not None or run.identified:
+            raise checks.ContractRequired("submission held: output declarations unavailable") from exc
         emit(f"remediator: could not read overrides, submitting as given "
              f"({type(exc).__name__}: {exc})")
         settings = {}
+    guarded = any(o.get("write_mode") == "append" for o in declarations)
+    if expected_rows is not None and not guarded:
+        raise checks.ContractRequired("expected_rows requires an append declaration")
     try:
         cmd_args, extra = apply(args, settings)
     except SubmitError as exc:
@@ -414,12 +422,16 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     program = spark_submit or os.environ.get("SPARK_SUBMIT") or "spark-submit"
     cfg = redact(config_of(parse(cmd_args)))
     emit(f"spark-submit {name}: conf {json.dumps(cfg, sort_keys=True)}")
-    with closing(checks.Reader()) as reader:
+    with closing(checks.Reader()) as reader, ExitStack() as scratch:
+        batch_path = None
         proof = None
         if verification is not None:
             try:
                 proof = checks.prepare(run, verification, cfg.get("deploy_mode"), reader)
                 extra["JR_REQUEST"] = proof["request"]
+                if checks.atomic_batch.is_atomic(proof):
+                    folder = scratch.enter_context(tempfile.TemporaryDirectory())
+                    batch_path = extra["JR_RESULT_FILE"] = os.path.join(folder, "result.json")
             except checks.ContractRequired:
                 raise
             except Exception as exc:
@@ -427,6 +439,14 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
                 emit(f"spark-submit {name}: rc=1 0s")
                 core.record_attempt(run, settings, succeeded=False, log=emit)
                 return Result(1, 0, settings, [])
+        if guarded:
+            try:
+                declared = checks.begin_declared(run, declarations, expected_rows, cfg.get("deploy_mode"))
+            except checks.DeclarationHeld as exc:
+                emit(f"remediator: submission held ({exc})")
+                core.record_attempt(run, settings, succeeded=False, log=emit)
+                raise
+            extra["JR_REQUEST"] = declared["request"]
         command = [program, *cmd_args]
         emit(f"spark-submit {name}: running {shlex.join(command[:1] + _safe(cmd_args))}")
         started, kept, rc = time.monotonic(), collections.deque(maxlen=KEEP_LINES), None
@@ -460,10 +480,14 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
             ids = set(APP_ID.findall(tail))
             try:
                 rc = checks.finish(run, proof, ids.pop() if len(ids) == 1 else None, rc, emit,
-                                   tail.splitlines(), history, reader)
+                                   tail.splitlines(), history, reader, batch_path)
             except Exception as exc:
                 emit(f"remediator: output unverified ({type(exc).__name__})")
                 rc = 1
+        elif guarded:
+            ids = set(APP_ID.findall(tail))
+            rc = checks.check_declared(run, declared, ids.pop() if len(ids) == 1 else None,
+                                       rc, history, emit)
         emit(f"spark-submit {name}: rc={rc} {seconds}s")
         try:
             core.record_attempt(run, settings, succeeded=rc == 0, log=emit)

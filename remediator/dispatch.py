@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from psycopg2.extras import RealDictCursor
 
-from remediator import commit_check, config, core, governor, jobtypes, ledger, verification
+from remediator import atomic_batch, commit_check, config, core, governor, jobtypes, ledger, verification
 from remediator.jobtypes import airflow_api
 
 
@@ -67,8 +67,14 @@ def evidence(run, row, outputs):
     proof = row.get("verification")
     if proof:
         if (not verification.matches(outputs, proof) or proof["result"] != "pristine"
-                or not proof.get("rc") or len((ev.get("task") or {}).get("submits") or []) != 1):
+                or (not proof.get("rc") and not atomic_batch.is_atomic(proof))
+                or len((ev.get("task") or {}).get("submits") or []) != 1):
             return False, "output verification held: " + proof["result"]
+        if atomic_batch.is_atomic(proof):
+            if (observed or previous.get("state") == "started" or writes.get("state") == "started"
+                    or not atomic_batch.retryable(proof)):
+                return False, "batch committed, conflicting or unavailable"
+            return True, "atomic batch still pending"
         if proof.get("authority"):
             if not verification.absence(proof, outputs):
                 return False, "final rejection or exclusive fence unavailable"

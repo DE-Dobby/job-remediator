@@ -1,10 +1,46 @@
-# Verify an exclusive Iceberg append
+# Verify declared loads and reconcile uncertain writes
 
-The Python `spark_submit.submit` wrapper accepts an optional `verification` dictionary.
-Omitting it keeps the existing exit-code behavior for ordinary jobs. Once enabled,
-keep it on every try. Run `remediator db-init` first, including on existing ledgers.
-Migration 27 adds nullable attempt evidence and reserves each table UUID for one
-first attempt in that ledger. Deploy the same code on all workers and judges.
+Run `remediator db-init` before upgrading all workers and judges. Migration 27
+adds attempt evidence and reserves each exclusive Iceberg table. Migration 28
+adds the optional PostgreSQL batch table. The wrapper now requires the ledger
+for **every named submission**, because an unavailable declaration cannot be
+distinguished from an undeclared job. Unnamed commands have no ledger identity
+and retain exit-code behavior. Always supply the scheduler identity for loads.
+
+## Without a verification argument
+
+A named `spark_submit.submit` with a declared `write_mode: append` now captures
+the catalog state before launch. It requires client mode and one Iceberg target with the
+built-in `commit_check: iceberg` and reviewed `external_writes: none`. Other
+append configurations, unreadable baselines and changed declarations are held.
+Jobs without append declarations (including undeclared reads and other
+write modes) retain their normal exit-code behavior when the ledger is available.
+
+For a clean driver exit, the reader expects a fresh append directly following
+the captured snapshot on the same table UUID. It checks the Spark application
+ID, the request property when present, and Iceberg's added record count.
+Both reads have separate ten-second limits. This proves presence, not row
+contents or end-to-end completeness. Conflicting writers or unreadable
+metadata prevent success and override learning. A nonzero exit never becomes
+success in this mode. An unchanged table without a trusted count is held as
+`output intent unverified`. It does not establish loss.
+
+The optional Python argument `expected_rows` is the independently known
+**output** count after filtering and aggregation. Use `expected_rows=0` for
+a legitimate empty or completely filtered batch, with a clean exit, one
+application ID and unchanged table or verified zero-row append. A positive
+expectation and no new rows means `missing output` at observation time. Do
+not infer this count from source size or driver logs. If no such count
+exists, omit it. An append with positive observed rows can still pass.
+Use the stronger contract below for exact results and lost responses.
+Keep the declaration immutable and use the checked Airflow retry hook.
+An ordinary attempt that failed with uncertain writes is held even if a
+later lookup is empty.
+
+## Explicit Iceberg contract
+
+The optional Python `verification` dictionary binds the full expected result.
+Use it on every attempt.
 
 ## When this contract fits
 
@@ -111,7 +147,7 @@ and the entire expected multiset. A later attempt cannot supply that evidence.
 
 ## Time and load limits
 
-Verification is off unless the wrapper receives the contract. The required
+For explicit Iceberg verification the required
 `seconds` field (integer 2–120, no default) limits **each verification phase**.
 Use 25 for a potential 20-second delay when the remaining task budget allows
 for the scan and all other work. Do not change a contract between attempts.
@@ -129,7 +165,7 @@ for the scan and all other work. Do not change a contract between attempts.
 * The old polling loop used only half the budget (about 7.5 s for 15).
   The reader now stops scheduling polls with roughly one second left
   (one quarter of shorter budgets). It waits at least 250 ms between
-  inspections, spreading up to 60 inspections across the window. A matching
+  inspections, spreading up to 30 inspections across the window. A matching
   scan also refreshes the table. These limits count inspections, not backend
   requests or catalog library retries. Completion, mismatched data and
   proved pre-write failures need no further polls after a conclusive read.
@@ -140,6 +176,18 @@ for the scan and all other work. Do not change a contract between attempts.
   seconds, then every 3 seconds within `REMEDIATOR_HISTORY_WAIT_S` (default 20).
   HTTP calls have separate timeouts. An incomplete history cannot certify
   that a write never started.
+
+The post-driver active limit is the smaller of `seconds` and
+`REMEDIATOR_ACTIVE_VERIFY_S` (integer 2–120, default 25). Raise the latter
+to 45 to retain active recovery throughout a 45-second contract. The default
+preserves a 20-second delay with a 25- or 45-second contract when scan time
+fits. A shorter cap trades late automatic completion for earlier release.
+No background process is left waiting. The attempt stores `active_seconds`
+and `review_until` (Unix seconds from the full contract). The latter is an
+observation horizon, not retry authority. Use an independent monitor to run
+the single read below near that horizon or after a catalog event. The task
+can already be held at this point. Measure task return, scheduler decision
+and later observation separately.
 
 A full Arrow scan and sorted records use memory proportional to the output
 and O(n log n) sorting time. Use this for bounded exports. An empty snapshot
@@ -189,7 +237,7 @@ execution. See [review and dispatch](review.md).
 ## Inspect a run
 
 ```sql
-SELECT job_run_id, try_number, state, verification->>'request' AS request,
+SELECT attempt_id, job_run_id, try_number, state, verification->>'request' AS request,
        verification->>'rc' AS driver_rc, verification->>'result' AS result,
        verification->>'outcome' AS recovery
 FROM attempt WHERE verification IS NOT NULL ORDER BY job_run_id, try_number;
@@ -202,23 +250,73 @@ or unverifiable output prevents success and override promotion. Raising on a
 failed result lets Remediate record the hold and send its normal notification.
 
 
-For a held attempt, check the immutable input and table UUID, then compare
-the original request and application against the current snapshot. With a
-trusted, unchanged `attempt.verification` JSON object loaded as `proof` from
-that specific attempt, run a single read-only comparison on the worker.
+From the repository root, run `python -m examples.reconcile_append 123`
+with the actual attempt ID and a read-only worker configuration. This returns
+the recorded result, the new observation, identity, timestamp and whether
+that observation is within the review window. It never writes or clears an
+Airflow task. For a full Iceberg contract, a later `complete` means the
+original append is exact now. The default presence check is weaker. Keep
+both separate from in-window automatic recovery. A pristine read cannot
+distinguish loss from delay. `rejection observed` is informational and grants
+no permission. Review the gateway and scheduler before any further action.
 
-```python
-from remediator.verification import probe
-print(probe(proof))
+## Receipt-free PostgreSQL example
+
+Use only a dedicated local ledger for this bounded example. It stores the
+**actual result** as one JSONB array in `jr_atomic_batch`. Never put sensitive
+records in this demo. The Spark driver must perform pure computation and
+write only the wrapper's local result file. No other side effects are
+allowed. Use a trusted schema and immutable rows, prohibit updates, deletes,
+table replacement and other writer protocols. Assign a stable, globally
+namespaced business key per logical input across scheduler runs and restarts.
+
+Use the same Airflow wrapper, sync policy and `before_retry` hook shown
+above. Set job-level `external_writes: none` and use this single output.
+
+```yaml
+outputs:
+  - kind: jdbc_table
+    identifier: jr_atomic_batch
+    write_mode: append
+    rerun_safe: "no"
+    write_evidence: "off"
 ```
 
-A later `complete` here means the original append is visible and exact now.
-Count it separately from in-window recovery. This comparison changes neither
-the ledger nor Airflow and cannot validate an empty no-op or other side
-effects. A pristine read cannot distinguish loss from delay. Check the
-authoritative gateway for permanent rejection and exclusive ownership.
-If no guarantee exists, keep the hold. Never clear the task or submit a
-replacement on the strength of this comparison.
+For the wrapper, replace the Iceberg contract with the following.
+
+```python
+contract = dict(run_key=context["run_id"], target="jr_atomic_batch",
+                business_key="orders/day-42", version=manifest["source_snapshot"],
+                expected=manifest["expected"], exclusive_final_append=True, seconds=10)
+```
+
+The driver prints its unique application ID and writes the computed flat records.
+
+```python
+import json, os
+print(spark.sparkContext.applicationId, flush=True)
+with open(os.environ["JR_RESULT_FILE"], "x") as stream:
+    json.dump(records, stream)
+```
+
+The wrapper validates a nonempty array up to 4 MiB against the trusted
+digest and inserts key, version, request and records together. PostgreSQL
+enforces a primary key on the business key and a separate unique request.
+On conflict the original row wins. Only equal version and full multiset can
+count as an equivalent batch. A changed version for the same key is a
+conflict, even if the data happens to match. This path uses a five-second
+statement timeout and the normal ledger connection timeout. The common
+contract field `seconds` does not bound PostgreSQL or Spark.
+
+A lost acknowledgment can be confirmed by reading the committed row. Only an
+uncertain final database call with no visible result and direct completed
+History Server evidence of no Spark write can propose a retry
+through ordinary judgment, caps, governor and dispatch. Uniqueness remains
+effective against a delayed original transaction even after the last recheck.
+A row appearing before dispatch stops the retry. Reconcile separately.
+The sink is not an exactly-once guarantee for general JDBC, Iceberg or any
+other effects. The storage example in `examples/atomic_load.py` is exercised
+by the isolated concurrency test. It does not schedule jobs.
 
 ## Local regression
 
@@ -229,3 +327,9 @@ The integration tests use a local SQLite Iceberg catalog, a subprocess Python
 driver, simulated gateway receipts and simulated History Server and scheduler
 responses. The delayed append case includes a real 20-second timer. These
 tests do not measure a Spark deployment or establish gateway enforcement.
+
+
+Run `JR_LONG_TESTS=1 python -m pytest -qs tests/test_verification.py -k live_window`
+for real timers, simulated failures and 15/25/45-second contracts. Each row
+prints contract, event, active verification, wrapper return, decision and
+read-only observation. Times are seconds from submit except active duration.

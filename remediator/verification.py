@@ -1,4 +1,4 @@
-"""One exclusive, initially pristine Iceberg table per immutable input."""
+"""Observed Iceberg appends, explicit final writes and read-only reconciliation."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from remediator import config, ledger
+from remediator import atomic_batch, config, ledger
 
 SCOPE = {
     "kind": "iceberg_table",
@@ -45,6 +45,126 @@ def digest(rows):
     return hashlib.sha256("\n".join(sorted(encoded)).encode()).hexdigest()
 
 
+def presence(table, proof):
+    """Evidence of a new current append, not an exact content guarantee."""
+    meta = table.metadata
+    current = {
+        "uuid": str(meta.table_uuid),
+        "snapshot": meta.current_snapshot_id,
+        "sequence": getattr(meta, "last_sequence_number", 0),
+    }
+    if "baseline" not in proof:
+        return current
+    before = proof["baseline"]
+    app = proof.get("app")
+    if not app or current["uuid"] != before["uuid"]:
+        return "application or table unverified"
+    expected = proof["expected_rows"]
+    if current == before:
+        if proof.get("rc"):
+            return "pristine" if not meta.snapshots and not meta.snapshot_log else "unchanged"
+        if expected == 0:
+            return "complete"
+        return "missing output" if expected else "output intent unverified"
+    snap = table.current_snapshot()
+    if not snap or snap.parent_snapshot_id != before["snapshot"]:
+        return "concurrent or unexpected snapshot"
+    summary = snap.summary.additional_properties
+    if (
+        snap.summary.operation.value != "append"
+        or summary.get("spark.app.id") != app
+        or summary.get("app-id", app) != app
+        or summary.get("jr-request", proof["request"]) != proof["request"]
+    ):
+        return "writer unverified"
+    count = int(summary.get("added-records", "0")) if "added-records" in summary else None
+    if count is None or count < 0:
+        return "row count unverified"
+    if expected is None:
+        return "complete" if count else "output intent unverified"
+    if count == 0 and expected:
+        return "missing output"
+    return "complete" if count == expected else "row count mismatch"
+
+
+class DeclarationHeld(ContractRequired):
+    """A reserved submission failed its preflight."""
+
+
+def begin_declared(run, outputs, expected, deploy_mode):
+    from dataclasses import replace
+
+    output = outputs[0]
+    proof = {
+        "presence_only": True,
+        "request": uuid.uuid4().hex,
+        "result": "unverified",
+        "expected_rows": expected,
+        "outputs": outputs,
+        "contract": {"target": output["identifier"], "seconds": 10},
+    }
+    with closing(ledger.connect()) as conn:
+        ids = ledger.ensure_run(conn, run)
+        save(conn, ids, run, proof, reserve=True)
+
+        def reject(reason):
+            proof["result"] = reason
+            save(conn, ids, run, proof)
+            raise DeclarationHeld(reason)
+
+        if deploy_mode != "client":
+            reject("declared append requires a synchronous client")
+        if (
+            len(outputs) != 1
+            or output["kind"] != "iceberg_table"
+            or output["commit_check"] != "iceberg"
+            or config.commit_check_command("iceberg")
+            or output.get("external_writes") != "none"
+        ):
+            reject("unsupported append declaration")
+        baseline = probe(proof)
+        if not isinstance(baseline, dict):
+            reject("append baseline unavailable")
+        proof["baseline"] = baseline
+        if run.attempt > 1:
+            prev = ledger.verification_for(conn, ids, replace(run, attempt=run.attempt - 1))
+            if (
+                not prev
+                or not prev.get("presence_only")
+                or prev.get("prewrite") not in ("no_write_query", "write_stage_not_started")
+                or prev["result"] != "pristine"
+                or prev["baseline"] != baseline
+                or prev["outputs"] != outputs
+                or prev["expected_rows"] != expected
+                or not execution_checked(conn, ids, run)
+            ):
+                reject("append retry not checked or contract changed")
+        save(conn, ids, run, proof)
+    return proof
+
+
+def check_declared(run, proof, app, rc, history, emit):
+    proof.update(app=app, rc=rc)
+    target = proof["contract"]["target"]
+    observed = (history or {}).get("sql_writes") or []
+    writes = (history or {}).get("write_evidence") or {}
+    result = probe(proof) if rc is not None else "driver termination unverified"
+    if rc and writes.get("state") == "none":
+        proof["prewrite"] = writes.get("code")
+    if set(map(tuple, observed)) - {("iceberg_table", target)}:
+        result = "undeclared Spark write"
+    elif rc and result == "complete":
+        result = "append observed after failure"
+    with closing(ledger.connect()) as conn:
+        ids = ledger.ensure_run(conn, run)
+        if ledger.job_outputs(conn, ids.job_id, ledger.now(conn)) != proof["outputs"]:
+            result = "output declaration changed"
+        proof["result"] = result
+        save(conn, ids, run, proof)
+    emit(f"remediator: declared append presence {result}")
+    return 0 if result == "complete" else rc or 1
+
+
 def inspect_table(proof):
     from remediator.iceberg_check import _load_catalog
 
@@ -52,6 +172,8 @@ def inspect_table(proof):
     catalog, *name = spec["target"].split(".")
     table = _load_catalog(catalog).load_table(tuple(name))
     meta = table.metadata
+    if proof.get("presence_only"):
+        return presence(table, proof)
     if str(meta.table_uuid) != spec["table_uuid"]:
         return "table replaced"
     if (
@@ -96,7 +218,50 @@ def inspect_table(proof):
 
 
 UNAVAILABLE = "verification unavailable or timed out"
-MAX_READS = 60
+MAX_READS = 30
+
+
+def active_budget(seconds):
+    cap = int(os.getenv("REMEDIATOR_ACTIVE_VERIFY_S", "25"))
+    if not 2 <= cap <= 120:
+        raise ValueError("invalid active verification limit")
+    return min(seconds, cap)
+
+
+def reconcile(attempt_id):
+    """One independent read. It never grants a retry or changes scheduler state."""
+    with closing(ledger.connect()) as conn:
+        conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            cur.execute("SELECT verification FROM attempt WHERE attempt_id=%s", (attempt_id,))
+            row = cur.fetchone()
+    if not row or not row[0] or not row[0].get("contract"):
+        raise ContractRequired("no recorded output contract")
+    proof = row[0]
+    fenced = (
+        not proof.get("presence_only")
+        and not atomic_batch.is_atomic(proof)
+        and proof.get("rc")
+        and receipt_matches(proof)
+    )
+    if proof.get("presence_only") and "baseline" not in proof:
+        raise ContractRequired("no recorded baseline")
+    seen = probe(proof)
+    if seen == "pristine" and fenced:
+        seen = "rejection observed"
+    observed_at = time.time()
+    return {
+        "recorded": proof["result"],
+        "presence_only": proof.get("presence_only", False),
+        "observed": seen,
+        "request": proof["request"],
+        "target": proof["contract"]["target"],
+        "version": proof["contract"].get("version"),
+        "active_seconds": proof.get("active_seconds"),
+        "within_review_window": observed_at <= proof.get("review_until", 0),
+        "observed_at": observed_at,
+        "read_only": True,
+    }
 
 
 class Reader:
@@ -116,7 +281,8 @@ class Reader:
             self.process = None
 
     def read(self, proof, *, preflight=False, wait=False):
-        deadline = time.monotonic() + proof["contract"]["seconds"]
+        seconds = proof["contract"]["seconds"]
+        deadline = time.monotonic() + (active_budget(seconds) if wait else seconds)
 
         def remaining():
             # Leave time for forced cleanup, including on startup or scan stalls.
@@ -157,6 +323,8 @@ class Reader:
 
 
 def probe(proof, wait=False):
+    if atomic_batch.is_atomic(proof):
+        return atomic_batch.read(proof)
     with closing(Reader()) as reader:
         return reader.read(proof, wait=wait)
 
@@ -185,7 +353,8 @@ def matches(outputs, proof):
         len(outputs or []) == 1
         and outputs == proof["outputs"]
         and outputs[0]["identifier"] == proof["contract"].get("target")
-        and SCOPE.items() <= outputs[0].items()
+        and (atomic_batch.SCOPE if atomic_batch.is_atomic(proof) else SCOPE).items()
+        <= outputs[0].items()
     )
 
 
@@ -227,6 +396,18 @@ def receipt_matches(proof):
     return json.dumps(receipt, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
+def execution_checked(conn, ids, run):
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT FROM attempt a JOIN failures f USING (attempt_id)
+                        JOIN decision d USING (failure_id) JOIN dispatch_audit x ON x.decision_id=d.decision_id
+                        WHERE a.job_run_id=%s AND a.generation=%s AND a.try_number=%s
+                        AND x.via='before_execute' AND x.allowed""",
+            (ids.job_run_id, run.generation, run.attempt - 1),
+        )
+        return cur.fetchone() is not None
+
+
 def prepare(run, contract, deploy_mode, reader):
     from dataclasses import replace
 
@@ -240,6 +421,8 @@ def prepare(run, contract, deploy_mode, reader):
             "contract": {},
         }
         save(conn, ids, run, proof, reserve=True)
+        atomic = contract.get("target") == atomic_batch.TARGET
+        identity = "business_key" if atomic else "table_uuid"
         if (
             deploy_mode != "client"
             or config.commit_check_command("iceberg")
@@ -252,7 +435,7 @@ def prepare(run, contract, deploy_mode, reader):
                 "run_key",
                 "version",
                 "target",
-                "table_uuid",
+                identity,
                 "expected",
                 "seconds",
                 "exclusive_final_append",
@@ -263,55 +446,83 @@ def prepare(run, contract, deploy_mode, reader):
             or not 2 <= contract["seconds"] <= 120
             or not all(
                 isinstance(contract[k], str) and contract[k].strip()
-                for k in ("version", "target", "table_uuid", "expected")
+                for k in ("version", "target", identity, "expected")
             )
             or not re.fullmatch("[0-9a-f]{64}", contract["expected"])
-            or len(contract["target"].split(".")) < 3
+            or (not atomic and len(contract["target"].split(".")) < 3)
+            or (atomic and contract["expected"] == digest([]))
         ):
             raise ValueError("invalid verification contract")
+        active_budget(contract["seconds"])
         proof["contract"] = dict(contract)
         if not matches(outputs, proof):
-            raise ValueError("one reviewed exclusive Iceberg append required")
+            raise ValueError("one reviewed exclusive output required")
         if run.attempt > 1:
             prev = ledger.verification_for(conn, ids, replace(run, attempt=run.attempt - 1))
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT FROM attempt a JOIN failures f USING (attempt_id)
-                               JOIN decision d USING (failure_id) JOIN dispatch_audit x ON x.decision_id=d.decision_id
-                               WHERE a.job_run_id=%s AND a.generation=0 AND a.try_number=%s
-                               AND x.via='before_execute' AND x.allowed""",
-                    (ids.job_run_id, run.attempt - 1),
-                )
-                if (
-                    cur.fetchone() is None
-                    or not prev
-                    or prev["contract"] != contract
-                    or prev["outputs"] != outputs
-                ):
-                    raise ValueError("retry not checked or contract changed")
+            if (
+                not execution_checked(conn, ids, run)
+                or not prev
+                or prev["contract"] != contract
+                or prev["outputs"] != outputs
+            ):
+                raise ValueError("retry not checked or contract changed")
             # The preflight below rechecks the same table after the receipt.
-            if prev.get("authority"):
+            if atomic:
+                if not atomic_batch.retryable(prev):
+                    raise ValueError("batch no longer pending")
+            elif prev.get("authority"):
                 if not receipt_matches(prev):
                     raise ValueError("final receipt unavailable")
             elif prev.get("prewrite") not in ("no_write_query", "write_stage_not_started"):
                 raise ValueError("missing pre-write proof")
-        if reader.read(proof, preflight=True) != "pristine":
+        if atomic:
+            if atomic_batch.read(proof) not in ("pristine", "equivalent batch"):
+                raise ValueError("conflicting business key")
+        elif reader.read(proof, preflight=True) != "pristine":
             raise ValueError("target not pristine or unavailable")
         save(conn, ids, run, proof)
         return proof
 
 
-def finish(run, proof, app, rc, emit, lines, history, reader):
+def finish_batch(run, proof, history, path, emit):
+    result = "computation failed or unexpected write"
+    with closing(ledger.connect()) as conn:
+        ids = ledger.ensure_run(conn, run)
+        outputs = ledger.job_outputs(conn, ids.job_id, ledger.now(conn))
+        writes = (history or {}).get("write_evidence") or {}
+        if (
+            matches(outputs, proof)
+            and proof["rc"] == 0
+            and proof["app"]
+            and not (history or {}).get("sql_writes")
+            and writes.get("state") not in ("started", "finished")
+        ):
+            result = atomic_batch.finish(proof, path)
+            if result in ("complete", "equivalent batch"):
+                proof["outcome"] = "batch confirmed" if result == "complete" else result
+                result = "complete"
+        proof["result"] = result
+        save(conn, ids, run, proof)
+    emit(f"remediator: atomic output {proof.get('outcome', result)}")
+    return 0 if result == "complete" else proof["rc"] or 1
+
+
+def finish(run, proof, app, rc, emit, lines, history, reader, batch_path=None):
     proof.update(app=app, rc=rc)
     writes = (history or {}).get("write_evidence") or {}
     if (
-        rc
+        rc is not None
         and app
         and writes.get("state") == "none"
         and writes.get("code") in ("no_write_query", "write_stage_not_started")
     ):
         proof["prewrite"] = writes["code"]
+    if atomic_batch.is_atomic(proof):
+        return finish_batch(run, proof, history, batch_path, emit)
+    start = time.monotonic()
+    proof["review_until"] = time.time() + proof["contract"]["seconds"]
     result = reader.read(proof, wait=True) if rc is not None else UNAVAILABLE
+    proof["active_seconds"] = round(time.monotonic() - start, 3)
     if result == "fenced pristine":
         proof["authority"] = True
         result = "pristine"
@@ -348,7 +559,8 @@ def finish(run, proof, app, rc, emit, lines, history, reader):
 def observe(data, poll, deadline):
     # Reserve time for the final read, Arrow conversion and process shutdown.
     stop = deadline - min(1.0, data["contract"]["seconds"] / 4)
-    interval = max(0.25, (stop - time.monotonic()) / (MAX_READS - 1))
+    # Fast initial checks, then distribute the remaining reads over the window.
+    interval = 0.25
     for index in range(MAX_READS):
         fenced = poll and data.get("rc") and receipt_matches(data)
         try:
@@ -367,6 +579,7 @@ def observe(data, poll, deadline):
             or index == MAX_READS - 1
         ):
             return answer
+        interval = max(interval, remaining / (MAX_READS - index - 1)) if index >= 3 else interval
         time.sleep(min(interval, remaining))
     return UNAVAILABLE
 

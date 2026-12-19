@@ -116,7 +116,7 @@ remediator spark-submit --job orders_daily -- \
     --master local[4] --driver-memory 2g /opt/jobs/orders.py --date {{ ds }}
 ```
 
-The wrapper exits with spark-submit's exit code, so the task fails as it did.
+The wrapper also checks [declared append results](verification.md). Always check the wrapper result.
 
 What it does, in order:
 
@@ -124,7 +124,7 @@ What it does, in order:
    that succeeded with them, and the ones the last failure was judged to need) and writes
    them into the arguments: `executor.memory` replaces `--executor-memory`, `conf.<key>`
    replaces that `--conf`, and so on. Everything else in the command line is left as it
-   is. A ledger that cannot be read never stops the job: it runs as given.
+   is. A named submission requires a readable ledger to check for append declarations.
 2. Knows what it runs with: the arguments, `--properties-file` and `spark-defaults.conf`
    (from `SPARK_CONF_DIR`, else `SPARK_HOME/conf`); a memory nobody set is taken as
    Spark's default, 1g. The rules step from these values (1g to 2g, 4g to 8g).

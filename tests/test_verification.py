@@ -71,15 +71,15 @@ table=load_catalog("checks").load_table("sales.export")
 rows=json.loads(sys.argv[1])
 if rows:
     table.append(pa.Table.from_pylist(rows),snapshot_properties={
-      "jr-request":os.environ["JR_REQUEST"],"jr-input":sys.argv[2],"spark.app.id":"local-1234567890123"})
+      "jr-request":os.environ.get("JR_REQUEST","plain"),"jr-input":sys.argv[2],"spark.app.id":"local-1234567890123"})
 else:
-    print("JR_EMPTY",os.environ["JR_REQUEST"],sys.argv[2])
+    print("JR_EMPTY",os.environ.get("JR_REQUEST","plain"),sys.argv[2])
 if int(sys.argv[3]):
     print("java.net.SocketException: Connection reset")
 sys.exit(int(sys.argv[3]))
 """)
 
-    def submit(rows, rc=0, attempt=1, version="input-v2"):
+    def submit(rows, rc=0, attempt=1, version="input-v2", ordinary=False, expected=None):
         lines = []
         run = core.RunIdentity(
             "orders",
@@ -95,7 +95,7 @@ sys.exit(int(sys.argv[3]))
             run=run,
             spark_submit=sys.executable,
             emit=lines.append,
-            verification=spec,
+            **({"expected_rows": expected} if ordinary else {"verification": spec}),
         )
         if not res.ok:
             path = tmp_path / tasklog.unit_name(run)
@@ -249,8 +249,9 @@ def test_invalid_contract_never_launches(job, field, value):
 
 
 @needs_db
-@pytest.mark.parametrize("direct", [True, False])
-def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch, direct):
+@pytest.mark.parametrize("direct,seconds", [(True, 15), (True, 25), (True, 45), (False, 5)])
+def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch, direct, seconds):
+    job[1]["seconds"] = seconds
     from remediator.jobtypes.spark import collector
 
     if direct:
@@ -321,7 +322,7 @@ def test_observation_window_and_load(monkeypatch):
         reads.clear()
         data = {"contract": {"seconds": seconds}, "rc": 1}
         assert v.observe(data, True, seconds) == "pristine"
-        assert len(reads) <= 60
+        assert len(reads) <= v.MAX_READS
         assert all(b - a >= 0.249 for a, b in itertools.pairwise(reads))
         assert seconds - 1.25 <= reads[-1] < seconds
 
@@ -385,7 +386,9 @@ def test_post_deadline_comparison_does_not_recover(job, db):
             "spark.app.id": proof["app"],
         },
     )
-    assert v.probe(proof) == "complete"
+    report = v.reconcile(db["q"]("SELECT attempt_id FROM attempt")[0][0])
+    assert report["observed"] == "complete" and report["read_only"]
+    assert report["recorded"] == "pristine"
     assert db["q"]("SELECT state, verification->>'result' FROM attempt") == [("FAILED", "pristine")]
     assert len(table.refresh().metadata.snapshots) == 1
 
@@ -453,3 +456,339 @@ def test_receipt_rejects_duplicate_fields_and_links(tmp_path, monkeypatch):
     (tmp_path / "other").write_text(payload)
     path.symlink_to(tmp_path / "other")
     assert not v.receipt_matches(proof)
+
+
+@needs_db
+@pytest.mark.parametrize("fault", ["lost", "ack", "late", "changed", "paused", "unknown"])
+def test_atomic_adapter(db, job, airflow, tmp_path, monkeypatch, fault):
+    import psycopg2
+
+    sdk = pytest.importorskip("airflow.sdk")
+    from airflow.sdk.exceptions import AirflowFailException
+
+    from remediator import atomic_batch as batch
+    from remediator.adapters.airflow import Remediate, before_retry
+
+    submit, spec, _ = job
+    spec.pop("table_uuid")
+    spec.update(target=batch.TARGET, business_key="daily/orders")
+    ledger.sync_outputs(
+        db["conn"],
+        [
+            {
+                "scheduler": config.SCHEDULER,
+                "workflow_id": DAG,
+                "task_id": TASK,
+                "external_writes": "none",
+                "outputs": [batch.SCOPE],
+            }
+        ],
+    )
+    (tmp_path / "driver.py").write_text("""
+import os,sys,pathlib
+print("local-1234567890123")
+pathlib.Path(os.environ["JR_RESULT_FILE"]).write_text(sys.argv[1])
+""")
+    monkeypatch.setattr(config, "WRITE_EVIDENCE", "on")
+    if fault != "unknown":
+        from remediator.jobtypes.spark import collector
+
+        monkeypatch.setenv("REMEDIATOR_HISTORY_URL", "mock")
+        monkeypatch.setattr(
+            collector,
+            "history",
+            lambda path: (
+                {"id": "local-1234567890123", "attempts": [{"completed": True}]}
+                if path == "applications/local-1234567890123"
+                else []
+            ),
+        )
+    original = batch.publish
+
+    def disconnect(proof, records):
+        monkeypatch.setattr(batch, "publish", original)
+        if fault == "ack":
+            original(proof, records)
+        raise psycopg2.OperationalError("lost connection")
+
+    monkeypatch.setattr(batch, "publish", disconnect)
+    _run, result = submit(ROWS)
+    assert result.ok == (fault == "ack")
+    proof = db["q"]("SELECT verification FROM attempt")[0][0]
+    if fault == "unknown":
+        assert not core.judge(_run).retry
+        return
+    if fault == "ack":
+        assert batch.read(proof) == "complete"
+        return
+    ti = SimpleNamespace(dag_id=DAG, task_id=TASK, run_id=RUN, try_number=1, map_index=-1)
+    ctx = {"ti": ti, "run_id": RUN}
+    policy = Remediate("orders", mode="sync")
+    out = policy.evaluate(RuntimeError(), 1, 2, ctx)
+    assert out.action == sdk.RetryAction.RETRY, out.reason
+    ti.try_number = airflow.try_number = 2
+    airflow.state = "running"
+    if fault in ("late", "paused"):
+        if fault == "late":
+            original(proof, ROWS)
+        else:
+            from remediator import governor
+
+            monkeypatch.setattr(
+                governor, "check", lambda *a, **kw: SimpleNamespace(reason="paused")
+            )
+        with pytest.raises(AirflowFailException):
+            before_retry(ctx, task_log=True)
+        return
+    before_retry(ctx, task_log=True)
+    if fault == "changed":
+        spec["version"] = "next"
+    assert submit(ROWS, attempt=2)[1].ok == (fault == "lost")
+    assert db["q"]("SELECT records FROM jr_atomic_batch") == ([(ROWS,)] if fault == "lost" else [])
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "rows,count,result",
+    [
+        (ROWS, None, "complete"),
+        ([], None, "output intent unverified"),
+        ([], 0, "complete"),
+        ([], 2, "missing output"),
+        (ROWS, 0, "row count mismatch"),
+    ],
+)
+def test_default_append(db, job, rows, count, result):
+    run, res = job[0](rows, ordinary=True, expected=count)
+    assert res.ok == (result == "complete")
+    assert db["q"]("SELECT verification->>'result' FROM attempt") == [(result,)]
+    if not res.ok:
+        assert not core.judge(run).retry
+        with pytest.raises(v.ContractRequired):
+            core.record_attempt(run, {}, True)
+
+
+@needs_db
+def test_ordinary_read_only(db, job):
+    ledger.sync_outputs(db["conn"], [])
+    assert job[0]([], ordinary=True)[1].ok
+
+
+@needs_db
+def test_atomic_race_and_restart(db):
+    import subprocess
+
+    from psycopg2.extensions import make_dsn
+
+    env = dict(
+        os.environ,
+        REMEDIATOR_DB_DSN=make_dsn(
+            os.environ["REMEDIATOR_TEST_DSN"], options="-c search_path=" + db["schema"]
+        ),
+    )
+
+    def start(version, request):
+        return subprocess.Popen(
+            [sys.executable, "-m", "examples.atomic_load", "orders", version, request],
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    def result(proc):
+        stdout, _ = proc.communicate(timeout=15)
+        assert proc.returncode == 0
+        return stdout.strip()
+
+    writers = [start("one", str(i)) for i in range(6)]
+    results = [result(proc) for proc in writers]
+    assert results.count("complete") == 1
+    assert results.count("equivalent batch") == 5
+    owner = str(results.index("complete"))
+    assert result(start("one", owner)) == "complete"
+    assert result(start("two", "different")) == "conflict"
+    assert db["q"](
+        "SELECT input_version,request_id,jsonb_array_length(records) FROM jr_atomic_batch"
+    ) == [("one", owner, 2)]
+
+
+@needs_db
+def test_missing_unique_constraint_blocks_batch(db):
+    from remediator import atomic_batch as batch
+
+    db["q"]("ALTER TABLE jr_atomic_batch DROP CONSTRAINT jr_atomic_batch_pkey; SELECT 1")
+    assert (
+        batch.read({"request": "abc", "contract": {"business_key": "key"}})
+        == "batch constraints unavailable"
+    )
+
+
+@needs_db
+@pytest.mark.skipif(os.getenv("JR_LONG_TESTS") != "1", reason="opt-in wall clock experiment")
+@pytest.mark.parametrize(
+    "seconds,event", [(15, "late"), (25, "receipt"), (45, "absent"), (45, "wrong"), (45, "late")]
+)
+def test_live_window(db, job, tmp_path, monkeypatch, seconds, event):
+    import threading
+    import time
+
+    import pyarrow as pa
+
+    monkeypatch.setenv("REMEDIATOR_ACTIVE_VERIFY_S", "25")
+    submit, spec, table = job
+    spec["seconds"] = seconds
+    readers = []
+    original = v.Reader.read
+
+    def observe(self, proof, **kwargs):
+        if kwargs.get("wait") and not readers:
+
+            def deliver():
+                if event == "late":
+                    table.append(
+                        pa.Table.from_pylist(ROWS),
+                        snapshot_properties={
+                            "jr-request": proof["request"],
+                            "jr-input": spec["version"],
+                            "spark.app.id": proof["app"],
+                        },
+                    )
+                elif event in ("receipt", "wrong"):
+                    path = tmp_path / (proof["request"] + ".json")
+                    pending = tmp_path / "pending"
+                    pending.write_text(
+                        json.dumps(
+                            {
+                                "request": proof["request"] if event == "receipt" else "other",
+                                "contract": spec,
+                                "state": "terminal_absent_fenced_exclusive",
+                            }
+                        )
+                    )
+                    pending.rename(path)
+
+            timer = threading.Timer(20, deliver)
+            readers.append(timer)
+            timer.start()
+        return original(self, proof, **kwargs)
+
+    monkeypatch.setattr(v.Reader, "read", observe)
+    start = time.monotonic()
+    try:
+        run, res = submit([], 1)
+        returned = time.monotonic() - start
+        decision = None if res.ok else core.judge(run)
+        decided = time.monotonic() - start
+    finally:
+        for timer in readers:
+            timer.join()
+    attempt, proof = db["q"]("SELECT attempt_id, verification FROM attempt")[0]
+    comparison = v.reconcile(attempt)
+    print(
+        seconds,
+        event,
+        proof["active_seconds"],
+        round(returned, 2),
+        round(decided, 2),
+        comparison["observed"],
+    )
+    assert proof["active_seconds"] <= min(25, seconds)
+    assert res.ok == (event == "late" and seconds > 20)
+    if decision:
+        assert decision.retry == (event == "receipt")
+    assert len(table.refresh().metadata.snapshots) == int(event == "late")
+    assert comparison["observed"] == {"late": "complete", "receipt": "rejection observed"}.get(
+        event, "pristine"
+    )
+
+
+@needs_db
+def test_default_append_failure_never_replayed(db, job):
+    run, res = job[0]([], 1, ordinary=True)
+    assert not res.ok and not core.judge(run).retry
+    with pytest.raises(v.ContractRequired):
+        job[0](ROWS, attempt=2, ordinary=True)
+    assert not job[2].refresh().metadata.snapshots
+
+
+@needs_db
+def test_default_unreadable_result(db, job, monkeypatch):
+    probe = v.probe
+    monkeypatch.setattr(
+        v, "probe", lambda proof: v.UNAVAILABLE if "baseline" in proof else probe(proof)
+    )
+    run, result = job[0](ROWS, ordinary=True)
+    assert not result.ok and not core.judge(run).retry
+    assert db["q"]("SELECT verification->>'result' FROM attempt") == [(v.UNAVAILABLE,)]
+
+
+@needs_db
+@pytest.mark.parametrize("count", [None, 0])
+def test_default_previous_snapshot_is_not_current_output(job, count):
+    import pyarrow as pa
+
+    job[2].append(
+        pa.Table.from_pylist(ROWS), snapshot_properties={"spark.app.id": "local-1234567890123"}
+    )
+    assert job[0]([], ordinary=True, expected=count)[1].ok == (count == 0)
+
+
+@needs_db
+def test_read_only_example(db, job):
+    import subprocess
+
+    from psycopg2.extensions import make_dsn
+
+    assert job[0](ROWS, 1)[1].ok
+    ident = db["q"]("SELECT attempt_id FROM attempt")[0][0]
+    env = dict(
+        os.environ,
+        REMEDIATOR_DB_DSN=make_dsn(
+            os.environ["REMEDIATOR_TEST_DSN"], options="-c search_path=" + db["schema"]
+        ),
+    )
+    output = subprocess.check_output(
+        [sys.executable, "-m", "examples.reconcile_append", str(ident)],
+        env=env,
+        text=True,
+        timeout=10,
+    )
+    record = json.loads(output)
+    assert record["read_only"] and record["observed"] == "complete" and not record["presence_only"]
+
+
+@needs_db
+@pytest.mark.parametrize("seconds", [15, 25, 45])
+@pytest.mark.parametrize("empty", [False, True])
+def test_fast_controls(db, job, monkeypatch, seconds, empty):
+    job[1]["seconds"] = seconds
+    if empty:
+        from remediator.jobtypes.spark import collector
+
+        monkeypatch.setattr(config, "WRITE_EVIDENCE", "on")
+        monkeypatch.setenv("REMEDIATOR_HISTORY_URL", "mock")
+        monkeypatch.setattr(
+            collector,
+            "history",
+            lambda path: (
+                {"id": "local-1234567890123", "attempts": [{"completed": True}]}
+                if path == "applications/local-1234567890123"
+                else []
+            ),
+        )
+    _, result = job[0]([] if empty else ROWS)
+    proof = db["q"]("SELECT verification FROM attempt")[0][0]
+    assert result.ok == (not empty)
+    assert proof["result"] == ("missing output" if empty else "complete")
+    assert proof["active_seconds"] < 5
+
+
+@needs_db
+def test_default_baseline_failure_prevents_submit(db, job, monkeypatch):
+    monkeypatch.setattr(v, "probe", lambda proof: v.UNAVAILABLE)
+    with pytest.raises(v.DeclarationHeld):
+        job[0](ROWS, ordinary=True)
+    assert not job[2].refresh().metadata.snapshots
+    assert db["q"]("SELECT state,verification->>'result' FROM attempt") == [
+        ("FAILED", "append baseline unavailable")
+    ]

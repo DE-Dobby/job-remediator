@@ -31,7 +31,7 @@ def stub(monkeypatch, tmp_path):
     """A fake spark-submit, a recording ledger, and a log directory."""
     prog = fakespark.make(tmp_path)
     state = {"settings": {}, "recorded": [], "lines": []}
-    monkeypatch.setattr(core, "overrides_for", lambda run, log=print: state["settings"])
+    monkeypatch.setattr(core, "overrides_for", lambda run, log=print, **kw: state["settings"])
     monkeypatch.setattr(core, "record_attempt",
                         lambda run, settings, succeeded, log=print:
                         state["recorded"].append((dict(settings), succeeded)))
@@ -227,12 +227,12 @@ def test_a_missing_program_is_a_failure_with_no_exit_code(stub):
     assert airflow_log.SUBMIT_RE.match(stub["lines"][-1])
 
 
-def test_the_job_still_runs_when_the_ledger_cannot_be_read(stub, monkeypatch):
-    def broken(run, log=print):
+def test_named_job_requires_declarations(stub, monkeypatch):
+    def broken(run, log=print, **kw):
         raise RuntimeError("ledger down")
     monkeypatch.setattr(core, "overrides_for", broken)
-    res = stub["go"](["--master", "local", "job.py"], rc=0, output="")
-    assert res.ok and any("could not read overrides" in ln for ln in stub["lines"])
+    with pytest.raises(ValueError, match="declarations unavailable"):
+        stub["go"](["--master", "local", "job.py"], rc=0, output="")
 
 
 def test_an_override_with_no_place_is_not_submitted_half_applied(stub):

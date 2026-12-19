@@ -41,7 +41,7 @@ import datetime
 import fnmatch
 from typing import Callable
 
-from remediator import (advice, candidates, commit_check, config, governor, jev, jobtypes,
+from remediator import (advice, atomic_batch, candidates, commit_check, config, governor, jev, jobtypes,
                         ledger, llm_judge, model, notify, promotion, rules, shadow, verification)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
@@ -363,7 +363,7 @@ def _back_up(sd: dict, cls: dict) -> tuple[dict, str]:
 
 # ---------------------------------------------------------------- the three calls
 
-def overrides_for(run: RunIdentity, log=print, *, verifying=False) -> dict[str, str]:
+def overrides_for(run: RunIdentity, log=print, *, verifying=False, declarations=None) -> dict[str, str]:
     """Return the settings this attempt should be submitted with, as {target_path: value}.
 
     They are the job's verified overrides (an earlier run succeeded with them) plus
@@ -385,7 +385,8 @@ def overrides_for(run: RunIdentity, log=print, *, verifying=False) -> dict[str, 
         ids = ledger.ensure_run(conn, run)
         if run.attempt > 1:
             previous = dataclasses.replace(run, attempt=run.attempt - 1)
-            if not verifying and ledger.verification_for(conn, ids, previous):
+            prior = None if verifying else ledger.verification_for(conn, ids, previous)
+            if prior and not (declarations is not None and prior.get("presence_only")):
                 raise verification.ContractRequired("verified retry requires the original contract")
             reconcile(conn, run, ids, log)
         rows = ledger.read_overrides(conn, ids)
@@ -404,6 +405,10 @@ def overrides_for(run: RunIdentity, log=print, *, verifying=False) -> dict[str, 
                 del settings[sd["target_path"]]        # the job's own value
             else:
                 settings[sd["target_path"]] = sd["to_value"]
+        if declarations is not None:
+            declarations.extend(ledger.job_outputs(conn, ids.job_id, ledger.now(conn)))
+            if run.attempt > 1 and prior and prior["outputs"] != declarations:
+                raise verification.ContractRequired("output declaration changed")
         decision_id = ledger.begin_attempt(conn, ids, run, settings)
     finally:
         conn.close()
@@ -872,11 +877,21 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             w = _written(jt, ev, cls)
             ambiguous = cls["error_code"] in ("connection_lost", "commit_state_unknown")
             if (not verification.matches(outputs, proof) or proof["result"] != "pristine"
-                    or not proof.get("rc") or ev.get("live") or ev.get("state") != "FAILED"
+                    or (not proof.get("rc") and not atomic_batch.is_atomic(proof))
+                    or ev.get("live") or ev.get("state") != "FAILED"
                     or signal or w["verdict"] == "some" or w["code"] == "still_running"
                     or (ev.get("writes") or {}).get("state") == "finished"
                     or len((ev.get("task") or {}).get("submits") or []) != 1):
                 hold = "output verification held: " + proof["result"]
+            elif atomic_batch.is_atomic(proof):
+                if (not stepdown and not (ev.get("history") or {}).get("sql_writes")
+                        and (ev.get("writes") or {}).get("state") != "started"
+                        and atomic_batch.retryable(proof)):
+                    certified = True
+                    sug = {"action": rules.RETRY}
+                    rule, retryable = {"action": rules.RETRY, "source": "atomic batch"}, True
+                else:
+                    hold = "atomic batch unavailable, committed or conflicting"
             elif proof.get("authority") and verification.absence(proof, outputs):
                 certified = True
                 if ambiguous and not stepdown:
@@ -918,7 +933,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         refused = note = write_seen = None
         if proof and snapshot != outputs:
             stop = "output declaration changed during verification"
-        if certified and not stop:
+        if certified and not stop and atomic_batch.is_atomic(proof):
+            note, write_seen = "atomic business key and input checked", "atomic_batch"
+        elif certified and not stop:
             note, write_seen = "terminal rejection and exclusive fence confirmed", "final_absence"
         elif not stop:
             stop, refused, note, write_seen = _rerun_check(
