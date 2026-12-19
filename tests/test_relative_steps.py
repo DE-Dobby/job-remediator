@@ -104,8 +104,8 @@ def test_step_back(rule, value, original, back):
 # What fixed each reproduction job on the cluster (docs/limitations.md, the seed's
 # comments), and the value the rule now gives it from the job's own setting.
 FIXED_BY = {
-    "skew_agg": ("heap", "executor.memory", "640m", "1g"),
-    "driver_broadcast": ("driver", "driver.memory", "1g", "1536m"),
+    "skew_agg": ("heap", "executor.memory", "640m", "1280m"),
+    "driver_broadcast": ("driver", "driver.memory", "1g", "2g"),
     "udf_pyspark_memory": ("python_mem", "conf.spark.executor.pyspark.memory", "256m", "512m"),
     "few_partitions": ("skew_partition", "conf.spark.sql.shuffle.partitions", "2", "200"),
     "udf_oom_killed": ("python_mem", "conf.spark.sql.execution.arrow.maxBytesPerBatch",

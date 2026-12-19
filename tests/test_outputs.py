@@ -46,10 +46,10 @@ def declared_jobs():
 
 
 def test_jobs_that_write_nothing_are_not_declared():
-    """Seven reproduction jobs end in the noop sink. If one starts writing a table or a
+    """Eight reproduction jobs end in the noop sink. If one starts writing a table or a
     path, it has to be declared (and this test updated) rather than stay unlisted."""
     silent, _ = reproduction_jobs()
-    assert len(silent) == 7
+    assert len(silent) == 8
     common = (JOBS / "_common.py").read_text()
     assert re.findall(r"\.write\b.*", common) == ['.write.format("noop").mode("overwrite").save()']
     for name in sorted(silent):

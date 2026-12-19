@@ -1,7 +1,6 @@
 -- Seed data. detect_summary mirrors the classifier's branch conditions; the steps reach
 -- the values that actually recovered the reproduction jobs.
--- Run after every migration (10-ops-migrate-relative-steps.sql is the last one it
--- needs): rules carry an action kind (a rule without one is 'adjust') and a fixed or a
+-- Run after all migrations. Rules carry an action kind (a rule without one is adjust) and a fixed or a
 -- relative step, error types a provenance and as-is rules their allowed delays.
 
 INSERT INTO error_types (error_code, name, detect_summary, retryable) VALUES
@@ -43,15 +42,17 @@ ON CONFLICT (error_code) DO NOTHING;
 -- stay Pending forever.
 INSERT INTO remediation_rules
   (error_code, priority, condition, target_path, direction, steps, step_by, step_default) VALUES
-  -- skew_agg: 640m failed, 1g held. 640m x 1.5 = 960m, rounded up to 1g; then 1536m.
+  -- skew_agg: 640m failed, 1g held. 640m x 2 = 1280m. A step of 2 reaches the 4x cap in two
+  -- steps, which is what three attempts allow (1.5 needs four; docs/config-validation.md).
   ('heap', 1, NULL,
    'executor.memory', 'up', NULL,
-   '{"factor": 1.5, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL),
+   '{"factor": 2, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL),
 
-  -- driver_broadcast: 1g failed, 1536m held.
-  ('driver', 1, NULL,
+  -- driver_broadcast: 1g failed, 1536m held. Priority 3: priority 1 is the result size limit
+  -- and 2 the broadcast threshold, below.
+  ('driver', 3, NULL,
    'driver.memory', 'up', NULL,
-   '{"factor": 1.5, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL),
+   '{"factor": 2, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL),
 
   -- mode container_sigkill: the kernel killed the driver's container, so the memory
   -- was outside its heap and more heap would not help. An unset memoryOverhead is taken
@@ -75,9 +76,10 @@ INSERT INTO remediation_rules
    'conf.spark.executor.pyspark.memory', 'up', NULL,
    '{"factor": 2, "round": "128m", "max_factor": 4, "ceiling": "16g"}', NULL),
 
+  -- priorities 2 and 3, below: a declared Arrow batch cap, then the overhead.
   -- Otherwise shrink the Arrow batch. Lowering maxRecordsPerBatch alone has no effect:
   -- in Spark 4.1 the byte cap decides the batch size.
-  ('python_mem', 2, NULL,
+  ('python_mem', 4, NULL,
    'conf.spark.sql.execution.arrow.maxBytesPerBatch', 'down',
    '["1g","256m","64m","16m"]', NULL, '64m'),
 
@@ -95,9 +97,38 @@ INSERT INTO remediation_rules
 
   -- few_partitions: 2 failed, 200 held. A job far under Spark's default of 200 goes
   -- there in one step; from 200 on the count doubles.
-  ('skew_partition', 1, NULL,
+  -- Once the count was moved and the failure came back, more partitions are not the lever
+  -- (a hot key stays in one partition): priority 3 raises the executor heap. Priority 1,
+  -- below, goes to the heap at once when the first failure already shows a hot key.
+  ('skew_partition', 2, 'not_moved:conf.spark.sql.shuffle.partitions',
    'conf.spark.sql.shuffle.partitions', 'up', NULL,
-   '{"factor": 2, "at_least": "200", "max_factor": 8, "ceiling": "20000"}', '200')
+   '{"factor": 2, "at_least": "200", "max_factor": 8, "ceiling": "20000"}', '200'),
+  ('skew_partition', 3, NULL,
+   'executor.memory', 'up', NULL,
+   '{"factor": 2, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
+-- Rules that fall to the next lever when theirs has no step left (rules.py, fall_through).
+INSERT INTO remediation_rules
+  (error_code, priority, condition, target_path, direction, steps, step_by, step_default,
+   fall_through) VALUES
+  -- A failed broadcast build, when the job declares the broadcast threshold (so broadcasting
+  -- the table was the threshold's decision, not a hint's): stop broadcasting before giving
+  -- the driver more memory. At -1 (or when the job hints the broadcast) memory is next.
+  ('driver', 2, 'mode:broadcast_build&conf_set:spark.sql.autoBroadcastJoinThreshold',
+   'conf.spark.sql.autoBroadcastJoinThreshold', 'down',
+   '["104857600","10485760","-1"]', NULL, '10485760', true),
+  -- python_mem, container killed: a job that declares its Arrow batch cap gets the cap
+  -- lowered; one that does not has the overhead raised (the Python process lives there)
+  ('python_mem', 2, 'mode:container_sigkill&conf_set:spark.sql.execution.arrow.maxBytesPerBatch',
+   'conf.spark.sql.execution.arrow.maxBytesPerBatch', 'down',
+   '["1g","256m","64m","16m"]', NULL, '64m', true)
+ON CONFLICT (error_code, priority) DO NOTHING;
+INSERT INTO remediation_rules
+  (error_code, priority, condition, target_path, direction, steps, step_by, step_default) VALUES
+  ('python_mem', 3, 'mode:container_sigkill',
+   'executor.memoryOverhead', 'up', NULL,
+   '{"factor": 2, "round": "128m", "max_factor": 8, "ceiling": "16g"}', '384m')
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 
@@ -598,4 +629,25 @@ INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retrie
   ('auth_rejected',       1, 'escalate',    NULL, NULL),
   ('catalog_throttled',   1, 'retry_after', 120,  2),
   ('hdfs_safemode',       1, 'retry_after', 300,  2)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
+-- Added by the config-validation work (docs/config-validation.md); last, so that the ids of
+-- the rules above stay as they were.
+INSERT INTO remediation_rules
+  (error_code, priority, condition, target_path, direction, steps, step_by, step_default,
+   fall_through) VALUES
+  -- driver, spark.driver.maxResultSize exceeded: the limit is the failure, so it is the limit
+  -- that is raised (doubled, never to 0 = unlimited); driver.memory only when the limit has
+  -- no step left. Spark's default limit is 1g.
+  ('driver', 1, 'mode:max_result_size',
+   'conf.spark.driver.maxResultSize', 'up', NULL,
+   '{"factor": 2, "round": "256m", "max_factor": 8, "ceiling": "16g"}', '1g', true)
+ON CONFLICT (error_code, priority) DO NOTHING;
+INSERT INTO remediation_rules
+  (error_code, priority, condition, target_path, direction, steps, step_by, step_default) VALUES
+  -- skew_partition, one partition far above the others (mode skew_hot_key): more partitions
+  -- cannot split a hot key, so the heap goes first
+  ('skew_partition', 1, 'mode:skew_hot_key',
+   'executor.memory', 'up', NULL,
+   '{"factor": 2, "round": "256m", "max_factor": 4, "ceiling": "64g"}', NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;

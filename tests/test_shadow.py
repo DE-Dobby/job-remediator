@@ -140,7 +140,7 @@ def test_an_escalating_rule_has_no_candidates_and_jev_is_not_asked(world, fixtur
 
 def test_an_adjustment_is_scored_with_its_own_knob(world):
     fake = FakeJev()
-    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"}, jev=fake)
+    _, _, d = world["play"]("partitions_8", "r1", {1: "partitions_8"}, jev=fake)
     assert d.applied == {PARTITIONS: "200"}
     [state] = fake.states
     assert state["candidate"] == {
@@ -151,26 +151,26 @@ def test_an_adjustment_is_scored_with_its_own_knob(world):
 
 
 def test_the_track_record_is_what_the_same_action_did_before(world):
-    """Run 1: 200 partitions fail again, 400 complete. Run 2 starts from the verified 400,
-    so its failure is asked about 800: a value never tried, on a setting with a record."""
-    world["play"]("skew_agg", "r1", {1: "skew_agg", 2: "skew_agg", 3: None})
+    """Run 1: 200 partitions complete. Run 2 starts from the verified 200 and fails again, so
+    its failure is asked about 400: a value never tried, on a setting with a record."""
+    world["play"]("partitions_8", "r1", {1: "partitions_8", 2: None})
     fake = FakeJev()
-    world["play"]("skew_agg", "r2", {1: "skew_agg", 2: None}, jev=fake)
+    world["play"]("partitions_8", "r2", {1: "partitions_8", 2: None}, jev=fake)
     [state] = fake.states
-    assert state["candidate"]["action"] == f"change {PARTITIONS} from 400 to 800 and re-run"
+    assert state["candidate"]["action"] == f"change {PARTITIONS} from 200 to 400 and re-run"
     assert state["track_record"] == {
         "this_exact_change_on_this_job": "never tried",
-        "this_kind_of_change_on_this_job": "completed 1 of 2 times",
+        "this_kind_of_change_on_this_job": "completed 1 of 1 times",
         "this_exact_change_on_other_jobs_with_this_error": "never tried",
         "this_kind_of_change_on_other_jobs_with_this_error": "never tried",
         "already_tried_in_this_run": "never tried"}
     # Another job with the same error: the first job's record is the other jobs' record.
     fake = FakeJev()
-    world["play"]("skew_agg_2", "r1", {1: "skew_agg"}, jev=fake)
+    world["play"]("partitions_8_2", "r1", {1: "partitions_8"}, jev=fake)
     record = fake.states[0]["track_record"]
     assert record["this_exact_change_on_this_job"] == "never tried"
-    assert record["this_exact_change_on_other_jobs_with_this_error"] == "failed again 1 of 1 times"
-    assert record["this_kind_of_change_on_other_jobs_with_this_error"] == "completed 2 of 3 times"
+    assert record["this_exact_change_on_other_jobs_with_this_error"] == "completed 1 of 1 times"
+    assert record["this_kind_of_change_on_other_jobs_with_this_error"] == "completed 2 of 2 times"
 
 
 def test_delay_bands_and_ladder_positions():
@@ -344,7 +344,7 @@ def poison(ev, shape=False):
                                 "Execute InsertIntoHadoopFsRelationCommand s3a://secret-bucket"]
 
 
-@pytest.mark.parametrize("fixture", ["commit_conflict", "skew_agg", "s3_slowdown", "udf_oom_killed"])
+@pytest.mark.parametrize("fixture", ["commit_conflict", "partitions_8", "s3_slowdown", "udf_oom_killed"])
 def test_no_raw_text_conf_value_or_identifier_is_sent_to_jev(world, fixture):
     led = world["ledger"]
     ident = dict(workflow_id="SECRETDAG", task_id="SECRETTASK")

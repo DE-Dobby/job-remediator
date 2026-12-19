@@ -15,8 +15,9 @@ FIRST_STEP = {
     "udf_oom_killed": ("conf.spark.sql.execution.arrow.maxBytesPerBatch", "1g", "256m"),
     "udf_pyspark_memory": ("conf.spark.executor.pyspark.memory", "256m", "512m"),
     "jdbc_single_partition": ("env.JDBC_NUM_PARTITIONS", "1", "4"),
-    "skew_agg": ("conf.spark.sql.shuffle.partitions", "8", "200"),
-    "driver_broadcast": ("driver.memory", "1g", "1536m"),
+    # one hot key (60% of the rows): more partitions cannot split it, so the heap goes first
+    "skew_agg": ("executor.memory", "640m", "1280m"),
+    "driver_broadcast": ("driver.memory", "1g", "2g"),
 }
 
 
@@ -89,7 +90,7 @@ def test_each_judgment_moves_one_step_until_the_ceiling(evidence, ruleset):
         assert sug["original"] == "640m"
         seen.append(sug["suggest_to"])
         cfg["executor_memory"] = sug["suggest_to"]
-    assert seen == ["1g", "1536m", "2304m", "2560m"]
+    assert seen == ["1280m", "2560m"]
     assert sug["no_suggest_reason"] == ("executor.memory has reached its ceiling of 2560m "
                                         "(4 times its original 640m)")
 
@@ -135,7 +136,7 @@ def test_a_job_of_any_size_has_a_next_step(evidence, ruleset):
     cfg["executor_memory"] = "8g"
     sug = suggest(ruleset, "heap", cfg)
     assert (sug["action"], sug["suggest_from"], sug["suggest_to"], sug["original"]) == (
-        "adjust", "8g", "12g", "8g")
+        "adjust", "8g", "16g", "8g")
 
 
 def test_unset_knob_starts_from_step_default(evidence, ruleset):
@@ -213,3 +214,102 @@ def test_current_value_paths(evidence):
     assert current_value("conf.spark.sql.execution.arrow.maxBytesPerBatch", cfg) == "1g"
     assert current_value("env.AWS_REGION", cfg) == "us-east-1"
     assert current_value("conf.spark.nope", cfg) is None
+
+
+# ---------------------------------------------------------------- moved settings, fall-through
+
+def _up(path, condition=None, rule_id=7, **kw):
+    return _rule("adjust", rule_id=rule_id, condition=condition, target_path=path,
+                 direction="up", step_by={"factor": 2}, **kw)
+
+
+def test_a_rule_for_a_setting_already_moved_gives_way_to_the_next(evidence):
+    """not_moved:<path> is true until a judgment of this job changed that setting."""
+    cfg = evidence("skew_agg")["config"]
+    parts = "conf.spark.sql.shuffle.partitions"
+    rows = [_up(parts, f"not_moved:{parts}", 1), _up("executor.memory", None, 2)]
+    choose = lambda tried, **kw: rules.choose("x", True, rows, cfg, None, current_value,
+                                              tried=tried, **kw)
+    assert choose(set())["suggest_path"] == parts
+    assert choose({"driver.memory"})["suggest_path"] == parts
+    assert choose({parts})["suggest_path"] == "executor.memory"
+    # a value kept from an earlier run is an original, not a try: the lever still applies
+    assert choose(set(), originals={parts: "8"})["suggest_path"] == parts
+
+
+def test_conditions_can_be_joined(evidence):
+    cfg = evidence("skew_agg")["config"]
+    rows = [_up("driver.memory", "mode:a&mode:b", 1), _up("executor.memory", None, 2)]
+    assert rules.choose("x", True, rows, cfg, "a", current_value)["suggest_path"] == "executor.memory"
+    rows[0]["condition"] = "mode:a&not_moved:driver.memory"
+    assert rules.choose("x", True, rows, cfg, "a", current_value)["suggest_path"] == "driver.memory"
+    assert (rules.choose("x", True, rows, cfg, "a", current_value,
+                         tried={"driver.memory"})["suggest_path"] == "executor.memory")
+
+
+def test_a_lever_at_its_end_escalates_unless_the_rule_falls_through(evidence):
+    cfg = evidence("skew_agg")["config"]
+    capped = lambda **kw: _rule("adjust", rule_id=1, target_path="executor.memory",
+                                direction="up", step_by={"factor": 2, "ceiling": "1g"}, **kw)
+    cfg = {**cfg, "executor_memory": "1g"}
+    nxt = _up("driver.memory", None, 2)
+    stop = rules.choose("x", True, [capped(), nxt], cfg, None, current_value)
+    assert stop["action"] == "escalate" and "ceiling" in stop["no_suggest_reason"]
+    go = rules.choose("x", True, [capped(fall_through=True), nxt], cfg, None, current_value)
+    assert (go["action"], go["suggest_path"]) == ("adjust", "driver.memory")
+    # with nothing after it the first lever's reason is what is reported
+    last = rules.choose("x", True, [capped(fall_through=True)], cfg, None, current_value)
+    assert last["action"] == "escalate" and "ceiling" in last["no_suggest_reason"]
+
+
+# ---------------------------------------------------------------- the seeded rules of the validation
+
+def _seeded(ruleset, code, cfg, mode, **kw):
+    retryable, rows = ruleset(code)
+    return rules.choose(code, retryable, rows, cfg, mode, current_value, **kw)
+
+
+def _without(cfg, key):
+    return {**cfg, "conf": {k: v for k, v in cfg["conf"].items() if k != key}}
+
+
+def test_a_result_size_failure_raises_the_limit_not_the_driver_heap(evidence, ruleset):
+    cfg = _without(evidence("driver_broadcast")["config"], "spark.driver.maxResultSize")
+    sug = _seeded(ruleset, "driver", cfg, "max_result_size")
+    assert (sug["suggest_path"], sug["suggest_from"], sug["suggest_to"]) == (
+        "conf.spark.driver.maxResultSize", "1g", "2g")
+    cfg = {**cfg, "conf": {**cfg["conf"], "spark.driver.maxResultSize": "2g"}}
+    assert _seeded(ruleset, "driver", cfg, "max_result_size")["suggest_to"] == "4g"
+
+
+def test_an_unlimited_result_size_is_not_a_lever(evidence, ruleset):
+    cfg = evidence("driver_broadcast")["config"]
+    assert cfg["conf"]["spark.driver.maxResultSize"] == "0"
+    assert _seeded(ruleset, "driver", cfg, "max_result_size")["suggest_path"] == "driver.memory"
+
+
+def test_the_result_size_limit_is_never_raised_to_unlimited(evidence, ruleset):
+    cfg = _without(evidence("driver_broadcast")["config"], "spark.driver.maxResultSize")
+    cfg = {**cfg, "conf": {**cfg["conf"], "spark.driver.maxResultSize": "8g"}}
+    assert _seeded(ruleset, "driver", cfg, "max_result_size")["suggest_to"] == "16g"
+    cfg = {**cfg, "conf": {**cfg["conf"], "spark.driver.maxResultSize": "16g"}}
+    sug = _seeded(ruleset, "driver", cfg, "max_result_size")       # no step left: the heap
+    assert sug["suggest_path"] == "driver.memory"
+
+
+def test_a_driver_failure_that_is_not_a_result_size_one_still_raises_the_heap(evidence, ruleset):
+    cfg = evidence("driver_broadcast")["config"]
+    cfg = {**cfg, "conf": {k: v for k, v in cfg["conf"].items()
+                           if k != "spark.sql.autoBroadcastJoinThreshold"}}
+    assert _seeded(ruleset, "driver", cfg, "driver_heap")["suggest_path"] == "driver.memory"
+
+
+def test_a_hot_key_raises_the_heap_first_and_other_skew_the_partitions(evidence, ruleset):
+    cfg = evidence("skew_agg")["config"]
+    assert (_seeded(ruleset, "skew_partition", cfg, "skew_hot_key")["suggest_path"]
+            == "executor.memory")
+    assert (_seeded(ruleset, "skew_partition", cfg, "partitions_too_few")["suggest_path"]
+            == "conf.spark.sql.shuffle.partitions")
+    moved = {"conf.spark.sql.shuffle.partitions"}
+    assert (_seeded(ruleset, "skew_partition", cfg, "partitions_too_few",
+                    tried=moved)["suggest_path"] == "executor.memory")

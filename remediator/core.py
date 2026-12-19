@@ -136,20 +136,23 @@ class Decision:
             object.__setattr__(self, "action", rules.ADJUST if self.applied else rules.RETRY)
 
 
-def _suggest(conn, jt, cls: dict, cfg: dict,
-             originals: dict | None = None) -> tuple[dict, dict | None, bool | None]:
+def _suggest(conn, jt, cls: dict, cfg: dict, overrides: list[dict] | None = None
+             ) -> tuple[dict, dict | None, bool | None]:
     """Ask the rule table what to do about the failure.
 
     Args:
-        originals: {target_path: value before any override} of the settings this run
-            applies an override to (ledger.read_overrides).
+        overrides: ledger.read_overrides(): what the rules know of settings already
+            changed: their original values, and which of them this run's own earlier
+            attempts changed (`own`; a value kept from an earlier run does not count).
 
     Returns:
         (the suggestion, the rule row it came from or None, error_types.retryable).
     """
     retryable, rows = rules.load(conn, cls["error_code"])
+    overrides = overrides or []
     sug = rules.choose(cls["error_code"], retryable, rows, cfg, cls["failure_mode"],
-                       jt.current_value, getattr(jt, "default_value", None), originals)
+                       jt.current_value, getattr(jt, "default_value", None),
+                       _originals(overrides), {o["target_path"] for o in overrides if o.get("own")})
     rule = next((r for r in rows if r.get("rule_id") == sug.get("rule_id")), None) \
         if sug.get("rule_id") is not None else None
     return sug, rule, retryable
@@ -252,7 +255,7 @@ def reconcile(conn, run: RunIdentity, ids, log=print) -> int:
     """
     jt = jobtypes.get(run.job_type)
     picked = 0
-    originals = _originals(ledger.read_overrides(conn, ids))
+    overrides = ledger.read_overrides(conn, ids)
     for t in range(1, run.attempt):
         earlier = dataclasses.replace(run, attempt=t)
         if ledger.attempt_has_failure(conn, ids, earlier):
@@ -265,7 +268,7 @@ def reconcile(conn, run: RunIdentity, ids, log=print) -> int:
             if ev["state"] != "FAILED":
                 continue
             cls = jt.classify(ev)
-            sug, _, _ = _suggest(conn, jt, cls, ev["config"], originals)
+            sug, _, _ = _suggest(conn, jt, cls, ev["config"], overrides)
             ledger.store_failure(conn, ev, cls, sug, earlier, ids, jt.store_details,
                                  signals=jt.signals(ev, cls),
                                  classifier_ver=jt.classifier_version)
@@ -848,7 +851,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
     try:
         ids = ledger.ensure_run(conn, run)
         sug, rule, retryable = _suggest(conn, jt, cls, ev["config"],
-                                        _originals(ledger.read_overrides(conn, ids)))
+                                        ledger.read_overrides(conn, ids))
         sd = ledger.stepdown_of(conn, ids)
         stepdown = None
         if sd and sd["outcome"] == "pending" and sd["try_number"] == run.attempt:

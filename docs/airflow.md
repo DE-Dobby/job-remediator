@@ -127,7 +127,7 @@ What it does, in order:
    is. A ledger that cannot be read never stops the job: it runs as given.
 2. Knows what it runs with: the arguments, `--properties-file` and `spark-defaults.conf`
    (from `SPARK_CONF_DIR`, else `SPARK_HOME/conf`); a memory nobody set is taken as
-   Spark's default, 1g. The rules step from these values (1g to 1536m, 4g to 6g).
+   Spark's default, 1g. The rules step from these values (1g to 2g, 4g to 8g).
 3. Runs the program (`$SPARK_SUBMIT`, else `spark-submit`), echoing its output.
 4. Writes into the task log what the collector reads: `spark-submit <job>: conf {…}`
    (the settings the attempt ran with; values of secret-looking keys are removed),

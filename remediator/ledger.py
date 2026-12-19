@@ -397,7 +397,8 @@ def stored_failures(conn) -> list[dict]:
     with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute("""SELECT f.failure_id, f.app_name, f.job_type, f.error_code,
                               f.failure_mode, f.action, f.suggest_path, f.suggest_to,
-                              f.evidence, f.no_suggest_reason, f.raw, d.original_value
+                              f.evidence, f.no_suggest_reason, f.raw, d.original_value,
+                              f.job_id, f.job_run_id
                        FROM failures f LEFT JOIN decision d USING (failure_id)
                        ORDER BY f.failure_id""")
         return [dict(r) for r in cur.fetchall()]
@@ -427,8 +428,11 @@ def update_classification(conn, failure_id: int, cls: dict, sug: dict,
 
 # ---------------------------------------------------------------- overrides
 
-def read_overrides(conn, ids: Ids) -> list[dict]:
+def read_overrides(conn, ids: Ids, before_failure_id: int | None = None) -> list[dict]:
     """Return the settings an attempt of this run should apply, one per target_path.
+
+    before_failure_id: only rows that a failure older than this one wrote (or no failure):
+    the settings in effect when that failure was judged, for replaying it.
 
     Two kinds of row apply: verified ones (an earlier run of the job succeeded with
     them) and the ones this run's own decisions wrote. For one target_path this run's
@@ -455,8 +459,10 @@ def read_overrides(conn, ids: Ids) -> list[dict]:
             LEFT JOIN remediation_rules r ON r.rule_id = f.rule_id
                                          AND r.target_path = o.target_path
             WHERE o.job_id = %s AND (o.job_run_id = %s OR o.succeeded_at IS NOT NULL)
+              AND (%s::bigint IS NULL OR o.from_failure_id IS NULL OR o.from_failure_id < %s)
             ORDER BY o.target_path, (o.job_run_id = %s) DESC, o.succeeded_at DESC NULLS LAST""",
-                    (ids.job_id, ids.job_run_id, ids.job_run_id))
+                    (ids.job_id, ids.job_run_id, before_failure_id, before_failure_id,
+                     ids.job_run_id))
         rows = cur.fetchall()
     conn.commit()
     return [{"target_path": r[0], "value": r[1], "from_failure_id": r[2],

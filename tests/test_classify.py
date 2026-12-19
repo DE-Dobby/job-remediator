@@ -440,3 +440,51 @@ def test_an_oom_condition_with_the_jvms_words_is_the_heap(healthy, condition, wo
 def test_an_oom_condition_with_a_container_kill_is_the_overhead_not_the_heap(healthy, condition):
     got = classify(_oom_killed(_named_oom(healthy, condition)))
     assert (got["error_code"], got["failure_mode"]) == ("jvm_overhead", "container_sigkill")
+
+
+STANDALONE_OOM = (
+    "26/12/18 19:02:31 WARN TaskSetManager: Lost task 1.0 in stage 2.0 (TID 33) "
+    "(127.0.0.1 executor 1): java.lang.OutOfMemoryError: Java heap space\n"
+    "\tat org.apache.spark.sql.execution.UnsafeRowSerializerInstance.next(UnsafeRowSerializer.scala:125)\n")
+
+
+def test_a_task_lost_to_an_executor_oom_is_the_executors_heap_not_the_drivers():
+    """On Standalone or YARN there is no pod exit code: the driver log's own line says
+    the OutOfMemoryError was in an executor."""
+    assert collector.parse_log(STANDALONE_OOM)["exit52"] is True
+
+
+def test_an_oom_in_the_driver_itself_is_not_an_executor_exit():
+    log = ("Exception in thread \"main\" java.lang.OutOfMemoryError: Java heap space\n"
+           "\tat java.base/java.util.Arrays.copyOf(Arrays.java:3481)\n")
+    assert collector.parse_log(log)["exit52"] is False
+
+
+# ---------------------------------------------------------------- unread block data
+
+UNREAD = {"class": "org.apache.spark.SparkException", "message": (
+    "Job aborted due to stage failure: Exception while getting task result: "
+    "java.lang.IllegalStateException: unread block data")}
+
+
+def _unread(ev, driver_memory):
+    ev["log"]["exceptions"] = [UNREAD]
+    ev["config"]["driver_memory"] = driver_memory
+    return ev
+
+
+@pytest.mark.parametrize("memory, got", [
+    ("256m", ("driver", "result_unread_block")), ("512m", ("driver", "result_unread_block")),
+    ("512", ("driver", "result_unread_block")),
+    ("513m", ("unknown", None)), ("1g", ("unknown", None)), (None, ("unknown", None))])
+def test_unread_block_data_is_the_driver_heap_only_when_the_heap_is_tiny(healthy, memory, got):
+    """config_validation: with a driver heap of 512m or less the message is the heap running
+    out inside the result getter. On a larger heap it is as often a serializer or version
+    mismatch, which memory does not touch."""
+    cls = classify(_unread(healthy, memory))
+    assert (cls["error_code"], cls["failure_mode"]) == got
+
+
+def test_unread_block_data_is_not_read_when_an_executor_died_of_its_heap(healthy):
+    ev = _exit52(_unread(healthy, "512m"))
+    assert classify(ev)["error_code"] == "heap"

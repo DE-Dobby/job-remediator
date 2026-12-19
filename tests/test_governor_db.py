@@ -103,10 +103,10 @@ def test_budget_counts_come_from_the_ledger_and_observe_is_not_counted(db, monke
     assert core.observe(run, log=db["log"].append) is None
     snap = ledger.govern_snapshot(db["conn"], "", "skew_partition", config.ENV, 300)
     assert snap["reruns"]["global_hour"] == 2 and snap["failing_jobs"] == 2
-    submitted, d = db["play"]("skew_agg", "r3", {1: "skew_agg", 2: None})
+    submitted, d = db["play"]("next_job", "r3", {1: "skew_agg", 2: None})
     assert d.action == "escalate" and "limit 2" in d.reason and len(submitted) == 1
     # the budget's one message is recorded once for the window, whoever hits it next
-    submitted, d = db["play"]("skew_agg", "r4", {1: "skew_agg", 2: None})
+    submitted, d = db["play"]("next_job", "r4", {1: "skew_agg", 2: None})
     rows = db["q"]("SELECT kind, channel, status FROM notification WHERE kind = 'budget' "
                    "ORDER BY notification_id")
     assert rows == [("budget", "log", "sent"), ("budget", "log", "suppressed")]

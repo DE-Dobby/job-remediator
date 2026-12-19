@@ -17,7 +17,7 @@ def told(monkeypatch):
 
 
 def test_nothing_is_paused_by_default_and_the_rule_stands(world):
-    _, submitted, _ = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
+    _, submitted, _ = world["play"]("partitions_8", "r1", {1: "partitions_8", 2: None})
     assert submitted == [{}, {PARTITIONS: "200"}]
 
 
@@ -62,8 +62,8 @@ def test_the_hourly_re_run_budget_stops_the_next_one_and_tells_once(world, told,
     for i in (1, 2):
         _, s, d = world["play"]("skew_agg", f"r{i}", {1: "skew_agg", 2: None})
         assert d is None
-    _, s, d = world["play"]("skew_agg", "r3", {1: "skew_agg", 2: None})
-    _, s4, d4 = world["play"]("skew_agg", "r4", {1: "skew_agg", 2: None})
+    _, s, d = world["play"]("next_job", "r3", {1: "skew_agg", 2: None})
+    _, s4, d4 = world["play"]("next_job", "r4", {1: "skew_agg", 2: None})
     assert len(s) == len(s4) == 1 and d.action == d4.action == "escalate"
     assert "re-run budget used up: 2 automatic re-runs in the last hour (limit 2)" in d.reason
     budget = [e for e in told if e.kind == "budget"]

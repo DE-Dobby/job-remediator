@@ -63,7 +63,7 @@ A decision becomes `escalate` when:
 
 ## Rules live in Postgres
 
-55 error types and 61 rules in total, in the ledger and not in code:
+55 error types and 67 rules in total, in the ledger and not in code:
 
 ```sql
 UPDATE remediation_rules SET step_by = '{"factor": 2, "round": "1g", "ceiling": "128g"}'
@@ -89,16 +89,12 @@ partition counts. Only for rules that raise a setting (`direction` `up`).
 | `max_factor` | never past this many times the job's original value (or `at_least`, if the original was below it) |
 | `ceiling` | never past this value |
 
-The seeded memory rule is
-`{"factor": 1.5, "round": "256m", "max_factor": 4, "ceiling": "64g"}`. An executor
-that fails with `executor.memory=8g` is re-run with 12g, then 18g, 27g and 32g (four
-times 8g), one step per failed attempt; at 32g the rule says the setting reached its
-ceiling. The reproduction job `skew_agg` starts at 640m and gets 1g (960m rounded up),
-which is what fixed it.
+The seeded heap rule doubles memory, rounding up to 256 MiB. An executor starting
+at 8g gets 16g and then 32g, the limit of four times its original size.
 
 | Setting (error type) | `step_by` |
 |---|---|
-| `executor.memory` (`heap`), `driver.memory` (`driver`) | factor 1.5, round 256m, max_factor 4, ceiling 64g |
+| `executor.memory` (`heap`), `driver.memory` (`driver`) | factor 2, round 256m, max_factor 4, ceiling 64g |
 | `driver.memoryOverhead` (`driver`, container killed) | factor 1.5, round 128m, at_least 512m, max_factor 4, ceiling 16g |
 | `executor.memoryOverhead` (`jvm_overhead`) | factor 2, round 128m, max_factor 8, ceiling 16g |
 | `spark.executor.pyspark.memory` (`python_mem`) | factor 2, round 128m, max_factor 4, ceiling 16g |

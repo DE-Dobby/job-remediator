@@ -501,3 +501,38 @@ def test_cli_shows_what_a_running_job_would_be_read_as_and_stops_nothing(cluster
     assert json.loads(out)["live"]["executors"]["pending"] == 2
     assert err.startswith("-> hang_no_executors/unschedulable")
     assert c.changes() == [] and ("spark", APP) in c.apps
+
+
+# --- a job that is killed and restarted until the deadline ----------------------------
+
+def _kill_loop(pods, python=False):
+    ev = json.loads((FIXTURES / "hang_stuck_stage.json").read_text())
+    ev["oom_killed"] = [{"pod_name": f"x-exec-{i}", "executor_id": str(i), "role": "executor",
+                         "exit_code": 137, "reason": "OOMKilled", "phase": "Failed"}
+                        for i in range(1, pods + 1)]
+    ev["history"] = {**(ev.get("history") or {}), "sql_has_python": python}
+    return ev
+
+
+@pytest.mark.parametrize("pods,python,expect", [
+    (3, False, ("jvm_overhead", "container_sigkill")),
+    (9, True, ("python_mem", "container_sigkill")),
+    (2, False, None),                       # two kills are a retry, not a loop
+])
+def test_executors_killed_again_and_again_in_a_running_job_are_a_memory_failure(
+        pods, python, expect):
+    cls = classify(_kill_loop(pods, python))
+    got = (cls["error_code"], cls["failure_mode"])
+    if expect:
+        assert got == expect
+        assert any("OOMKilled" in line for line in cls["evidence"])
+    else:
+        assert got[0].startswith(("hang_", "timeout_"))
+
+
+def test_a_killed_loop_job_gets_the_overhead_lever(ruleset):
+    cls = classify(_kill_loop(4))
+    ev = _kill_loop(4)
+    sug = rules.choose(cls["error_code"], *ruleset(cls["error_code"]), ev["config"],
+                       cls["failure_mode"], current_value, lambda *a: None)
+    assert sug["suggest_path"] == "executor.memoryOverhead"

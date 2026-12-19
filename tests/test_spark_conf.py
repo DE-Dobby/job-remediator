@@ -206,14 +206,14 @@ def test_an_executor_that_ran_out_of_memory_is_adjusted_from_the_logged_command(
     plain.put(logs.log(logs.OOM_EXECUTOR, command=logs.COMMAND.replace("--executor-memory 1g", "--executor-memory 4g")))
     d = core.judge(plain.run(1), log=lambda m: None, jev_client=None)
     assert (d.error_code, d.action) == ("heap", "adjust"), d.reason
-    assert d.applied == {"executor.memory": "6g"}            # stepped from the 4g it ran with
+    assert d.applied == {"executor.memory": "8g"}            # stepped from the 4g it ran with
     out, err = io.StringIO(), io.StringIO()
     monkeypatch.setenv("AIRFLOW_CTX_DAG_ID", "orders")
     monkeypatch.setenv("AIRFLOW_CTX_TASK_ID", "load")
     monkeypatch.setenv("AIRFLOW_CTX_DAG_RUN_ID", RUN)
     monkeypatch.setenv("AIRFLOW_CTX_TRY_NUMBER", "2")
     spark_submit.args_main(["--job", "load", "--master", "spark://spark-master:7077"], out, err)
-    assert out.getvalue().split() == ["--executor-memory", "6g"]
+    assert out.getvalue().split() == ["--executor-memory", "8g"]
     assert err.getvalue().startswith("remediator spark-args load: ")
 
 
@@ -228,7 +228,7 @@ def test_the_driver_is_adjusted_from_its_own_memory(plain, monkeypatch):
     monkeypatch.setattr(config, "NO_WRITE_ERRORS", ("driver",))
     plain.put(logs.log(logs.DRIVER_BROADCAST))
     d = core.judge(plain.run(1), log=lambda m: None, jev_client=None)
-    assert (d.error_code, d.action, d.applied) == ("driver", "adjust", {"driver.memory": "1536m"})
+    assert (d.error_code, d.action, d.applied) == ("driver", "adjust", {"driver.memory": "2g"})
 
 
 def test_an_executor_larger_than_any_worker_is_refused(plain, master, monkeypatch):

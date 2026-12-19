@@ -228,17 +228,26 @@ def step_back(rule: dict, value, original) -> str | None:
 
 
 def condition_ok(cond: str | None, cfg: dict, mode: str | None,
-                 current_value: Callable) -> bool:
-    """Evaluate a rule condition. Only four forms are supported.
+                 current_value: Callable, tried: set | None = None) -> bool:
+    """Evaluate a rule condition. Five forms are supported, several joined with `&`.
 
-    conf_set:<key> / env_set:<key> / unset:<path> / mode:<failure_mode>
+    conf_set:<key> / env_set:<key> / unset:<path> / mode:<failure_mode> / not_moved:<path>
 
     conf_set and env_set check whether the submitted spec declares that knob.
+    not_moved is true until an earlier attempt of this run was re-run with that setting
+    changed (`tried`): a rule for a setting this run already tried falls to the next rule
+    instead of moving the same setting again. A value kept from an earlier run that
+    succeeded with it does not count: it worked then.
     Any other form is treated as not matching.
     """
     if not cond:
         return True
+    if "&" in cond:
+        return all(condition_ok(c.strip(), cfg, mode, current_value, tried)
+                   for c in cond.split("&"))
     kind, _, val = cond.partition(":")
+    if kind == "not_moved":
+        return val not in (tried or ())
     if kind == "conf_set":
         return val in cfg["conf"]
     if kind == "env_set":
@@ -260,7 +269,8 @@ def _escalate(reason: str, rule_id: int | None = None) -> dict:
 
 def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict,
            mode: str | None, current_value: Callable,
-           default_value: Callable | None = None, originals: dict | None = None) -> dict:
+           default_value: Callable | None = None, originals: dict | None = None,
+           tried: set | None = None) -> dict:
     """Pick the first rule whose condition holds and say what it asks for. No database
     access.
 
@@ -282,6 +292,8 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
         originals: {target_path: the value the job had before any override}, for the
             settings an override already changed. A setting not in it starts here: its
             current value is its original.
+        tried: the settings an earlier attempt of this run was re-run with changed, for
+            `not_moved` conditions.
 
     Returns:
         Always `action`. For adjust: the rule, the from/to values and `original`. For retry and
@@ -289,8 +301,9 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
         no_suggest_reason, also when an adjust rule cannot move (ceiling, unmet
         condition) or nothing is registered.
     """
+    exhausted = None            # the first fall_through lever that could not move
     for r in rules:
-        if not condition_ok(r["condition"], cfg, mode, current_value):
+        if not condition_ok(r["condition"], cfg, mode, current_value, tried):
             continue
         action = r.get("action") or ADJUST
         if action == ESCALATE:
@@ -317,7 +330,11 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
                                  f"step_default to step from", r["rule_id"])
             nxt, why = step_up(r["step_by"], cur_val, original)
             if nxt is None:
-                return _escalate(f"{r['target_path']} {why}", r["rule_id"])
+                esc = _escalate(f"{r['target_path']} {why}", r["rule_id"])
+                if not r.get("fall_through"):
+                    return esc
+                exhausted = exhausted or esc
+                continue
             return {"action": ADJUST, "rule_id": r["rule_id"],
                     "suggest_path": r["target_path"], "suggest_from": cur_val,
                     "suggest_to": nxt, "direction": r["direction"], "original": original}
@@ -325,14 +342,22 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
         if cur_val in steps:
             i = steps.index(cur_val)
             if i + 1 >= len(steps):
-                return _escalate(f"{r['target_path']} has reached its ceiling of {cur_val}",
-                                 r["rule_id"])
+                esc = _escalate(f"{r['target_path']} has reached its ceiling of {cur_val}",
+                                r["rule_id"])
+                if not r.get("fall_through"):
+                    return esc
+                exhausted = exhausted or esc
+                continue
             nxt = steps[i + 1]
         else:
             nxt = _beyond(steps, cur_val, r["direction"])
             if nxt is None:
-                return _escalate(f"{r['target_path']} current value {cur_val} is outside "
-                                 f"the configured steps", r["rule_id"])
+                esc = _escalate(f"{r['target_path']} current value {cur_val} is outside "
+                                f"the configured steps", r["rule_id"])
+                if not r.get("fall_through"):
+                    return esc
+                exhausted = exhausted or esc
+                continue
             cur_val = cur_val or "unset"
         return {"action": ADJUST, "rule_id": r["rule_id"], "suggest_path": r["target_path"],
                 "suggest_from": cur_val, "suggest_to": nxt, "direction": r["direction"],
@@ -340,6 +365,8 @@ def choose(error_code: str, retryable: bool | None, rules: list[dict], cfg: dict
     if retryable is False:
         return _escalate(f"{error_code} cannot be fixed by configuration or a re-run "
                          f"(retryable=false)")
+    if exhausted:
+        return exhausted
     if not rules:
         return _escalate(f"no remediation rule is registered for {error_code}")
     # Unmet conditions mean the job never declared that knob: its code needs the fix.
@@ -354,7 +381,7 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
         row = cur.fetchone()
         cur.execute("""SELECT rule_id, condition, action, target_path, direction, steps,
                               step_default, delay_s, max_retries, allowed_delays, jitter_s,
-                              step_by
+                              step_by, fall_through
                        FROM remediation_rules WHERE error_code = %s ORDER BY priority""",
                     (error_code,))
         rules = [dict(r) for r in cur.fetchall()]
@@ -363,11 +390,11 @@ def load(conn, error_code: str) -> tuple[bool | None, list[dict]]:
 
 def suggest(conn, error_code: str, cfg: dict, mode: str | None,
             current_value: Callable, default_value: Callable | None = None,
-            originals: dict | None = None) -> dict:
+            originals: dict | None = None, tried: set | None = None) -> dict:
     """Look the rules up in Postgres and choose what to do. See choose()."""
     retryable, rules = load(conn, error_code)
     return choose(error_code, retryable, rules, cfg, mode, current_value, default_value,
-                  originals)
+                  originals, tried)
 
 
 def jittered_delay(delay_s: int, jitter_s: int | None, seed: str) -> int:

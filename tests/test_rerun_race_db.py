@@ -20,7 +20,8 @@ from tests.conftest import REAL_URLOPEN
 from tests.test_flow_db import db  # noqa: F401  (the fixture: a migrated schema)
 
 DSN = os.environ.get("REMEDIATOR_TEST_DSN")
-pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
+pytestmark = [pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set"),
+              pytest.mark.usefixtures("reviewed")]
 DAG, TASK, RUN = "dag_a", "run", "manual__1"
 
 
@@ -103,7 +104,7 @@ def airflow(monkeypatch):
     fake.close()
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def reviewed(db, monkeypatch):
     monkeypatch.setattr(config, "SCHEDULER", "airflow:test")
     ledger.sync_outputs(db["conn"], [

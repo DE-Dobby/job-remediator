@@ -59,6 +59,9 @@ EXCERPT_MAX = 40000      # max stored log excerpt length
 ERROR_CLASS_RE = re.compile(r"\[([A-Z][A-Z0-9_.]{3,})\]")
 JSON_CLASS_RE = re.compile(r'"errorClass":\s*"([^"]+)"')
 # Every JVM failure is logged in this form
+# a task that died of a JVM OutOfMemoryError in an executor (not the driver's own)
+LOST_TASK_OOM = re.compile(r"Lost task [\d.]+ in stage [\d.]+ \(TID \d+\) \([^)]*executor \w+\): "
+                           r"java\.lang\.OutOfMemoryError")
 EXC_RE = re.compile(r"((?:[a-z][\w]*\.)+[A-Z]\w*(?:Exception|Error|Throwable)): ([^\n\\\"]{1,400})")
 # A PythonException message stops at 'Traceback ...'. The real exception is the last
 # traceback line, `<module.path.>Name: message` (e.g. numpy ..._ArrayMemoryError).
@@ -494,7 +497,7 @@ def parse_log(log: str) -> dict:
         # YARN and Kubernetes say "exit code N"; a Standalone worker says "Command exited
         # with code N" (ExecutorRunner), in the driver's lost-task warning as well
         "exit137": "exit code 137" in log or _exited(log, 137),
-        "exit52": "exit code 52" in log or _exited(log, 52),
+        "exit52": "exit code 52" in log or _exited(log, 52) or bool(LOST_TASK_OOM.search(log)),
         # For the non_resource branch: an error class with no memory signal
         "non_resource_class": error_classes[0] if error_classes else None,
         # A bare JVM exception name needs a whitelist: calling an unrecognised one

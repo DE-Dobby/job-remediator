@@ -111,6 +111,7 @@ ERROR_CLASS = {
     "driver_broadcast": "org.apache.spark.sql.errors.SparkOutOfMemoryError",
     "jdbc_single_partition": "java.lang.OutOfMemoryError",
     "skew_agg": "java.lang.OutOfMemoryError",
+    "partitions_8": "java.lang.OutOfMemoryError",
     "udf_oom_killed": "org.apache.spark.SparkException",
     "udf_pyspark_memory": "numpy.core._exceptions._ArrayMemoryError",
     "auth_expired": "software.amazon.awssdk.services.s3.model.S3Exception",           # was py4j

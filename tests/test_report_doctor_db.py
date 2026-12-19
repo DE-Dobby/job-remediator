@@ -27,8 +27,8 @@ def clean_env(monkeypatch):
 def played(db):
     """A few runs: an adjust that worked, a re-run that failed again, an escalation by the
     rule, and a re-run held because the job's outputs are not declared."""
-    db["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
-    db["play"]("skew_agg", "r2", {1: "skew_agg", 2: "skew_agg", 3: None})
+    db["play"]("partitions_8", "r1", {1: "partitions_8", 2: None})
+    db["play"]("partitions_8", "r2", {1: "partitions_8", 2: "partitions_8", 3: None})
     db["play"]("ansi_error", "r3", {1: "ansi_error"})
 
 
@@ -46,7 +46,7 @@ def test_the_report_counts_what_was_decided_and_why(db):
     text = report.format_text(data)
     assert "re-run success rate: 67%" in text and "skew_partition" in text
     assert "jobs that failed and have no declared outputs" in text
-    assert "skew_agg" in text and "ansi_error" in text      # nothing is declared in this schema
+    assert "partitions_8" in text and "ansi_error" in text      # nothing is declared in this schema
 
 
 def test_the_report_shows_blocks_with_their_reasons_and_the_pause(db, monkeypatch):

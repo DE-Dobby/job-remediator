@@ -68,6 +68,7 @@ import json
 import os
 import pathlib
 import sys
+import types
 
 import psycopg2
 import yaml
@@ -141,12 +142,19 @@ def reclassify(apply: bool) -> int:
             jt = jobtypes.get(r["job_type"])
             ev = r["raw"]
             cls = jt.classify(ev)
-            # The cap of a relative step is counted from the setting's original value;
-            # the decision kept what that was.
-            originals = ({r["suggest_path"]: r["original_value"]}
-                         if r.get("suggest_path") and r.get("original_value") else None)
-            sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
-                                jt.current_value, getattr(jt, "default_value", None), originals)
+            # What the decision knew of settings already changed: their original values (the
+            # cap of a relative step is counted from there) and which of them this run's
+            # own earlier attempts changed (`not_moved`). Replayed from the overrides that
+            # older failures wrote; one the failure itself led to does not count.
+            overrides = []
+            if r.get("job_id") and r.get("job_run_id"):
+                overrides = ledger.read_overrides(
+                    conn, types.SimpleNamespace(job_id=r["job_id"], job_run_id=r["job_run_id"]),
+                    before_failure_id=r["failure_id"])
+            if not overrides and r.get("suggest_path") and r.get("original_value"):
+                overrides = [{"target_path": r["suggest_path"],
+                              "original_value": r["original_value"]}]
+            sug, _, _ = core._suggest(conn, jt, cls, ev["config"], overrides)
             # Evidence and the no-suggestion reason are compared too: they are what a
             # human reads, so a change in their wording has to reach the stored rows.
             same = (cls["error_code"] == r["error_code"]

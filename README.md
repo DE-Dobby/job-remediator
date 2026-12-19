@@ -40,7 +40,7 @@ is submitted or re-run):
 ```text
 [1/3] orders_enrich: a config change is applied
   detected : driver / broadcast_build
-  decision : adjust driver.memory 1g -> 1536m, then re-run
+  decision : adjust driver.memory 1g -> 2g, then re-run
 [2/3] orders_compact: a delayed re-run
   detected : s3_slowdown / throttled_503
   decision : re-run as-is after 120s
@@ -103,7 +103,7 @@ Defaults, and where each is described:
 | `spark-submit` run by an Airflow task | the task log, plus what the wrapper records | `remediator spark-submit` wraps the call: settings adjusted and kept |
 | Plain Airflow tasks | the task log | the cluster policy, no DAG changes: re-run as-is, later, or stopped |
 
-Airflow 3.3 and 3.4 (the retry policy needs 3.3). 55 error types and 61 rules
+Airflow 3.3 and 3.4 (the retry policy needs 3.3). 55 error types and 67 rules
 ([failure-types.md](docs/failure-types.md)).
 
 **Not supported:** streaming jobs; schedulers other than Airflow; job types other than Spark and

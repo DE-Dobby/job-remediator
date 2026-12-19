@@ -48,7 +48,13 @@ requires_db = pytest.mark.skipif(not os.getenv("REMEDIATOR_TEST_DSN"), reason="n
 
 
 @pytest.fixture
-def held(db, reviewed, monkeypatch):
+def held(db, reviewed, monkeypatch, request):
+    if getattr(request, "param", None) == "unknown":
+        ledger.sync_outputs(db["conn"], [
+            dict(scheduler="airflow:test", workflow_id=DAG, task_id=TASK,
+                 external_writes="unknown",
+                 outputs=[dict(kind="path", identifier="local/out", rerun_safe="yes",
+                               commit_check="check")])])
     monkeypatch.setattr(config, "SCHEDULER", "airflow:test")
     key = secrets.token_urlsafe()
     monkeypatch.setenv("REMEDIATOR_REVIEW_URL", "https://review.invalid")
@@ -68,6 +74,24 @@ def held(db, reviewed, monkeypatch):
         with closing(ledger.connect()) as conn:
             return review.submit(conn, purpose, links[link or purpose].split("/")[-1], actor, key)
     return send
+
+
+@requires_db
+@pytest.mark.parametrize("held", ["unknown"], indirect=True)
+def test_approval_and_empty_snapshot_do_not_resolve_external_writes(db, held, airflow, monkeypatch):
+    from remediator import commit_check
+    checks = []
+
+    def empty(outputs, facts):
+        checks.append(outputs)
+        return commit_check.NOT_COMMITTED, "nothing visible yet"
+
+    monkeypatch.setattr(commit_check, "ask_all", empty)
+    assert not held().startswith("re-run:")
+    assert len(checks) == 1
+    assert held() == "Unavailable"
+    assert airflow.clears == 0
+    assert db["q"]("SELECT allowed FROM dispatch_audit") == [(False,)]
 
 
 @requires_db

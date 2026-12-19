@@ -5,8 +5,7 @@ a newer commit and bringing the ledger database along.
 
 ## Steps
 
-1. **Back up the ledger.** `pg_dump` of the `ops` database. Migrations only add, but a
-   backup is cheap.
+1. **Back up the ledger.** `pg_dump` of the `ops` database. Some migrations update shipped rules.
 2. Install the new code (`pip install .` from the checkout).
 3. Apply the migrations:
 
@@ -29,7 +28,7 @@ a newer commit and bringing the ledger database along.
    scheduler is the simple way to pick up new code.
 
 There is no downgrade. Running older code against a newer ledger has not been tested;
-the migrations only add tables, columns and constraints, but do not rely on it.
+keep a backup for rollback.
 
 ## Migrations
 
@@ -53,15 +52,17 @@ the migrations only add tables, columns and constraints, but do not rely on it.
 | 16 `migrate-conservative-rules` | two shipped defaults made more conservative (only if still unchanged) |
 | 17 `migrate-exception-fixes` | exception to fix, in the graph |
 | 18 `migrate-learning` | new errors and how they were resolved |
+| 19 `migrate-fall-through` | rule fallback and priority changes |
 | 20 `migrate-notify-promotion` | notifications and the judge promotion path |
 | 21 `migrate-pause-budget` | pauses (kill switch) and budget indexes |
 | 22 `migrate-rerun-claim` | one claim per re-run of a failed attempt |
 | 23 `migrate-schema-version` | which migration files were applied |
+| 24 `migrate-result-size-hot-key` | result size and skew priorities, doubled heap steps |
+| 26 `migrate-review` | external write declarations, review actions and dispatch audit |
 
-There is no file 19 in this history. An earlier draft of the notification migration used
-that number and was renamed to 20 so the number could stay free for a parallel branch.
-Because every file is idempotent, a database that already ran the old file only needs
-`remediator db-init`.
+File 25 is unused. Earlier branches used 19 for notifications and 20 for result size.
+Run `remediator db-init` even on those databases. It replays migrations by full
+filename before seeding missing rules and keeps existing migration records.
 
 ## Adding a migration
 

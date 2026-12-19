@@ -88,7 +88,7 @@ jobs:
           "$RUNNER_TEMP/demo/bin/pip" install dist/*.whl
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/demo/bin/remediator" demo | tee demo.out
-          grep -q "adjust driver.memory 1g -> 1536m" demo.out
+          grep -q "adjust driver.memory 1g -> 2g" demo.out
           grep -q "re-run as-is after 120s" demo.out
           grep -q "escalate (no re-run)" demo.out
 

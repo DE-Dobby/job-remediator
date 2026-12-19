@@ -80,14 +80,18 @@ The rest is here.
   type or lever of its own for a hot key (adaptive skew-join splitting for joins,
   salting or a two-step aggregation for aggregates); more memory only works while the
   key's rows fit. The `skew_hot_key` mode (one partition 5x the others, rows not wider)
-  keeps the partition lever and has no reproduction job; the shipped `skew_agg` fixture
-  predates the byte measures and is still classified by task times.
+  takes the executor heap lever first and the partition count only after it, since
+  more partitions cannot split one key (measured: config validation cases S1 - S8, see
+  docs/config-validation.md). The shipped `skew_agg` fixture predates the byte measures
+  and is still classified by task times.
 - A driver OOMKill is told from exit 137 on the driver pod. The lever is
   `driver.memoryOverhead`; an unset one is taken as Spark's default. Seen on the cluster
   on a deliberately small driver; the rule's step is a starting value.
 - The relative steps ([how a setting steps](how-it-works.md#how-a-setting-steps)) were
   run on the cluster through Airflow for the reproduction jobs only (`skew_agg` 640m to 1g,
-  `driver_broadcast` 1g to 1536m and then refused at 2304m by the node-capacity check). Their factors and caps are starting values, chosen so that the
+  `driver_broadcast` 1g to 1536m and then refused at 2304m by the node-capacity check). Those runs were made with a heap step of 1.5; it is 2 now
+  ([config validation](config-validation.md#rule-changes), rule 7), so the same jobs step to
+  1280m and 2g. Their factors and caps are starting values, chosen so that the
   reproduction jobs get the values that fixed them; the 8g example is arithmetic, no job
   that size was run. A relative step only raises a setting; the
   settings that go down keep fixed steps.

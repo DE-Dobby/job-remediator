@@ -16,7 +16,7 @@ All notable changes are listed here. The format follows
   `hang_no_executors` (`standalone_too_large`) and escalates.
 - Seven error types and eight rules for plain tasks (HTTP 429 and 5xx, other 4xx, database
   unavailable and conflicts, hung and slow timeouts); the readings of SSH, database, S3 and
-  REST-catalog failures, with 73 sample logs in the tests. 55 error types and 61 rules in all.
+  REST-catalog failures, with 73 sample logs in the tests. 55 error types and 67 rules in all.
 - `execution_timeout` is told apart: `timeout_hung` (it had stopped printing) from
   `timeout_slow` (still working), for plain tasks and for Spark.
 - Tasks with `retries=0`: a person is told what would have been done; with the DAG tag

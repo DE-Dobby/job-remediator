@@ -117,6 +117,21 @@ jobs:
     expect:
       state: FAILED
 
+  # Parameterised for config_validation/: the job's size comes from ROWS / PAYLOAD / HOLD_MB
+  # (--set env.HOLD_MB=300), the under-provisioning from the executor and conf values.
+  cv_udf_hold:
+    main: cv_udf_hold.py
+    executor:
+      instances: 1
+      memory: 512m
+      memoryOverhead: 384m
+    env:
+      ROWS: "400000"
+      PAYLOAD: "2000"
+      HOLD_MB: "0"
+    expect:
+      state: FAILED
+
   # Three writers of one Iceberg table (lake.repro.orders), run at the same time: the
   # ones that lose a commit fail with CommitFailedException (commit_conflict). They
   # differ only in WRITER. A writer run alone completes, so no state is expected here.

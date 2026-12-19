@@ -130,7 +130,7 @@ def test_spark_unit_name_covers_the_whole_identity():
 
 @pytest.mark.parametrize("key", [None, "", "unknown"])
 def test_a_run_without_an_id_is_not_judged_and_shares_nothing(world, key):
-    run = RunIdentity("skew_agg", key, 1)
+    run = RunIdentity("partitions_8", key, 1)
     assert not run.identified
     lines = []
     assert core.overrides_for(run, log=lines.append) == {}
@@ -162,7 +162,7 @@ def test_same_lever_moves_one_step_per_attempt(world):
 
 
 def test_decision_carries_the_one_changed_setting(world):
-    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
+    _, _, d = world["play"]("partitions_8", "r1", {1: "partitions_8"})
     assert d == core.Decision(True, "retrying with the adjustment", "skew_partition", 1,
                               {PARTITIONS: "200"}, "adjust", None, decision_id=1)
     assert world["ledger"].failures[0]["decision"] == "adjust"
@@ -171,7 +171,7 @@ def test_decision_carries_the_one_changed_setting(world):
 def test_a_second_lever_keeps_the_first(world):
     """Two different causes in one run: both settings reach the third attempt."""
     _, submitted, _ = world["play"](
-        "job", "r1", {1: "skew_agg", 2: "jdbc_single_partition", 3: None})
+        "job", "r1", {1: "partitions_8", 2: "jdbc_single_partition", 3: None})
     assert submitted[1] == {PARTITIONS: "200"}
     assert submitted[2] == {PARTITIONS: "200", "env.JDBC_NUM_PARTITIONS": "4"}
 
@@ -190,7 +190,7 @@ def test_non_retryable_failure_stops_at_once_and_writes_nothing(world):
 
 def test_stops_at_the_attempt_cap(world):
     _, submitted, d = world["play"](
-        "skew_agg", "r1", {1: "skew_agg", 2: "skew_agg", 3: "skew_agg", 4: None})
+        "partitions_8", "r1", {1: "partitions_8", 2: "partitions_8", 3: "partitions_8", 4: None})
     assert len(submitted) == 3
     assert (d.retry, d.action, d.reason) == (
         False, "escalate", "reached the maximum of 3 attempts")
@@ -200,48 +200,48 @@ def test_stops_at_the_attempt_cap(world):
 
 
 def test_blocked_value_stops_and_is_not_written(world):
-    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None},
+    _, _, d = world["play"]("partitions_8", "r1", {1: "partitions_8", 2: None},
                             blocked=lambda path, value: f"{path}={value} does not fit")
     assert (d.retry, d.reason) == (False, f"{PARTITIONS}=200 does not fit")
     assert world["ledger"].overrides == []
 
 
 def test_override_of_a_run_that_stopped_is_not_applied_to_the_next_run(world):
-    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: "skew_agg", 3: "skew_agg"})
+    world["play"]("partitions_8", "monday", {1: "partitions_8", 2: "partitions_8", 3: "partitions_8"})
     assert world["ledger"].overrides, "the stopped run did write overrides"
-    _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: None})
+    _, submitted, _ = world["play"]("partitions_8", "tuesday", {1: None})
     assert submitted == [{}]
 
 
 def test_override_of_a_run_that_succeeded_is_applied_to_the_next_run(world):
-    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
-    _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: None})
+    world["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
+    _, submitted, _ = world["play"]("partitions_8", "tuesday", {1: None})
     assert submitted == [{PARTITIONS: "200"}]
 
 
 def test_next_run_steps_on_from_the_verified_value(world):
-    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
-    _, submitted, _ = world["play"]("skew_agg", "tuesday", {1: "skew_agg", 2: None})
+    world["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
+    _, submitted, _ = world["play"]("partitions_8", "tuesday", {1: "partitions_8", 2: None})
     assert submitted == [{PARTITIONS: "200"}, {PARTITIONS: "400"}]
-    _, submitted, _ = world["play"]("skew_agg", "wednesday", {1: None})
+    _, submitted, _ = world["play"]("partitions_8", "wednesday", {1: None})
     assert submitted == [{PARTITIONS: "400"}]
 
 
 def test_overrides_are_kept_per_job(world):
-    world["play"]("skew_agg", "monday", {1: "skew_agg", 2: None})
+    world["play"]("partitions_8", "monday", {1: "partitions_8", 2: None})
     _, submitted, _ = world["play"]("another_job", "monday", {1: None})
     assert submitted == [{}]
 
 
 def test_runs_record_what_they_ran_with_and_the_failure_they_respond_to(world):
-    jt, _, _ = world["play"]("skew_agg", "r1", {1: "skew_agg", 2: None})
+    jt, _, _ = world["play"]("partitions_8", "r1", {1: "partitions_8", 2: None})
     led = world["ledger"]
-    first, second = led.attempt_of("skew_agg", "r1", 1), led.attempt_of("skew_agg", "r1", 2)
+    first, second = led.attempt_of("partitions_8", "r1", 1), led.attempt_of("partitions_8", "r1", 2)
     assert (first["state"], first["settings"], first["decision_id"]) == ("FAILED", {}, None)
     assert (second["state"], second["settings"], second["decision_id"]) == (
         "COMPLETED", {PARTITIONS: "200"}, 1)
     assert second["run"].scheduler == "test" and second["core_hours"] is not None
-    assert second["unit"]["name"] == "skew_agg-r1-t2"
+    assert second["unit"]["name"] == "partitions_8-r1-t2"
 
 
 def test_no_job_found_stops(world, monkeypatch, evidence):
@@ -253,16 +253,16 @@ def test_no_job_found_stops(world, monkeypatch, evidence):
 
 def test_an_unjudged_earlier_attempt_is_picked_up(world, monkeypatch, evidence):
     """Attempt 1's worker died before judging; attempt 2 stores its failure first."""
-    jt = FixtureJobType(evidence, {1: "skew_agg", 2: None})
+    jt = FixtureJobType(evidence, {1: "partitions_8", 2: None})
     monkeypatch.setattr(jobtypes, "get", lambda name: jt)
-    jt.submit(RunIdentity("skew_agg", "r1", 1), {})
+    jt.submit(RunIdentity("partitions_8", "r1", 1), {})
     lines = []
-    core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
+    core.overrides_for(RunIdentity("partitions_8", "r1", 2), log=lines.append)
     stored = world["ledger"].failures
     assert [(f["app_name"], f["error_code"], f["run"].attempt) for f in stored] == [
-        ("skew_agg-r1-t1", "skew_partition", 1)]
+        ("partitions_8-r1-t1", "skew_partition", 1)]
     assert any("safety net" in line for line in lines)
-    core.overrides_for(RunIdentity("skew_agg", "r1", 2), log=lines.append)
+    core.overrides_for(RunIdentity("partitions_8", "r1", 2), log=lines.append)
     assert len(world["ledger"].failures) == 1
 
 
@@ -317,7 +317,7 @@ def test_escalated_types_are_not_rerun(world, fixture):
 
 
 def test_an_as_is_retry_keeps_the_settings_adjusted_before_it(world):
-    _, submitted, d = world["play"]("job", "r1", {1: "skew_agg", 2: "commit_conflict", 3: None})
+    _, submitted, d = world["play"]("job", "r1", {1: "partitions_8", 2: "commit_conflict", 3: None})
     assert submitted == [{}, {PARTITIONS: "200"}, {PARTITIONS: "200"}] and d is None
     assert world["ledger"].attempt_of("job", "r1", 3)["decision_id"] == 2
     _, submitted, _ = world["play"]("job", "r2", {1: None})
@@ -327,7 +327,7 @@ def test_an_as_is_retry_keeps_the_settings_adjusted_before_it(world):
 # ---------------------------------------------------------------- identity in the flow
 
 def test_the_same_job_name_in_two_dags_shares_neither_overrides_nor_history(world):
-    world["play"]("load", "r1", {1: "skew_agg", 2: None}, workflow_id="dag_a", task_id="run")
+    world["play"]("load", "r1", {1: "partitions_8", 2: None}, workflow_id="dag_a", task_id="run")
     _, submitted, _ = world["play"]("load", "r2", {1: None}, workflow_id="dag_a", task_id="run")
     assert submitted == [{PARTITIONS: "200"}]              # the same job: verified setting
     _, submitted, _ = world["play"]("load", "r2", {1: None}, workflow_id="dag_b", task_id="run")
@@ -347,10 +347,10 @@ def test_two_map_indexes_of_one_run_are_judged_apart(world):
 # ---------------------------------------------------------------- decisions and outcomes
 
 def test_judging_the_same_failure_twice_returns_the_first_decision(world):
-    jt, _, first = world["play"]("skew_agg", "r1", {1: "skew_agg"})
+    jt, _, first = world["play"]("partitions_8", "r1", {1: "partitions_8"})
     led = world["ledger"]
     before = (len(led.failures), len(led.decisions), len(led.overrides), len(led.candidates))
-    again = core.judge(RunIdentity("skew_agg", "r1", 1, scheduler="test"), log=lambda m: None)
+    again = core.judge(RunIdentity("partitions_8", "r1", 1, scheduler="test"), log=lambda m: None)
     assert again == first and again.decision_id == 1
     assert (len(led.failures), len(led.decisions), len(led.overrides), len(led.candidates)) == before
 
@@ -365,14 +365,14 @@ def test_a_decision_lost_to_another_call_returns_that_decision(world, monkeypatc
                                 "override": None})
         return real(conn, failure_id, d)
     monkeypatch.setattr(led, "decide", raced)
-    _, _, d = world["play"]("skew_agg", "r1", {1: "skew_agg"})
+    _, _, d = world["play"]("partitions_8", "r1", {1: "partitions_8"})
     assert (d.retry, d.action, d.reason, d.applied) == (False, "escalate", "the other worker", None)
     assert len(led.decisions) == 1 and led.overrides == []
 
 
 def test_outcomes_are_states_separate_from_results(world):
     led = world["ledger"]
-    world["play"]("a", "r1", {1: "skew_agg", 2: None})                  # adjust, then success
+    world["play"]("a", "r1", {1: "partitions_8", 2: None})                  # adjust, then success
     world["play"]("b", "r1", {1: "commit_conflict", 2: "commit_conflict", 3: "s3_slowdown"})
     world["play"]("c", "r1", {1: "ansi_error"})                         # escalated at once
     by_job = {}
@@ -395,7 +395,7 @@ def test_a_decision_nobody_executed_stays_pending(world):
 
 def test_the_attempt_records_every_setting_it_ran_with(world):
     """A second lever: the third attempt's row holds both settings, not only the last."""
-    world["play"]("job", "r1", {1: "skew_agg", 2: "jdbc_single_partition", 3: None})
+    world["play"]("job", "r1", {1: "partitions_8", 2: "jdbc_single_partition", 3: None})
     third = world["ledger"].attempt_of("job", "r1", 3)
     assert third["settings"] == {PARTITIONS: "200", "env.JDBC_NUM_PARTITIONS": "4"}
     assert third["decision_id"] == 2
