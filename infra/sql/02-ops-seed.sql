@@ -447,6 +447,9 @@ INSERT INTO remediation_rules
   (error_code, priority, condition, action, delay_s, max_retries) VALUES
   -- The kubelet already retried the pull with back-off for the whole deadline.
   ('hang_no_executors', 1, 'mode:executor_image', 'escalate', NULL, NULL),
+  -- Spark Standalone: the executor asks for more memory or cores than the largest worker
+  -- has ("Initial job has not accepted any resources" for ever). Waiting never fits it.
+  ('hang_no_executors', 0, 'mode:standalone_too_large', 'escalate', NULL, NULL),
   -- The stuck job is deleted before the re-run, so its Pending executors leave the
   -- queue. Capacity frees up when other jobs finish; once.
   ('hang_no_executors', 2, NULL, 'retry_after', 300, 1),
@@ -458,6 +461,68 @@ INSERT INTO remediation_rules
   ('hang_stuck_commit', 1, NULL, 'escalate', NULL, NULL),
   -- Slow, not hung, or not known: the same job with the same deadline ends the same way.
   ('timeout_unknown',   1, NULL, 'escalate', NULL, NULL)
+ON CONFLICT (error_code, priority) DO NOTHING;
+
+
+-- A common small-team setup (docs/small-team-setup.md): plain tasks that call SSH hosts,
+-- HTTP services, databases and object storage from Python, and the deadline of a task.
+-- The wording each is told by is in remediator/jobtypes/airflow_task/__init__.py (lists of phrases there); it comes from the libraries' own messages and is cited below.
+-- None of these was produced on a cluster: they are `by_name`, like the other plain types.
+-- Three existing types are reused with a new failure_mode, not new types: auth_rejected
+-- (ssh_auth, db_auth, http_401, storage_credentials), service_unreachable (ssh_connect,
+-- connect_timeout, storage_endpoint), s3_slowdown (Python's boto3 SlowDown), and
+-- remote_command_failed (the remote exit status says which kind).
+INSERT INTO error_types (error_code, name, detect_summary, retryable, provenance, job_type) VALUES
+  -- RFC 6585 status 429. requests: "429 Client Error: Too Many Requests for url";
+  -- Airflow HttpHook.check_response: AirflowException("429:Too Many Requests"). Refused
+  -- before it ran, so waiting is right; the service's Retry-After is not read.
+  ('http_rate_limited', 'a service asked for a lower request rate (HTTP 429)',
+   'an HTTP 429 in the exception the task failed with (requests, Airflow HTTP hook, aiohttp, httpx)',
+   true, 'by_name', 'airflow_task'),
+  -- RFC 9110 statuses 500, 502, 503, 504. The same wording as above. A 500 may be the
+  -- service's bug, so the rule waits twice and then hands it over.
+  ('http_server_error', 'a service answered with a server error (HTTP 5xx)',
+   'an HTTP 500, 502, 503 or 504 in the exception the task failed with',
+   true, 'by_name', 'airflow_task'),
+  -- RFC 9110 4xx other than 401, 403, 408, 429: the request is wrong (400, 404, 409, 422).
+  -- Sending it again gives the same answer.
+  ('http_client_error', 'a service refused the request as wrong (HTTP 4xx)',
+   'an HTTP 400, 404, 405, 409, 410 or 422 in the exception the task failed with',
+   false, 'by_name', 'airflow_task'),
+  -- libpq / psycopg2: "the database system is starting up", "sorry, too many clients
+  -- already", "connection to server at ... failed"; MySQL 2002, 2003 and 1040
+  -- ("Can't connect to MySQL server", "Too many connections"). Nothing was sent.
+  ('db_unavailable', 'a database did not accept the connection',
+   'psycopg2 OperationalError "connection to server ... failed", "the database system is starting up", "too many clients", or MySQL "Can''t connect to MySQL server" / "Too many connections"',
+   true, 'by_name', 'airflow_task'),
+  -- PostgreSQL SQLSTATE 40P01 deadlock_detected and 40001 serialization_failure; MySQL
+  -- 1213 and 1205. The database rolled the transaction back to resolve the conflict.
+  ('db_conflict', 'a database aborted the transaction to resolve a conflict',
+   'PostgreSQL "deadlock detected" / "could not serialize access", MySQL "Deadlock found when trying to get lock" / "Lock wait timeout exceeded"',
+   true, 'by_name', 'airflow_task'),
+  -- Airflow's execution_timeout ends a task with AirflowTaskTimeout. Told by the task's
+  -- own log: printed nothing for REMEDIATOR_HANG_IDLE_S before the deadline, or still printing.
+  ('timeout_hung', 'the task ran past its deadline and had stopped printing',
+   'AirflowTaskTimeout and nothing printed for REMEDIATOR_HANG_IDLE_S seconds before the deadline; for spark-submit, no task finished for that long',
+   true, 'by_name', 'airflow_task'),
+  ('timeout_slow', 'the task ran past its deadline and was still working',
+   'AirflowTaskTimeout and output (for spark-submit, a finished task) within REMEDIATOR_HANG_IDLE_S seconds of the deadline',
+   false, 'by_name', 'airflow_task')
+ON CONFLICT (error_code) DO NOTHING;
+
+INSERT INTO remediation_rules (error_code, priority, action, delay_s, max_retries) VALUES
+  ('http_rate_limited', 1, 'retry_after', 120, 3),
+  ('http_server_error', 1, 'retry_after', 120, 2),
+  ('http_client_error', 1, 'escalate',    NULL, NULL),
+  -- The connection was refused before anything was sent. A database restart takes minutes.
+  ('db_unavailable',    1, 'retry_after', 120, 3),
+  -- The transaction left no change; a second try meets another interleaving.
+  ('db_conflict',       1, 'retry_after', 30,  2),
+  -- Stuck for a whole idle window: a stuck connection or node usually runs through on a
+  -- new attempt. Once; every re-run costs a whole deadline.
+  ('timeout_hung',      1, 'retry_after', 300, 1),
+  -- Still working: the same deadline ends it the same way. Raise execution_timeout.
+  ('timeout_slow',      1, 'escalate',    NULL, NULL)
 ON CONFLICT (error_code, priority) DO NOTHING;
 
 UPDATE error_types SET job_type = 'airflow_task'

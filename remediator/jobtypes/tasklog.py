@@ -40,6 +40,14 @@ _SECRET = re.compile(r"(?i)\b([\w.-]*(?:password|passwd|secret|token|credential|
 _URL_USER = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
 _URL = re.compile(r"\b(https?|wss?|tcp)://([^\s/'\"()<>,;]+)")
 _HOST_PORT = re.compile(r"\bhost='?([\w.-]+)'?, port=(\d+)")
+# Where other clients name the address: OpenSSH ("connect to host H port P"), paramiko ("port P
+# on H"), libpq ('connection to server at "H" (IP), port P'), MySQL ("on 'H:P'" / "on 'H'")
+_HOST_PORTS = (
+    re.compile(r"connect to host ([\w.-]+) port (\d+)"),
+    re.compile(r"port (\d+) on ([\w.-]+)"),
+    re.compile(r"connection to server at \"?([\w.-]+)\"?(?: \([\d.:a-f]+\))?, port (\d+)"),
+    re.compile(r"connect to MySQL server on ['\"]([\w.-]+)(?::(\d+))?['\"]"),
+)
 _QUOTED_PATH = re.compile(r"['\"](/[^'\"]+)['\"]")
 _PORTS = {"http": 80, "ws": 80, "https": 443, "wss": 443}
 
@@ -165,6 +173,14 @@ def task_failed(r: dict) -> bool:
     return r.get("level") in ("error", "critical") and r.get("logger") == "task"
 
 
+def is_output(r: dict) -> bool:
+    """True if a record is something the task's own code or command printed, not the task
+    runner's bookkeeping (logger 'task', group markers)."""
+    event = r.get("event")
+    return (isinstance(event, str) and bool(event.strip()) and r.get("logger") not in (None, "task")
+            and not event.startswith("::") and r.get("level") != "debug")
+
+
 def failed_units(dags: list[str] | None = None, since: str | None = None) -> list[str]:
     """Return the unit name of every failed attempt.
 
@@ -202,7 +218,15 @@ def endpoint(text: str) -> str | None:
         port = port or _PORTS.get(m.group(1))
         return f"{host}:{port}" if host and port else host
     m = _HOST_PORT.search(text or "")
-    return f"{m.group(1)}:{m.group(2)}" if m else None
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    for rx in _HOST_PORTS:
+        m = rx.search(text or "")
+        if m:
+            a, b = m.groups()
+            host, port = (b, a) if rx is _HOST_PORTS[1] else (a, b or "3306")
+            return f"{host}:{port}"
+    return None
 
 
 def quoted_path(text: str) -> str | None:
