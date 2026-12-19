@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from psycopg2.extras import RealDictCursor
 
-from remediator import commit_check, config, core, governor, jobtypes, ledger
+from remediator import commit_check, config, core, governor, jobtypes, ledger, verification
 from remediator.jobtypes import airflow_api
 
 
@@ -19,7 +19,7 @@ def decision(conn, did):
                    f.raw->'writes' AS previous_writes,
                    f.raw->'history'->'sql_writes' AS previous_targets,
                    r.external_run_id AS run_key, r.map_index,
-                   a.try_number AS attempt, a.generation, a.state, o.env,
+                   to_jsonb(a)->'verification' AS verification, a.try_number AS attempt, a.generation, a.state, o.env,
                    a.unit_uid = f.unit_uid AND NOT EXISTS (
                        SELECT FROM attempt newer WHERE newer.job_run_id = r.job_run_id
                        AND (newer.generation,newer.try_number) > (a.generation,a.try_number)
@@ -64,6 +64,17 @@ def evidence(run, row, outputs):
     observed = [*observed, *(row["previous_targets"] or [])]
     if set(map(tuple, observed)) - {(o["kind"], o["identifier"]) for o in outputs}:
         return False, "undeclared Spark write"
+    proof = row.get("verification")
+    if proof:
+        if (not verification.matches(outputs, proof) or proof["result"] != "pristine"
+                or not proof.get("rc") or len((ev.get("task") or {}).get("submits") or []) != 1):
+            return False, "output verification held: " + proof["result"]
+        if proof.get("authority"):
+            if not verification.absence(proof, outputs):
+                return False, "final rejection or exclusive fence unavailable"
+            return True, "terminal rejection and exclusive fence confirmed"
+        if row["error_code"] in ("connection_lost", "commit_state_unknown"):
+            return False, "late commit unresolved"
     checks = [o for o in outputs if o["commit_check"] is not None]
     answer = "no configured commit check"
     if checks:

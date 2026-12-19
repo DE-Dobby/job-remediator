@@ -1,0 +1,274 @@
+"""One exclusive, initially pristine Iceberg table per immutable input."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+from remediator import config, ledger
+
+SCOPE = {
+    "kind": "iceberg_table",
+    "write_mode": "append",
+    "external_writes": "none",
+    "commit_check": "iceberg",
+    "write_evidence": "on",
+    "rerun_safe": "no",
+}
+
+
+class ContractRequired(ValueError):
+    """A duplicate submission or missing retry contract."""
+
+
+def digest(rows):
+    """Canonical multiset of full flat JSON records, including multiplicities."""
+    encoded = []
+    for row in rows:
+        if (
+            not row
+            or not all(isinstance(k, str) for k in row)
+            or any(type(v) not in (str, int, bool, type(None)) for v in row.values())
+        ):
+            raise ValueError("unsupported record")
+        encoded.append(json.dumps(row, sort_keys=True, separators=(",", ":")))
+    return hashlib.sha256("\n".join(sorted(encoded)).encode()).hexdigest()
+
+
+def inspect_table(proof):
+    from remediator.iceberg_check import _load_catalog
+
+    spec = proof["contract"]
+    catalog, *name = spec["target"].split(".")
+    table = _load_catalog(catalog).load_table(tuple(name))
+    meta = table.metadata
+    if str(meta.table_uuid) != spec["table_uuid"]:
+        return "table replaced"
+    if (
+        not meta.snapshots
+        and not meta.snapshot_log
+        and meta.current_snapshot_id is None
+        and not getattr(meta, "last_sequence_number", 0)
+    ):
+        return "pristine"
+    snap = table.current_snapshot()
+    if (
+        getattr(meta, "last_sequence_number", 1) != 1
+        or len(meta.snapshots) != 1
+        or len(meta.snapshot_log) != 1
+        or not snap
+        or snap.parent_snapshot_id is not None
+        or snap.summary.operation.value != "append"
+    ):
+        return "multiple or unexpected snapshots"
+    summary = snap.summary.additional_properties
+    if (
+        summary.get("jr-request") != proof["request"]
+        or summary.get("jr-input") != spec["version"]
+        or not proof.get("app")
+        or summary.get("spark.app.id") != proof["app"]
+        or summary.get("app-id", proof["app"]) != proof["app"]
+    ):
+        return "writer or input unverified"
+    rows = table.scan(snapshot_id=snap.snapshot_id).to_arrow().to_pylist()
+    if digest(rows) != spec["expected"]:
+        return "output multiset mismatch"
+    table.refresh()
+    if table.current_snapshot() != snap or str(table.metadata.table_uuid) != spec["table_uuid"]:
+        return "table changed during scan"
+    return "complete"
+
+
+def probe(proof, wait=False):
+    # Keep catalog I/O, retries and native Arrow reads under one wall-clock limit.
+    try:
+        p = subprocess.run(
+            [sys.executable, "-m", "remediator.verification"],
+            input=json.dumps([proof, wait]),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=proof["contract"]["seconds"],
+        )
+        if p.returncode == 0:
+            return p.stdout.strip().splitlines()[-1]
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        pass
+    return "verification unavailable or timed out"
+
+
+def save(conn, ids, run, proof, reserve=False):
+    with conn.cursor() as cur:
+        cur.execute(
+            """UPDATE attempt SET verification=%s
+                       WHERE job_run_id=%s AND generation=%s AND try_number=%s
+                       AND state='SUBMITTED' AND verification->>'request' IS NOT DISTINCT FROM %s""",
+            (
+                json.dumps(proof),
+                ids.job_run_id,
+                run.generation,
+                run.attempt,
+                None if reserve else proof["request"],
+            ),
+        )
+        if cur.rowcount != 1:
+            raise ContractRequired("attempt unavailable or already submitted")
+    conn.commit()
+
+
+def matches(outputs, proof):
+    return (
+        len(outputs or []) == 1
+        and outputs == proof["outputs"]
+        and outputs[0]["identifier"] == proof["contract"].get("target")
+        and SCOPE.items() <= outputs[0].items()
+    )
+
+
+def absence(proof, outputs):
+    """A trusted independent coordinator can certify permanent rejection."""
+    if not matches(outputs, proof) or proof["result"] != "pristine" or not proof.get("rc"):
+        return False
+    directory = os.getenv("REMEDIATOR_FINAL_RECEIPTS")
+    if not directory:
+        return False
+    try:
+        receipt = json.loads((Path(directory) / (proof["request"] + ".json")).read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        receipt
+        == {
+            "request": proof["request"],
+            "contract": proof["contract"],
+            "state": "terminal_absent_fenced_exclusive",
+        }
+        and probe(proof) == "pristine"
+    )
+
+
+def prepare(run, contract, deploy_mode):
+    from dataclasses import replace
+
+    with closing(ledger.connect()) as conn:
+        ids = ledger.ensure_run(conn, run)
+        outputs = ledger.job_outputs(conn, ids.job_id, ledger.now(conn))
+        proof = {
+            "request": uuid.uuid4().hex,
+            "outputs": outputs,
+            "result": "unverified",
+            "contract": {},
+        }
+        save(conn, ids, run, proof, reserve=True)
+        if (
+            deploy_mode != "client"
+            or config.commit_check_command("iceberg")
+            or run.attempt < 1
+            or run.job_kind != "batch"
+            or run.job_type != "spark"
+            or run.generation
+            or set(contract)
+            != {
+                "run_key",
+                "version",
+                "target",
+                "table_uuid",
+                "expected",
+                "seconds",
+                "exclusive_final_append",
+            }
+            or contract["run_key"] != run.run_key
+            or contract["exclusive_final_append"] is not True
+            or type(contract["seconds"]) is not int
+            or not 2 <= contract["seconds"] <= 120
+            or not all(
+                isinstance(contract[k], str) and contract[k].strip()
+                for k in ("version", "target", "table_uuid", "expected")
+            )
+            or not re.fullmatch("[0-9a-f]{64}", contract["expected"])
+            or len(contract["target"].split(".")) < 3
+        ):
+            raise ValueError("invalid verification contract")
+        proof["contract"] = dict(contract)
+        if not matches(outputs, proof):
+            raise ValueError("one reviewed exclusive Iceberg append required")
+        if run.attempt > 1:
+            prev = ledger.verification_for(conn, ids, replace(run, attempt=run.attempt - 1))
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT FROM attempt a JOIN failures f USING (attempt_id)
+                               JOIN decision d USING (failure_id) JOIN dispatch_audit x ON x.decision_id=d.decision_id
+                               WHERE a.job_run_id=%s AND a.generation=0 AND a.try_number=%s
+                               AND x.via='before_execute' AND x.allowed""",
+                    (ids.job_run_id, run.attempt - 1),
+                )
+                if (
+                    cur.fetchone() is None
+                    or not prev
+                    or prev["contract"] != contract
+                    or prev["outputs"] != outputs
+                ):
+                    raise ValueError("retry not checked or contract changed")
+            if prev.get("authority") and not absence(prev, outputs):
+                raise ValueError("final receipt unavailable")
+        if probe(proof) != "pristine":
+            raise ValueError("target not pristine or unavailable")
+        save(conn, ids, run, proof)
+        return proof
+
+
+def finish(run, proof, app, rc, emit, lines, history):
+    proof.update(app=app, rc=rc)
+    result = probe(proof, wait=True)
+    with closing(ledger.connect()) as conn:
+        ids = ledger.ensure_run(conn, run)
+        outputs = ledger.job_outputs(conn, ids.job_id, ledger.now(conn))
+        observed = (history or {}).get("sql_writes") or []
+        if rc is None:
+            result = "driver termination unverified"
+        elif set(map(tuple, observed)) - {("iceberg_table", proof["contract"]["target"])}:
+            result = "undeclared Spark write"
+        elif not matches(outputs, proof):
+            result = "output declaration changed"
+        if result == "pristine" and rc == 0:
+            result = "missing output"
+            if proof["contract"]["expected"] == digest([]):
+                marker = f"JR_EMPTY {proof['request']} {proof['contract']['version']}"
+                result = "complete" if app and marker in lines else "empty input unverified"
+        proof["result"] = result
+        if result == "complete":
+            proof["outcome"] = (
+                "original confirmed" if rc else "retry verified" if run.attempt > 1 else "verified"
+            )
+        elif result == "pristine":
+            proof["authority"] = absence(proof, outputs)
+        save(conn, ids, run, proof)
+    emit(f"remediator: output verification {proof.get('outcome', result)} (driver rc={rc})")
+    return 0 if result == "complete" else rc or 1
+
+
+if __name__ == "__main__":
+    data, poll = json.load(sys.stdin)
+    until = time.monotonic() + data["contract"]["seconds"] / 2
+    while True:
+        try:
+            answer = inspect_table(data)
+        except Exception:  # noqa: BLE001 - a catalog read can fail in any backend
+            answer = "verification unavailable"
+        if (
+            not poll
+            or answer not in ("pristine", "verification unavailable")
+            or time.monotonic() >= until
+            or (data["rc"] == 0 and data["contract"]["expected"] == digest([]))
+        ):
+            print(answer)
+            break
+        time.sleep(0.25)

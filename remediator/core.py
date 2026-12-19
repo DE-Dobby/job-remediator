@@ -42,7 +42,7 @@ import fnmatch
 from typing import Callable
 
 from remediator import (advice, candidates, commit_check, config, governor, jev, jobtypes,
-                        ledger, llm_judge, model, notify, promotion, rules, shadow)
+                        ledger, llm_judge, model, notify, promotion, rules, shadow, verification)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
@@ -363,7 +363,7 @@ def _back_up(sd: dict, cls: dict) -> tuple[dict, str]:
 
 # ---------------------------------------------------------------- the three calls
 
-def overrides_for(run: RunIdentity, log=print) -> dict[str, str]:
+def overrides_for(run: RunIdentity, log=print, *, verifying=False) -> dict[str, str]:
     """Return the settings this attempt should be submitted with, as {target_path: value}.
 
     They are the job's verified overrides (an earlier run succeeded with them) plus
@@ -384,6 +384,9 @@ def overrides_for(run: RunIdentity, log=print) -> dict[str, str]:
     try:
         ids = ledger.ensure_run(conn, run)
         if run.attempt > 1:
+            previous = dataclasses.replace(run, attempt=run.attempt - 1)
+            if not verifying and ledger.verification_for(conn, ids, previous):
+                raise verification.ContractRequired("verified retry requires the original contract")
             reconcile(conn, run, ids, log)
         rows = ledger.read_overrides(conn, ids)
         settings = {o["target_path"]: o["value"] for o in rows}
@@ -446,6 +449,9 @@ def record_attempt(run: RunIdentity, settings: dict[str, str], succeeded: bool,
         # These settings worked. They now apply to later runs too, until a human folds
         # them into the job. Verified, and the outcome recorded, before collecting, so a
         # collection error cannot lose either.
+        proof = ledger.verification_for(conn, ids, run)
+        if proof and proof.get("result") != "complete":
+            raise verification.ContractRequired("cannot record an unverified success")
         verified = ledger.mark_overrides_succeeded(conn, ids)
         if verified:
             log(f"succeeded with {verified} new override(s); kept for later runs")
@@ -858,6 +864,27 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             sug, outcome = _back_up(sd, cls)
             rule, retryable = {"rule_id": sd["rule_id"]}, True
             stepdown = (sd["stepdown_id"], outcome)
+        proof = ledger.verification_for(conn, ids, run)
+        certified = False
+        hold = None
+        if proof:
+            outputs = _outputs(conn, ids.job_id, ledger.now(conn), log)
+            w = _written(jt, ev, cls)
+            ambiguous = cls["error_code"] in ("connection_lost", "commit_state_unknown")
+            if (not verification.matches(outputs, proof) or proof["result"] != "pristine"
+                    or not proof.get("rc") or ev.get("live") or ev.get("state") != "FAILED"
+                    or signal or w["verdict"] == "some" or w["code"] == "still_running"
+                    or (ev.get("writes") or {}).get("state") == "finished"
+                    or len((ev.get("task") or {}).get("submits") or []) != 1):
+                hold = "output verification held: " + proof["result"]
+            elif proof.get("authority") and verification.absence(proof, outputs):
+                certified = True
+                if ambiguous and not stepdown:
+                    sug = {"action": rules.RETRY}
+                    rule, retryable = {"action": rules.RETRY, "source": "final rejection"}, True
+            elif ambiguous or w["verdict"] != "none" or w["code"] not in (
+                    "no_write_query", "write_stage_not_started"):
+                hold = "output unverified: no final rejection or pre-write proof"
         if sug.get("action") == rules.RETRY_AFTER and sug.get("jitter_s"):
             # This failure's own wait, fixed by its identity. Set before anything is
             # stored, so the failure, the candidate and the decision all carry it and
@@ -877,7 +904,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         as_of = ledger.now(conn)
         prev = ledger.previous_attempt(conn, ids, run)
         asis = ledger.asis_retries(conn, ids, run)
-        stop = stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
+        stop = hold or stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
                            asis_retries=asis)
         # The graph: this failure's lineage, then the questions of docs/ontology.md,
         # section 1, as of now. It can add caution and context; it adds no action.
@@ -889,7 +916,11 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         safety = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
         snapshot = _outputs(conn, ids.job_id, as_of, log)
         refused = note = write_seen = None
-        if not stop:
+        if proof and snapshot != outputs:
+            stop = "output declaration changed during verification"
+        if certified and not stop:
+            note, write_seen = "terminal rejection and exclusive fence confirmed", "final_absence"
+        elif not stop:
             stop, refused, note, write_seen = _rerun_check(
                 jt, ev, cls, run, safety, sug["action"], log, snapshot)
         if not stop and sug.get("action") != rules.ESCALATE:

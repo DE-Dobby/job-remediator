@@ -161,7 +161,11 @@ def _observe(cur, decision_id: int | None, status_sql: str, params: tuple = ()) 
         UPDATE outcome o
         SET status = CASE WHEN o.observe_until IS NOT NULL AND now() > o.observe_until
                           THEN 'unobserved' ELSE {status_sql} END,
-            observed_at = now(), output_check = 'none'
+            observed_at = now(), output_check = COALESCE((
+                SELECT CASE WHEN to_jsonb(a)->'verification'->>'result' = 'complete'
+                            THEN 'passed' ELSE 'failed' END
+                FROM attempt a WHERE a.decision_id=o.decision_id
+                AND to_jsonb(a)->'verification' IS NOT NULL LIMIT 1), 'none')
         FROM decision d
         WHERE d.decision_id = o.decision_id AND o.decision_id = %s AND o.status = 'pending'""",
                 (*params, decision_id))
@@ -1525,3 +1529,12 @@ def finish_claim(conn, claim_id: int, state: str, detail: str = "") -> None:
         cur.execute("""UPDATE rerun_claim SET state = %s, detail = %s, finished_at = now()
                        WHERE claim_id = %s""", (state, detail[:500], claim_id))
     conn.commit()
+
+
+def verification_for(conn, ids, run):
+    with conn.cursor() as cur:
+        cur.execute("""SELECT to_jsonb(a)->'verification' FROM attempt a
+                       WHERE job_run_id=%s AND generation=%s AND try_number=%s""",
+                    (ids.job_run_id, run.generation, run.attempt))
+        row = cur.fetchone()
+        return row and row[0]

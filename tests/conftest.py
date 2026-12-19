@@ -148,6 +148,9 @@ class FakeLedger:
     def rollback(self):
         pass
 
+    def verification_for(self, conn, ids, run):
+        return None
+
     # --- identity and attempts
     def ensure_run(self, conn, run):
         if not run.identified:

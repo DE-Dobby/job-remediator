@@ -69,6 +69,7 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_NO_WRITE_ERRORS    error types, comma separated, that the owner states end
                               an attempt before anything is written; such a failure is
                               re-run even when the outputs are not re-run safe
+    REMEDIATOR_FINAL_RECEIPTS     optional trusted rejection directory (docs/verification.md)
     REMEDIATOR_WRITE_EVIDENCE     'on' (default): a job that started is read for whether it
                               had reached its write; anything else: only a job that
                               never started counts as having written nothing. Per job:

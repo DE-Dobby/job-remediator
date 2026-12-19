@@ -182,6 +182,7 @@ remediator policy show                  # judges' modes per error type (advanced
   an `UPDATE`.
 - **Declared outputs**: [`config/job_outputs.yaml`](config/job_outputs.yaml), loaded with
   `remediator declare-outputs`.
+- [Verified Spark appends](docs/verification.md) cover lost responses, fenced retries and missing output.
 
 ## Advanced
 

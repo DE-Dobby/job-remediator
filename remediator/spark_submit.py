@@ -37,7 +37,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 
-from remediator import config, core
+from remediator import config, core, verification as checks
 from remediator.jobtypes import tasklog
 
 # spark-submit's own options that take a value, and the ones that do not
@@ -335,7 +335,7 @@ def _interesting(line: str) -> bool:
             or bool(collector.COMMIT_END_RE.search(line)))
 
 
-def _history(name: str, app_id: str | None, tail: str, url: str, emit) -> None:
+def _history(name: str, app_id: str | None, tail: str, url: str, emit) -> dict | None:
     """Read the History Server's record of the run and put it in the log. Never raises."""
     from remediator.jobtypes.spark import collector
     if not app_id:
@@ -355,15 +355,17 @@ def _history(name: str, app_id: str | None, tail: str, url: str, emit) -> None:
     emit(f"spark-submit {name}: history {json.dumps({**hist, 'sql_ops': hist['sql_ops'][:50]})}")
     if writes:
         emit(f"spark-submit {name}: writes {json.dumps(writes)}")
+    return hist
 
 
 def submit(job: str | None, args: list[str], context=None, *, spark_submit: str | None = None,
            history_url: str | None = None, echo: bool = True, env=None, run=None,
-           emit=_emit, **given) -> Result:
+           emit=_emit, verification=None, **given) -> Result:
     """Run spark-submit with the remediator's settings applied for this job and attempt.
 
-    The remediator being unreachable never stops the job: it runs with the arguments as
-    given. Nothing here raises for a spark-submit that fails; look at the result.
+    Ordinary submissions fall back to the given arguments when the ledger is
+    unreachable. Verified submissions require the ledger. Check Result.ok for
+    driver and output failures.
 
     Args:
         job: the job's name, as in config/job_outputs.yaml (default: the task id).
@@ -377,6 +379,7 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         env: the environment of spark-submit (default: this process's).
         run: a core.RunIdentity, instead of reading one.
         emit: where log lines go (default: print, which an Airflow task logs).
+        verification: optional exclusive final append contract (docs/verification.md).
         **given: workflow_id, task_id, run_key, attempt, for a run not under Airflow.
 
     Returns:
@@ -387,8 +390,13 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     run = run or identity(job, context, **given)
     name = run.job
     try:
-        settings = core.overrides_for(run, log=emit)
+        settings = (core.overrides_for(run, log=emit, verifying=True) if verification is not None
+                    else core.overrides_for(run, log=emit))
+    except checks.ContractRequired:
+        raise
     except Exception as exc:                   # noqa: BLE001
+        if verification is not None:
+            raise
         emit(f"remediator: could not read overrides, submitting as given "
              f"({type(exc).__name__}: {exc})")
         settings = {}
@@ -400,6 +408,18 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     program = spark_submit or os.environ.get("SPARK_SUBMIT") or "spark-submit"
     cfg = redact(config_of(parse(cmd_args)))
     emit(f"spark-submit {name}: conf {json.dumps(cfg, sort_keys=True)}")
+    proof = None
+    if verification is not None:
+        try:
+            proof = checks.prepare(run, verification, cfg.get("deploy_mode"))
+            extra["JR_REQUEST"] = proof["request"]
+        except checks.ContractRequired:
+            raise
+        except Exception as exc:
+            emit(f"remediator: output unverified, submission held ({type(exc).__name__})")
+            emit(f"spark-submit {name}: rc=1 0s")
+            core.record_attempt(run, settings, succeeded=False, log=emit)
+            return Result(1, 0, settings, [])
     command = [program, *cmd_args]
     emit(f"spark-submit {name}: running {shlex.join(command[:1] + _safe(cmd_args))}")
     started, kept, rc = time.monotonic(), collections.deque(maxlen=KEEP_LINES), None
@@ -426,8 +446,17 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         emit(PREFIX + tasklog.scrub(line))
     app = APP_ID.search(tail)
     url = history_url or config.get("REMEDIATOR_HISTORY_URL")
+    history = None
     if url:
-        _history(name, app.group(1) if app else None, tail, url, emit)
+        history = _history(name, app.group(1) if app else None, tail, url, emit)
+    if proof:
+        ids = set(APP_ID.findall(tail))
+        try:
+            rc = checks.finish(run, proof, ids.pop() if len(ids) == 1 else None, rc, emit,
+                               tail.splitlines(), history)
+        except Exception as exc:
+            emit(f"remediator: output unverified ({type(exc).__name__})")
+            rc = 1
     emit(f"spark-submit {name}: rc={rc} {seconds}s")
     try:
         core.record_attempt(run, settings, succeeded=rc == 0, log=emit)
