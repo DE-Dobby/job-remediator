@@ -145,3 +145,16 @@ To use the package against your own Postgres instead, see [Creating a ledger](#c
   instead: `.env`, `config/job_outputs.yaml` (`REMEDIATOR_OUTPUTS_FILE`, or pass the file
   to `remediator declare-outputs`) and `private/jev_eval.json` (`REMEDIATOR_JEV_EVAL`).
 - The reproduction jobs, the DAGs and the cluster manifests are not part of the package.
+
+## Versions of the local stack
+
+| Component | Version |
+|---|---|
+| Spark | 4.1.4 |
+| Iceberg (commit-conflict jobs only) | 1.12.0 (`iceberg-spark-runtime-4.1_2.13`) |
+| Airflow | 3.3.2 (the local stack); 3.3 and 3.4 supported ([docs/install.md](#supported-airflow-versions)) |
+| apache-airflow-providers-cncf-kubernetes | 10.22.0 |
+| kubeflow spark-operator | chart 2.5.2 |
+| k3s / k3d | v1.34.12-k3s1 / 5.9.0 |
+| PostgreSQL | 18 (cluster) / 16.15 (Airflow metadata) |
+| Python | 3.13.13 |
