@@ -1,0 +1,3 @@
+spark-submit --master yarn --driver-memory 2g --conf spark.sql.shuffle.partitions=200 job.py
+input_size=320 MiB input_rows=9000
+Finished successfully

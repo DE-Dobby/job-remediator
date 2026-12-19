@@ -1,0 +1,2 @@
+input_rows=5000
+psycopg.errors.UndefinedColumn: column "amount" does not exist

@@ -1,0 +1,2 @@
+stage=ingest reading from incoming/dt=2026-01-03
+FileNotFoundError: [Errno 2] No such file or directory: 'incoming/dt=2026-01-03/orders.csv'

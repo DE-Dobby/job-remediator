@@ -2,6 +2,7 @@
 adapter calling core. Installed with pip the command is `remediator`; in a checkout
 `python -m remediator.cli` is the same thing.
 
+    remediator diagnose LOG [--compare SUCCESS] [--json]  # offline, - for stdin
     remediator demo                                        # 3 sample failures, offline
     remediator db-init [--dsn DSN] [--create-db]           # create or upgrade the ledger
     remediator collect <app-name> [--timeout]              # --timeout: a job still running
@@ -69,6 +70,12 @@ import os
 import pathlib
 import sys
 import types
+
+# Settings are evaluated at import time. A standalone diagnosis needs none of
+# the deployment's environment files, even when run from a checkout.
+if sys.argv[1:2] == ["diagnose"] and (__name__ == "__main__" or
+                                      pathlib.Path(sys.argv[0]).name == "remediator"):
+    os.environ["REMEDIATOR_ENV_FILE"] = os.devnull
 
 import psycopg2
 import yaml
@@ -693,6 +700,8 @@ def main(argv: list[str] | None = None) -> int:
     from remediator import public_eval
     public_eval.add_arguments(esub.add_parser("public", help="public failure traces: Loghub "
                                               "Hadoop, Philly, Google cluster 2011"))
+    from remediator import diagnose
+    diagnose.register(sub)
     sub.add_parser("demo", help="judge three bundled sample failures offline: no cluster, "
                                 "database, key or network; a simulation, nothing is re-run")
     p = sub.add_parser("db-init", help="create the ledger in a Postgres, or upgrade it: "
@@ -794,7 +803,15 @@ def main(argv: list[str] | None = None) -> int:
                         "(default: REMEDIATOR_SIDE_JUDGE_INTERVAL_S, %(default)s)")
     p.add_argument("--limit", type=int, default=20,
                    help="rows worked on per pass (default: %(default)s)")
-    args = ap.parse_args(argv)
+    # argparse echoes unknown options, which may include a sensitive filename.
+    if argv[:1] == ["diagnose"]:
+        args, extra = ap.parse_known_args(argv)
+        if extra:
+            ap.error("unexpected diagnose argument (use -- before a filename starting with -)")
+    else:
+        args = ap.parse_args(argv)
+    if args.cmd == "diagnose":
+        return diagnose.run(args)
     if args.cmd == "demo":
         return demo.run()
     if args.cmd == "eval":

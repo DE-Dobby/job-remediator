@@ -337,11 +337,13 @@ def progress(records: list[dict], found: dict | None, failed_at: str | None) -> 
 
 # ---------------------------------------------------------------- putting it together
 
-def discover(records: list[dict]) -> dict | None:
+def discover(records: list[dict], offline: bool = False) -> dict | None:
     """Reconstruct the settings a task's spark-submit ran with, or None if nothing is known.
 
     Args:
         records: the task log's records.
+        offline: use only the records: nothing is read from spark-defaults.conf, a
+            properties file, a Standalone master, an event log or a History Server.
 
     Returns:
         {config, sources, app, workers}: `config` in the shape spark_submit.config_of gives
@@ -351,10 +353,11 @@ def discover(records: list[dict]) -> dict | None:
     sub = logged_command(records)
     facts = output_facts(records)
     if (sub is None and not facts["props"] and not facts["executor_memory"]
-            and (config.get("REMEDIATOR_SPARK_MASTER_UI") or "off").strip().lower() == "off"):
+            and (offline or (config.get("REMEDIATOR_SPARK_MASTER_UI") or "off").strip().lower()
+                 == "off")):
         return None
     sub = sub or ss.Submit()
-    props = dict(ss._defaults())
+    props = {} if offline else dict(ss._defaults())
     sources = {k: "spark-defaults.conf" for k in props}
 
     def merge(new: dict, source: str) -> None:
@@ -362,7 +365,7 @@ def discover(records: list[dict]) -> dict | None:
             props[k] = v
             sources[k] = source
 
-    if sub.option("--properties-file"):
+    if sub.option("--properties-file") and not offline:
         merge(ss.read_properties(sub.option("--properties-file")), "properties file")
     merge(sub.confs, "command line")
     for flag, key in ss.FLAGS.items():
@@ -378,25 +381,25 @@ def discover(records: list[dict]) -> dict | None:
     if facts["executor_cores"]:
         merge({"spark.executor.cores": str(facts["executor_cores"])}, "driver output (granted)")
 
-    started, ended, _ = tasklog.span(records)
-    master = props.get("spark.master")
-    answer = standalone(master, started, ended, props.get("spark.app.name"), facts["app_id"])
-    app = (answer or {}).get("app")
-    app_id = facts["app_id"] or (app or {}).get("id")
-    if app and app.get("memory_per_executor"):
-        merge({"spark.executor.memory": app["memory_per_executor"]}, "standalone master")
-    if app and app.get("cores") and not props.get("spark.executor.cores"):
-        pass                                     # cores of the application, not per executor
-    log_props = event_log(config.get("REMEDIATOR_SPARK_EVENT_LOG_DIR", "")
-                          or _event_dir(props), app_id)
-    if log_props:
-        merge(log_props, "event log")
-    hist = history(config.get("REMEDIATOR_HISTORY_URL"), app_id)
-    if hist:
-        merge(hist, "history server")
+    answer, app, app_id = None, None, facts["app_id"]
+    if not offline:
+        started, ended, _ = tasklog.span(records)
+        master = props.get("spark.master")
+        answer = standalone(master, started, ended, props.get("spark.app.name"), facts["app_id"])
+        app = (answer or {}).get("app")
+        app_id = facts["app_id"] or (app or {}).get("id")
+        if app and app.get("memory_per_executor"):
+            merge({"spark.executor.memory": app["memory_per_executor"]}, "standalone master")
+        log_props = event_log(config.get("REMEDIATOR_SPARK_EVENT_LOG_DIR", "")
+                              or _event_dir(props), app_id)
+        if log_props:
+            merge(log_props, "event log")
+        hist = history(config.get("REMEDIATOR_HISTORY_URL"), app_id)
+        if hist:
+            merge(hist, "history server")
 
     cfg = ss.config_of(ss.Submit(opts=[], confs=props, resource=sub.resource), defaults={})
-    cfg["app_type"] = ss.config_of(sub, defaults={})["app_type"]
+    # The resource was copied above. Re-reading sub would also open --properties-file.
     biggest = max((w.get("memory") or 0 for w in (answer or {}).get("workers") or []), default=0)
     if biggest:
         cfg["max_worker_memory_mb"] = biggest

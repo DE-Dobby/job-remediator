@@ -117,7 +117,16 @@ def collect(app_name: str) -> dict:
     Raises:
         JobNotFound: if there is no such log under the log directory.
     """
-    records = tasklog.read(app_name)
+    return evidence(tasklog.read(app_name), app_name)
+
+
+def evidence(records: list[dict], app_name: str, offline: bool = False) -> dict:
+    """Build the evidence of one attempt from its log records (what collect returns).
+
+    Args:
+        offline: read nothing but the records: no Standalone master, event log, History
+            Server, properties file or spark-defaults.conf (`remediator diagnose`).
+    """
     task = task_signals(records)
     ident = parse_path(app_name)
     started, ended, duration = tasklog.span(records)
@@ -129,7 +138,7 @@ def collect(app_name: str) -> dict:
         # No wrapper (or it was killed before it copied the driver's lines in): the driver's
         # output is what the task printed, the live echo included
         driver_out = "\n".join(scrub(str(r["event"])) for r in records if tasklog.is_output(r))
-    found = None if wrapped else spark_conf.discover(records)
+    found = None if wrapped else spark_conf.discover(records, offline=offline)
     hist = extras.get("history") if isinstance(extras.get("history"), dict) else {}
     ev = {
         "app_name": app_name,
@@ -170,7 +179,8 @@ def collect(app_name: str) -> dict:
     # HTTP call, or a database, is told by that (SparkJobType.classify falls back to it)
     from remediator.jobtypes import airflow_task
     ev["plain"] = airflow_task.task_signals(records)
-    ev["progress"] = spark_conf.progress(records, found, ended if task["failed"] else None)
+    ev["progress"] = spark_conf.progress(records, None if offline else found,
+                                         ended if task["failed"] else None)
     if isinstance(extras.get("writes"), dict):
         ev["writes"] = extras["writes"]
     return ev

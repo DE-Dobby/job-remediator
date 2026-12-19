@@ -1,0 +1,2 @@
+stage=load INSERT INTO daily_orders SELECT * FROM staged_orders
+OperationalError: server closed the connection unexpectedly

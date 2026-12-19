@@ -31,11 +31,18 @@ No cluster, database, key or network; Python 3.10 or newer:
 
 ```sh
 git clone https://github.com/DE-Dobby/job-remediator && cd job-remediator
-pip install . && remediator demo
+pip install .
+remediator diagnose examples/diagnose/ingest.log
+remediator diagnose examples/diagnose/failed.log --compare examples/diagnose/previous.log
 ```
 
-It judges three recorded failures with the real classifier and rules (a simulation: nothing
-is submitted or re-run):
+`diagnose` reads a local log or stdin (`-`). It points to evidence, suggests
+checks and leaves re-run safety unresolved. Add `--json` for a structured
+report. Try the [Python, shell, SQL, service and Spark examples](examples/diagnose/).
+No Airflow, Spark or Iceberg installation is needed.
+
+To see the decision process, run `remediator demo`. It simulates three recorded
+failures with the real classifier and rules. Nothing is submitted or re-run.
 
 ```text
 [1/3] orders_enrich: a config change is applied
