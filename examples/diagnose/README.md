@@ -23,7 +23,10 @@ a cause. Supply the last comparable success yourself. The tool cannot verify
 that it succeeded, that a requested setting took effect or that writes are safe.
 
 For a Python collector, [compare a missing delivery with reviewed cases](../../docs/casebook.md#compare-a-missing-delivery-with-two-reviewed-cases).
-You supply the verified context to the casebook separately.
+With an existing local history, try
+`python -m remediator.casebook advise --file cases.jsonl --job orders --log examples/diagnose/load.log`.
+This supplies `connection_lost` and `load` and lists the missing context.
+Verify transaction status and destination rows before supplying write state.
 
 ## Add a case
 

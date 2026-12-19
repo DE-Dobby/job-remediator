@@ -36,6 +36,7 @@ import argparse
 import datetime
 import json
 import math
+import os
 import re
 import sys
 
@@ -51,6 +52,16 @@ DEFAULTS = {"min_support": 2, "max_age_days": 90.0, "scale": 3.0}
 REASONS = ("no_case", "other_job", "unconfirmed", "later_success_only", "stale",
            "context_changed", "incomplete", "scale_changed")
 HOLD_TEXT = {
+    "verify_writes": "reconcile committed keys, counts and values before considering another write",
+    "missing_signal": "supply --input-ref, --producer and --signal to check upstream delivery",
+    "invalid_signal": "verify signal fields, zoned times and completion status",
+    "different_signal": "check the producer, job, environment, target, schema and input reference",
+    "old_signal": "refresh the upstream observation (maximum age 15 minutes)",
+    "future_signal": "observation is later than the question",
+    "check_upstream": "check upstream run and export manifest before considering delivery delay",
+    "signal_conflict": "run state and completion marker disagree or are inconclusive",
+    "deadline_passed": "delivery deadline reached, check upstream and transfer status",
+    "action_mismatch": "history does not support waiting for a completed export",
     "ineffective": "the confirmed actions did not resolve the failure",
     "missing_context": "supply all context fields and input size",
     "no_case": "no past case of this job and error type",
@@ -210,13 +221,64 @@ def _count(cases: list[dict], q: dict, as_of: datetime.datetime, p: dict) -> tup
     return excluded, by_action
 
 
+def _delivery_check(q, as_of, input_ref, producer, signal):
+    if not input_ref or not producer or signal is None:
+        return "missing_signal"
+    scope = {k: q[k] for k in ("job", "env", "target", "schema")}
+    scope.update(input_ref=_token(input_ref, "input_ref"), producer=_token(producer, "producer"))
+    if not isinstance(signal, dict) or set(signal) != set(scope) | {
+            "observed_at", "deadline", "run", "complete"}:
+        return "invalid_signal"
+    if any(signal[k] != v for k, v in scope.items()):
+        return "different_signal"
+    try:
+        observed = _time(signal["observed_at"], "observed_at")
+        deadline = _time(signal["deadline"], "deadline")
+    except CaseError:
+        return "invalid_signal"
+    if observed > as_of:
+        return "future_signal"
+    if as_of - observed > datetime.timedelta(minutes=15):
+        return "old_signal"
+    if signal["run"] == "failed" and signal["complete"] is False:
+        return "check_upstream"
+    if signal["run"] != "succeeded" or signal["complete"] is not True:
+        return "signal_conflict"
+    if deadline <= as_of:
+        return "deadline_passed"
+    return None
+
+
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise CaseError("duplicate signal field")
+    return obj
+
+
+def _read_signal(path):
+    with open(path, encoding="utf-8") as stream:
+        data = stream.read(8193)
+    try:
+        if len(data) <= 8192:
+            obj = json.loads(data, object_pairs_hook=_unique_fields)
+            if isinstance(obj, dict):
+                return obj
+    except (ValueError, RecursionError):
+        pass
+    raise CaseError("expected one signal JSON object up to 8192 characters")
+
+
 def advise(cases: list[dict], job: str, error_code: str, as_of: datetime.datetime,
-           input_size: float | None = None, **context_and_limits) -> dict:
+           input_size: float | None = None, *, input_ref=None, producer=None, signal=None,
+           **context_and_limits) -> dict:
     """Return the advice for a current failure; see the module docstring.
 
     Args:
         as_of: when the question is asked; nothing after it is read.
         input_size: the size of the current input, in the unit the cases use.
+        input_ref, producer: independently expected batch and upstream job aliases.
+        signal: optional snapshot described in docs/casebook.md.
         context_and_limits: the current context (CONTEXT: env, job_version, target,
             schema, stage, write_state; all needed for advice) and the limits min_support,
             max_age_days, scale (DEFAULTS).
@@ -270,12 +332,29 @@ def advise(cases: list[dict], job: str, error_code: str, as_of: datetime.datetim
             reason = "ineffective"
         else:
             reason = next((r for r in PRIORITY if excluded[r]), "no_case")
+    delivery = q["error_code"] == "source_missing" or action == "wait_for_delivery"
+    check = None
+    if q["write_state"] and q["write_state"] != "empty":
+        check = "verify_writes"
+    elif delivery and incomplete:
+        if not input_ref or not producer or signal is None:
+            check = "missing_signal"
+    elif delivery:
+        check = _delivery_check(q, as_of, input_ref, producer, signal)
+        if not check and action and action != "wait_for_delivery":
+            check = "action_mismatch"
+    elif signal is not None and not incomplete:
+        check = "invalid_signal"
+    if check and (action or check != "missing_signal"):
+        verdict, action, reason = "hold", None, check
     evidence = [{"action": a, "case_id": c["case_id"],
                  "result": result, "confirmed_at": c["confirmation"]["confirmed_at"].date().isoformat()}
                 for a, counts in sorted(by_action.items())
                 for result, inputs in counts.items() for c in inputs.values()]
     return {"advice_only": True, "job": q["job"], "error_code": q["error_code"],
             "as_of": as_of.isoformat(), "verdict": verdict, "action": action, "reason": reason,
+            "missing": [k for k, v in q.items() if v is None],
+            "delivery_check": check if delivery else None,
             "support": {a: {"resolved_inputs": len(t["resolved"]),
                             "unresolved_inputs": len(t["unresolved"])}
                         for a, t in sorted(by_action.items())},
@@ -293,6 +372,12 @@ def format_text(a: dict) -> str:
                    f"distinct input(s), never confirmed to fail)")
     else:
         out.append(f"hold: {HOLD_TEXT[a['reason']]}")
+    if a.get("from_log"):
+        out.append("from log: " + ", ".join(f"{k}={v}" for k, v in a["from_log"].items()))
+    if a["missing"]:
+        out.append("supply: " + " ".join("--" + k.replace("_", "-") for k in a["missing"]))
+    if a["delivery_check"] and a["delivery_check"] != a["reason"]:
+        out.append(HOLD_TEXT[a["delivery_check"]])
     for e in a["evidence"]:
         out.append(f"  evidence: case {e['case_id']} ({e['action']}) {e['result']} {e['confirmed_at']}")
     if a["not_effective"]:
@@ -345,10 +430,14 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--file", required=True)
     for s in (adv, rec):
         s.add_argument("--job", required=True)
-        s.add_argument("--error-code", required=True)
+        s.add_argument("--error-code", required=s is rec)
         for k in CONTEXT:
             s.add_argument("--" + k.replace("_", "-"))
         s.add_argument("--input-size", type=float)
+    adv.add_argument("--log", help="diagnose one local attempt or - for stdin instead of --error-code")
+    adv.add_argument("--input-ref", help="expected immutable partition or batch")
+    adv.add_argument("--producer", help="expected upstream job alias")
+    adv.add_argument("--signal", help="local JSON observation for a missing source")
     adv.add_argument("--as-of", help="ISO time with zone; default now")
     adv.add_argument("--min-support", type=int, default=DEFAULTS["min_support"])
     adv.add_argument("--max-age-days", type=float, default=DEFAULTS["max_age_days"])
@@ -393,9 +482,27 @@ def main(argv: list[str] | None = None) -> int:
             if problems:
                 raise CaseError("invalid casebook, run check first")
             as_of = _time(a.as_of, "as-of") if a.as_of else _now()
+            if a.log is not None:
+                from remediator import diagnose
+                try:
+                    fields = diagnose.casebook_fields(diagnose.read(a.log))
+                except Exception as exc:
+                    # Unexpected parser errors may contain raw log fragments.
+                    message = str(exc) if isinstance(exc, diagnose.InputError) else "cannot parse log"
+                    raise CaseError(message) from None
+                for key, value in fields.items():
+                    if getattr(a, key) not in (None, value):
+                        raise CaseError("log conflicts with --" + key.replace("_", "-"))
+                    setattr(a, key, value)
+            if not a.error_code:
+                raise CaseError("supply --error-code or --log")
             res = advise(cases, a.job, a.error_code, as_of, a.input_size,
+                         input_ref=a.input_ref, producer=a.producer,
+                         signal=_read_signal(a.signal) if a.signal is not None else None,
                          min_support=a.min_support, max_age_days=a.max_age_days,
                          scale=a.scale, **{k: getattr(a, k) for k in CONTEXT})
+            if a.log is not None:
+                res["from_log"] = fields
             print(json.dumps(res, indent=2) if a.json else format_text(res))
     except (OSError, UnicodeError):
         print("casebook: cannot access UTF-8 file", file=sys.stderr)
@@ -407,4 +514,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # As in standalone diagnose, isolate import-time deployment settings.
+    for name in tuple(os.environ):
+        if name.startswith("REMEDIATOR_"):
+            del os.environ[name]
+    os.environ["REMEDIATOR_ENV_FILE"] = os.devnull
     sys.exit(main())
