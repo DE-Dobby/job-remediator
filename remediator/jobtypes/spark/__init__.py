@@ -106,7 +106,17 @@ class SparkJobType:
         return collector.stop(app_name) if source() is collector else False
 
     def classify(self, ev: dict) -> dict:
-        return classifier.classify(ev)
+        """Classify by the Spark branches; a task-log failure they leave `unknown` is read a
+        second time as a plain task (an HTTP 429, a database that is down, a data check): the
+        error types are shared, only the evidence differs."""
+        cls = classifier.classify(ev)
+        plain = ev.get("plain")
+        if cls["error_code"] == "unknown" and plain and plain.get("failed"):
+            from remediator.jobtypes import airflow_task
+            alt = airflow_task.classify({"task": plain, "resource": ev.get("resource")})
+            if alt["error_code"] != "unknown":
+                return alt
+        return cls
 
     def signals(self, ev: dict, cls: dict) -> list[tuple[str, str, str | None, str]]:
         return signals.extract(ev)

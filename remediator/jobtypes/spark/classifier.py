@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 
 from remediator import config
+from remediator.jobtypes import tasklog
 from remediator.jobtypes.spark import patterns
 
 SKEW_RATIO = 5          # heaviest partition / median of the others, at or above: skew
@@ -71,6 +72,54 @@ def _task_failure(task: dict, why: list[str]) -> tuple[str, str] | None:
     if rc is not None:
         why.append(f"spark-submit exited rc={rc}")
     return None
+
+
+def _deadline(task: dict) -> bool:
+    """True if the task was ended by Airflow's execution_timeout (AirflowTaskTimeout)."""
+    return "AirflowTaskTimeout" in (task.get("exception") or "") or (
+        "Timeout, PID" in (task.get("message") or ""))
+
+
+def _task_deadline(ev: dict, why: list[str]) -> tuple[str, str]:
+    """Return (error_code, failure_mode) for a spark-submit that the task's execution_timeout
+    ended, from the task log (airflow_log.py): there is no live job to read.
+
+        hang_no_executors   the driver said "Initial job has not accepted any resources" and
+                            no task ever finished. `standalone_too_large` when the master's
+                            workers are all smaller than one executor, `standalone_no_resources`
+                            otherwise (the cores are taken, or no worker is up)
+        timeout_hung        tasks finished before, and none for REMEDIATOR_HANG_IDLE_S
+        timeout_slow        a task finished within that long of the deadline
+        timeout_unknown     no task is known to have finished and nothing else says what the
+                            job was doing: Spark logs at WARN by default, so give it INFO, or
+                            let this process read its event log (docs/small-team-setup.md)
+    """
+    prog = ev.get("progress") or {}
+    cfg = ev.get("config") or {}
+    why.append("the task's execution_timeout ended the attempt while spark-submit ran")
+    if prog.get("no_resources") and not prog.get("last_task_at"):
+        workers = (ev.get("standalone") or {}).get("workers") or []
+        biggest = max((w.get("memory") or 0 for w in workers), default=0)
+        want = _mib(cfg.get("executor_memory"))
+        why.append(f"the driver said {prog['no_resources']} time(s) that no worker accepted its "
+                   f"job, and no task finished")
+        if biggest and want and want > biggest:
+            why.append(f"executors ask for {want}MiB; the largest worker has {biggest}MiB")
+            return "hang_no_executors", "standalone_too_large"
+        return "hang_no_executors", "standalone_no_resources"
+    last, end = prog.get("last_task_at"), prog.get("failed_at")
+    idle = tasklog.seconds(last, end) if last and end else None
+    if idle is None:
+        why.append("no finished task is known (no 'Finished task' line in the output, no readable "
+                   "event log): what the job was doing is not known")
+        return "timeout_unknown", "no_progress_evidence"
+    via = prog.get("source") or "the log"
+    if idle >= config.HANG_IDLE_S:
+        why.append(f"the last task finished {idle:.0f}s before the deadline (limit "
+                   f"{config.HANG_IDLE_S}s, from {via})")
+        return "timeout_hung", "spark_no_progress"
+    why.append(f"a task finished {idle:.0f}s before the deadline (from {via}): slow, not hung")
+    return "timeout_slow", "spark_progressing"
 
 
 def _evicted(pod: dict) -> bool:
@@ -356,6 +405,10 @@ def classify(ev: dict) -> dict:
             f"the job was still {ev['live'].get('state') or 'not started'}")
         why.clear()
         return out(*_timed_out(ev, why))
+
+    # The task's own deadline ended it while spark-submit ran (evidence from a task log only)
+    if task and _deadline(task) and "progress" in ev:
+        return out(*_task_deadline(ev, why))
 
     # 0) The scheduler task says why it ended (evidence from a task log only).
     if task:

@@ -40,6 +40,11 @@ from remediator.graph import plan
 from remediator.jobtypes.spark import patterns
 
 _LOG = logging.getLogger(__name__)
+
+
+def _exited(log: str, code: int) -> bool:
+    """True if the log says a process "exited with code N" (a Standalone executor)."""
+    return re.search(rf"exited with (?:code|status) {code}\b", log) is not None
 # Labels an attempt's SparkApplication and its pods are submitted with. RUN_LABEL and
 # ATTEMPT_LABEL together select one attempt; JOB_LABEL is for whoever reads the cluster.
 JOB_LABEL = "remediator/job"
@@ -486,8 +491,10 @@ def parse_log(log: str) -> dict:
         "executor_lost_failure": in_msg("ExecutorLostFailure"),
         "broadcast_timeout": bool(re.search(r"Could not execute broadcast in \d+ secs", log)),
         # Kernel and JVM exits leave no exception; only the driver's notice line.
-        "exit137": "exit code 137" in log,
-        "exit52": "exit code 52" in log,
+        # YARN and Kubernetes say "exit code N"; a Standalone worker says "Command exited
+        # with code N" (ExecutorRunner), in the driver's lost-task warning as well
+        "exit137": "exit code 137" in log or _exited(log, 137),
+        "exit52": "exit code 52" in log or _exited(log, 52),
         # For the non_resource branch: an error class with no memory signal
         "non_resource_class": error_classes[0] if error_classes else None,
         # A bare JVM exception name needs a whitelist: calling an unrecognised one

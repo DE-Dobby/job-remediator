@@ -7,6 +7,11 @@ task log. One source:
     Airflow task log   the task's own exception, each spark-submit's exit code, and the
                        driver output the task copied in, one `spark| ` line each
 
+A task that calls spark-submit without the wrapper has none of those lines. Its settings are
+then reconstructed from where they were written down (spark_conf.py: the command line the
+task logged, spark-defaults.conf, a Standalone master's web UI, an event log), and the driver
+output is the task's own output records, whatever level Spark logged at.
+
 The log is read as jobtypes/tasklog.py describes. What this evidence cannot hold,
 and so leaves empty: executor and driver pod signals,
 stage shapes, the SQL plan, and the Spark configuration (the submit command is not
@@ -25,7 +30,7 @@ from __future__ import annotations
 import json
 import re
 
-from remediator import config
+from remediator import config, spark_conf
 from remediator.jobtypes import tasklog
 from remediator.jobtypes.spark import collector
 from remediator.jobtypes.tasklog import (FAILED_EVENT, NOT_STARTED, failed_units,  # noqa: F401
@@ -119,6 +124,12 @@ def collect(app_name: str) -> dict:
     driver_out = "\n".join(scrub(str(r["event"])[len(SPARK_PREFIX):]) for r in records
                            if str(r.get("event") or "").startswith(SPARK_PREFIX))
     extras = task.pop("extras")
+    wrapped = isinstance(extras.get("conf"), dict)
+    if not driver_out:
+        # No wrapper (or it was killed before it copied the driver's lines in): the driver's
+        # output is what the task printed, the live echo included
+        driver_out = "\n".join(scrub(str(r["event"])) for r in records if tasklog.is_output(r))
+    found = None if wrapped else spark_conf.discover(records)
     hist = extras.get("history") if isinstance(extras.get("history"), dict) else {}
     ev = {
         "app_name": app_name,
@@ -135,7 +146,7 @@ def collect(app_name: str) -> dict:
         "started_at": started,
         "duration_s": duration,
         # Only a task that ran its spark-submit through the wrapper logs what it ran with
-        "config": config_of(extras.get("conf")),
+        "config": found["config"] if found else config_of(extras.get("conf")),
         "executors": [],
         "driver": None,
         "oom_killed": [],
@@ -151,6 +162,14 @@ def collect(app_name: str) -> dict:
                      or tasklog.resource("service", "scheduler_api")) if task["not_started"]
         else None,
     }
+    if found:
+        ev["config_sources"] = found["sources"]
+        ev["standalone"] = {"app": found["app"], "workers": found["workers"]}
+    # What a plain task's classifier reads: a task that ran Spark and then failed on an SSH or
+    # HTTP call, or a database, is told by that (SparkJobType.classify falls back to it)
+    from remediator.jobtypes import airflow_task
+    ev["plain"] = airflow_task.task_signals(records)
+    ev["progress"] = spark_conf.progress(records, found, ended if task["failed"] else None)
     if isinstance(extras.get("writes"), dict):
         ev["writes"] = extras["writes"]
     return ev
@@ -180,6 +199,12 @@ def blocked(cfg: dict, path: str, value: str) -> str | None:
     Applying it would re-run the job unchanged and spend an attempt.
     """
     kind = cfg.get("master_kind")
+    biggest = cfg.get("max_worker_memory_mb")
+    if kind == "standalone" and biggest and path == "executor.memory":
+        from remediator.jobtypes.spark import capacity
+        if capacity._spark_mib(value) > biggest:
+            return (f"{path}={value} exceeds the largest Standalone worker's memory "
+                    f"({biggest}MiB): the application would wait for resources forever")
     if not kind or not path.endswith(".memoryOverhead"):
         return None
     if kind in NO_OVERHEAD:

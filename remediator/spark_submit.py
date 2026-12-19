@@ -445,6 +445,59 @@ def _safe(args: list[str]) -> list[str]:
     return out
 
 
+ARGS_MARK = "remediator spark-args"
+
+
+def args_main(argv: list[str], out=None, err=None) -> int:
+    """`remediator spark-args`: print the settings to put on spark-submit's command line.
+
+    For a task that must keep calling `spark-submit` itself (a BashOperator whose command is
+    not the task's to change): the same overrides the wrapper applies, as arguments, for
+    `$(remediator spark-args --job J)` placed right before the application file, after the
+    task's own options (spark-submit takes the last of a repeated option).
+
+    The attempt is recorded when this runs. A success is not: only the wrapper sees the exit
+    code, so a setting that fixed the job is not kept for later runs. A ledger that cannot be
+    read prints nothing and never stops the job. A line saying what was done goes to stderr
+    (into the task log, where the Airflow policy looks for it).
+    """
+    import argparse
+    out, err = out or sys.stdout, err or sys.stderr
+    ap = argparse.ArgumentParser(
+        prog="remediator spark-args",
+        description="Print the spark-submit options the remediator has for this job and attempt.")
+    ap.add_argument("--job", help="job name (default: the task id)")
+    ap.add_argument("--master", help="the master the job submits to, so that `executor.*` "
+                                     "settings of a local[N] job go to its driver")
+    ap.add_argument("--workflow-id")
+    ap.add_argument("--task-id")
+    ap.add_argument("--run-id")
+    ap.add_argument("--try-number", type=int)
+    a = ap.parse_args(argv)
+    use_task_log()
+    run = identity(a.job, None, workflow_id=a.workflow_id, task_id=a.task_id, run_key=a.run_id,
+                   attempt=a.try_number)
+    note = lambda text: print(f"{ARGS_MARK} {run.job}: {text}", file=err, flush=True)   # noqa: E731
+    try:
+        settings = core.overrides_for(run, log=lambda m: print(f"{ARGS_MARK} {run.job}: {m}",
+                                                               file=err, flush=True))
+    except Exception as exc:                   # noqa: BLE001
+        note(f"could not read overrides, none applied ({type(exc).__name__}: {exc})")
+        return 0
+    given = ["--master", a.master] if a.master else []
+    try:
+        flat, env = apply(given, settings)
+    except SubmitError as exc:
+        note(f"{exc}; none applied")
+        return 0
+    flat = flat[len(given):]
+    note(f"applied {json.dumps(settings, sort_keys=True)}" if settings else "no override")
+    if env:
+        note(f"environment settings {sorted(env)} cannot be passed as arguments; not applied")
+    print(shlex.join(flat), file=out)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     """`remediator spark-submit`: run spark-submit, return its exit code."""
     import argparse

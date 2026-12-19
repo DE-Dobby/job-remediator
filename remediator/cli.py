@@ -18,6 +18,7 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator [--job-type T] observe [--log-dir DIR] [--dag DAG]...
                                                            # record only; alias: replay
     remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
+    remediator spark-args [--job J] [--master M]           # the settings, to put on a command line
     remediator spark-submit [--job J] [--history-url U] -- <spark-submit args>
                                                            # spark-submit, settings applied
     remediator model train [--cut TS] [--env production|reproduction]
@@ -566,6 +567,9 @@ def main(argv: list[str] | None = None) -> int:
                     "the Postgres that REMEDIATOR_DB_DSN, or the REMEDIATOR_DB_* "
                     "settings, point at.")
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["spark-args"]:
+        from remediator import spark_submit
+        return spark_submit.args_main(argv[1:])
     if argv[:1] == ["spark-submit"]:
         # spark-submit's own options must reach the wrapper untouched
         from remediator import spark_submit
@@ -573,6 +577,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--job-type", default="spark",
                     help="spark (default) or airflow_task: a task that is not a Spark job")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("spark-args", add_help=False,
+                   help="print the spark-submit options the remediator has for this job and "
+                        "attempt: remediator spark-args [--job J] [--master M]")
     sub.add_parser("spark-submit", add_help=False,
                    help="run spark-submit from an Airflow task with the remediator's "
                         "settings applied: remediator spark-submit [--job J] -- <args>")

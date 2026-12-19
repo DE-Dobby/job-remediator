@@ -88,6 +88,15 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_POLICY_INCLUDE / _EXCLUDE   which tasks it covers besides the DAGs tagged
                               'remediator': comma separated patterns of a dag_id or a
                               dag_id.task_id ('*' is every task); an exclusion wins
+    REMEDIATOR_MANAGED_RETRY  tasks that have no retries left (retries=0, or used up)
+                              whose re-run the remediator makes itself, by clearing them
+                              through the side judge: patterns like _INCLUDE, or the DAG
+                              tag `remediator:retry`. Only a re-run the rules and the
+                              declared outputs allow; nothing by default
+    REMEDIATOR_SPARK_MASTER_UI    a Spark Standalone master's web UI (http://host:8080) to ask
+                              what a spark-submit ran with (default: the job's own master host,
+                              port 8080; `off` turns it off), _SPARK_EVENT_LOG_DIR a readable
+                              event log directory, _SPARK_UI_TIMEOUT_S per request (2)
     REMEDIATOR_POLICY_LOG_WAIT_S   how long a failed task waits for its own failure to
                               appear in its task log before it is left unjudged
     REMEDIATOR_JUDGE_MODE     'sync' (default): a failed task is judged inside its retry
@@ -315,6 +324,9 @@ def _names(value: str | None) -> tuple[str, ...]:
 POLICY = (get("REMEDIATOR_POLICY", "off") or "off").strip().lower()
 POLICY_INCLUDE = _names(get("REMEDIATOR_POLICY_INCLUDE", ""))
 POLICY_EXCLUDE = _names(get("REMEDIATOR_POLICY_EXCLUDE", ""))
+# Tasks with no retries left whose re-run the remediator makes itself, by clearing them (the
+# side judge does it): patterns like POLICY_INCLUDE. Nothing by default.
+MANAGED_RETRY = _names(get("REMEDIATOR_MANAGED_RETRY", ""))
 POLICY_LOG_WAIT_S = float(get("REMEDIATOR_POLICY_LOG_WAIT_S", "5"))
 # Only the exact word 'async' moves judging out of the task, so a typo keeps it inside.
 JUDGE_MODE = "async" if (get("REMEDIATOR_JUDGE_MODE", "sync") or "").strip().lower() == "async" \
