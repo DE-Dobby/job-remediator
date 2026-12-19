@@ -68,13 +68,56 @@ printf 'stage=ingest\nFileNotFoundError: orders.csv\n' |
     --producer export --signal "$signal"
 rm "$signal"
 delivery advise --as-of 2026-01-02T08:30:00Z --json
-rm "$book"
 ```
 
 The first question returns `wait_for_delivery` with two case IDs and confirmation
 dates. The earlier question holds with one distinct confirmed input. Times default
 to now. Supply truthful zoned timestamps for historical events. Replay trusts these
 times and cannot detect backdating.
+
+### Recheck the same missing input
+
+Continue in the same shell with the example book above. In a separate
+scenario at 08:00 the last observation is
+20 minutes old. At 08:05 the operator independently verifies a new snapshot
+from the producer ledger and the matching batch manifest. These are two
+synthetic observations. Keep both files separate during review.
+
+```sh
+stale=$(mktemp)
+current=$(mktemp)
+cat > "$stale" <<'JSON'
+{"job":"orders","producer":"export","env":"lab","target":"daily","schema":"v1",
+ "input_ref":"snapshot03","run":"succeeded","complete":true,
+ "observed_at":"2026-01-03T07:40:00Z","deadline":"2026-01-03T08:10:00Z"}
+JSON
+cat > "$current" <<'JSON'
+{"job":"orders","producer":"export","env":"lab","target":"daily","schema":"v1",
+ "input_ref":"snapshot03","run":"succeeded","complete":true,
+ "observed_at":"2026-01-03T08:04:00Z","deadline":"2026-01-03T08:10:00Z"}
+JSON
+recheck_delivery() {
+  delivery advise --input-ref snapshot03 --producer export --as-of "$1" --signal "$2" --json
+}
+recheck_delivery 2026-01-03T08:00:00Z "$stale"
+recheck_delivery 2026-01-03T08:05:00Z "$current"
+recheck_delivery 2026-01-03T08:10:00Z "$current"
+rm "$stale" "$current" "$book"
+```
+
+Read `reason` and `next_checks` in JSON for the same guidance as plain text.
+The results are `old_signal`, a wait suggestion, then `deadline_passed`.
+In live use omit `--as-of` for the current time. Keep the promised deadline,
+job and business partition fixed. Recheck that the input is still absent
+and the destination still empty. Stop if the input has arrived. Reconcile
+writes if the destination has changed. Rerunning advice never runs the job.
+
+Every invocation is independent. The CLI cannot authenticate the producer,
+detect a changed promise across files or resolve contradictory sources. Have
+the producer owner reconcile the exact attempt and batch before replacing
+disputed evidence. Never select whichever record permits a wait, move the
+deadline or edit a stale timestamp. Without a verified replacement keep the
+hold and check the transfer receipt with the delivery owner at the deadline.
 
 ### Observation contract and limits
 

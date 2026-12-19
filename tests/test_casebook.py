@@ -207,3 +207,47 @@ def test_log_to_history(tmp_path, capsys):
     output = capsys.readouterr()
     assert "recommend: wait_for_delivery" in output.out
     assert "SENSITIVE" not in output.out + output.err
+
+
+@pytest.mark.parametrize("kind, source", [
+    (None, "schedule"), ("stale", "run ledger"), ("wrong_job", "schedule"),
+    ("wrong_date", "batch date"), ("conflicting", "producer owner"),
+    ("expired", "transfer receipt"), ("future", "producer clock"), ("failed", "upstream owner"),
+])
+def test_hold_instructions(tmp_path, kind, source):
+    extra = observation(QUERY, NOW, kind) if kind else {}
+    result = ask(tmp_path, pair(1) + pair(2), **extra)
+    assert result["action"] is None
+    instruction, = result["next_checks"]
+    assert source in instruction and instruction in casebook.format_text(result)
+
+
+def test_local_recheck(tmp_path, capsys):
+    book = tmp_path / "book"
+    original = "\n".join(map(json.dumps, pair(1) + pair(2)))
+    book.write_text(original)
+    args = [arg for k, v in QUERY.items() for arg in ("--" + k.replace("_", "-"), str(v))]
+    first = observation(QUERY, NOW, "stale")
+    later = NOW + datetime.timedelta(minutes=5)
+
+    def check(at, snapshot, expected):
+        path = tmp_path / "snapshot"
+        path.write_text(json.dumps(snapshot))
+        assert casebook.main(["advise", "--file", str(book), *args, "--json",
+                              "--input-ref", first["input_ref"], "--producer", first["producer"],
+                              "--as-of", at.isoformat(), "--signal", str(path)]) == 0
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["reason"] == expected
+        assert answer["action"] == (None if expected else "wait_for_delivery")
+        assert bool(answer["next_checks"]) == bool(expected)
+        assert book.read_text() == original
+
+    check(NOW, first["signal"], "old_signal")
+    check(later, first["signal"], "old_signal")
+    fresh = dict(first["signal"], observed_at=later.isoformat())
+    check(NOW, fresh, "future_signal")
+    check(later, dict(fresh, input_ref="wrong"), "different_signal")
+    check(later, dict(fresh, run="failed"), "signal_conflict")
+    check(later, dict(fresh, run="failed", complete=False), "check_upstream")
+    check(later, fresh, None)
+    check(NOW + datetime.timedelta(minutes=10), fresh, "deadline_passed")

@@ -52,15 +52,24 @@ DEFAULTS = {"min_support": 2, "max_age_days": 90.0, "scale": 3.0}
 REASONS = ("no_case", "other_job", "unconfirmed", "later_success_only", "stale",
            "context_changed", "incomplete", "scale_changed")
 HOLD_TEXT = {
-    "verify_writes": "reconcile committed keys, counts and values before considering another write",
-    "missing_signal": "supply --input-ref, --producer and --signal to check upstream delivery",
-    "invalid_signal": "verify signal fields, zoned times and completion status",
-    "different_signal": "check the producer, job, environment, target, schema and input reference",
-    "old_signal": "refresh the upstream observation (maximum age 15 minutes)",
-    "future_signal": "observation is later than the question",
-    "check_upstream": "check upstream run and export manifest before considering delivery delay",
-    "signal_conflict": "run state and completion marker disagree or are inconclusive",
-    "deadline_passed": "delivery deadline reached, check upstream and transfer status",
+    "verify_writes": "check the destination transaction log and reconcile committed batch keys, "
+                     "counts and values against the manifest before considering another write",
+    "missing_signal": "supply --input-ref and --producer from the schedule and --signal from the "
+                      "producer run ledger and export manifest for that batch",
+    "invalid_signal": "check the producer run ledger and export manifest for a single complete "
+                      "snapshot with zoned times and a boolean completion marker",
+    "different_signal": "compare the schedule with the producer manifest for the job, producer, "
+                        "environment, target, schema and batch date. Discard mismatched evidence",
+    "old_signal": "refresh both the producer run ledger and batch export marker together "
+                  "(maximum age 15 minutes). Do not relabel an old observation",
+    "future_signal": "check the producer clock and time zone against the incident timeline. "
+                     "Obtain a snapshot observed no later than the question",
+    "check_upstream": "inspect the failed producer run and batch export manifest with the upstream "
+                      "owner. A missing marker does not prove the export was never created",
+    "signal_conflict": "ask the producer owner to reconcile the run ledger and export marker "
+                       "for the same batch and attempt. Keep holding while they disagree",
+    "deadline_passed": "check the transfer receipt and destination path with the delivery owner. "
+                       "Keep the original deadline and escalate the missed delivery",
     "action_mismatch": "history does not support waiting for a completed export",
     "ineffective": "the confirmed actions did not resolve the failure",
     "missing_context": "supply all context fields and input size",
@@ -355,6 +364,7 @@ def advise(cases: list[dict], job: str, error_code: str, as_of: datetime.datetim
             "as_of": as_of.isoformat(), "verdict": verdict, "action": action, "reason": reason,
             "missing": [k for k, v in q.items() if v is None],
             "delivery_check": check if delivery else None,
+            "next_checks": [HOLD_TEXT[key] for key in dict.fromkeys((reason, check)) if key],
             "support": {a: {"resolved_inputs": len(t["resolved"]),
                             "unresolved_inputs": len(t["unresolved"])}
                         for a, t in sorted(by_action.items())},
