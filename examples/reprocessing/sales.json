@@ -1,0 +1,34 @@
+{
+  "timezone": "Asia/Seoul",
+  "day_start": "04:00",
+  "available_from": "2023-12-01",
+  "as_of": "2024-03-31",
+  "jobs": {
+    "orders": {
+      "grain": "day",
+      "depends_on": {}
+    },
+    "daily_sales": {
+      "grain": "day",
+      "depends_on": {
+        "orders": "same"
+      }
+    },
+    "monthly_sales": {
+      "grain": "month",
+      "depends_on": {
+        "daily_sales": "month"
+      }
+    },
+    "users": {
+      "grain": "day",
+      "depends_on": {}
+    },
+    "user_stats": {
+      "grain": "day",
+      "depends_on": {
+        "users": "same"
+      }
+    }
+  }
+}
