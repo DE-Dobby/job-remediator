@@ -475,7 +475,7 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         url = history_url or config.get("REMEDIATOR_HISTORY_URL")
         history = None
         if url:
-            history = _history(name, app.group(1) if app else None, tail, url, emit, bool(proof))
+            history = _history(name, app.group(1) if app else None, tail, url, emit, guarded or bool(proof))
         if proof:
             ids = set(APP_ID.findall(tail))
             try:

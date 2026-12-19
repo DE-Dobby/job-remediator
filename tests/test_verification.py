@@ -459,7 +459,8 @@ def test_receipt_rejects_duplicate_fields_and_links(tmp_path, monkeypatch):
 
 
 @needs_db
-@pytest.mark.parametrize("fault", ["lost", "ack", "late", "changed", "paused", "unknown"])
+@pytest.mark.parametrize("fault", ["lost", "ack", "late", "changed", "paused", "unknown",
+                                   "changed_log", "changed_before_retry"])
 def test_atomic_adapter(db, job, airflow, tmp_path, monkeypatch, fault):
     import psycopg2
 
@@ -515,7 +516,14 @@ pathlib.Path(os.environ["JR_RESULT_FILE"]).write_text(sys.argv[1])
     _run, result = submit(ROWS)
     assert result.ok == (fault == "ack")
     proof = db["q"]("SELECT verification FROM attempt")[0][0]
-    if fault == "unknown":
+    def change_history():
+        path = tmp_path / tasklog.unit_name(_run)
+        assert "no_write_query" in path.read_text()
+        path.write_text(path.read_text().replace("no_write_query", "write_stage_not_started"))
+
+    if fault == "changed_log":
+        change_history()
+    if fault in ("unknown", "changed_log"):
         assert not core.judge(_run).retry
         return
     if fault == "ack":
@@ -528,8 +536,10 @@ pathlib.Path(os.environ["JR_RESULT_FILE"]).write_text(sys.argv[1])
     assert out.action == sdk.RetryAction.RETRY, out.reason
     ti.try_number = airflow.try_number = 2
     airflow.state = "running"
-    if fault in ("late", "paused"):
-        if fault == "late":
+    if fault in ("late", "paused", "changed_before_retry"):
+        if fault == "changed_before_retry":
+            change_history()
+        elif fault == "late":
             original(proof, ROWS)
         else:
             from remediator import governor
@@ -616,7 +626,8 @@ def test_atomic_race_and_restart(db):
 def test_missing_unique_constraint_blocks_batch(db):
     from remediator import atomic_batch as batch
 
-    db["q"]("ALTER TABLE jr_atomic_batch DROP CONSTRAINT jr_atomic_batch_pkey; SELECT 1")
+    db["q"]("ALTER TABLE jr_atomic_batch DROP CONSTRAINT jr_atomic_batch_pkey; "
+            "ALTER TABLE jr_atomic_batch ADD CONSTRAINT redundant UNIQUE(request_id); SELECT 1")
     assert (
         batch.read({"request": "abc", "contract": {"business_key": "key"}})
         == "batch constraints unavailable"
@@ -626,7 +637,8 @@ def test_missing_unique_constraint_blocks_batch(db):
 @needs_db
 @pytest.mark.skipif(os.getenv("JR_LONG_TESTS") != "1", reason="opt-in wall clock experiment")
 @pytest.mark.parametrize(
-    "seconds,event", [(15, "late"), (25, "receipt"), (45, "absent"), (45, "wrong"), (45, "late")]
+    "seconds,event", [(15, "late"), (25, "receipt"), (45, "absent"), (45, "wrong"), (45, "late"),
+                      (45, "receipt"), (45, "capped")]
 )
 def test_live_window(db, job, tmp_path, monkeypatch, seconds, event):
     import threading
@@ -634,7 +646,10 @@ def test_live_window(db, job, tmp_path, monkeypatch, seconds, event):
 
     import pyarrow as pa
 
-    monkeypatch.setenv("REMEDIATOR_ACTIVE_VERIFY_S", "25")
+    monkeypatch.delenv("REMEDIATOR_ACTIVE_VERIFY_S", raising=False)
+    if event == "capped":
+        monkeypatch.setenv("REMEDIATOR_ACTIVE_VERIFY_S", "25")
+    delay = 30 if seconds == 45 else 20
     submit, spec, table = job
     spec["seconds"] = seconds
     readers = []
@@ -644,7 +659,7 @@ def test_live_window(db, job, tmp_path, monkeypatch, seconds, event):
         if kwargs.get("wait") and not readers:
 
             def deliver():
-                if event == "late":
+                if event in ("late", "capped"):
                     table.append(
                         pa.Table.from_pylist(ROWS),
                         snapshot_properties={
@@ -667,7 +682,7 @@ def test_live_window(db, job, tmp_path, monkeypatch, seconds, event):
                     )
                     pending.rename(path)
 
-            timer = threading.Timer(20, deliver)
+            timer = threading.Timer(delay, deliver)
             readers.append(timer)
             timer.start()
         return original(self, proof, **kwargs)
@@ -692,12 +707,13 @@ def test_live_window(db, job, tmp_path, monkeypatch, seconds, event):
         round(decided, 2),
         comparison["observed"],
     )
-    assert proof["active_seconds"] <= min(25, seconds)
+    assert db["q"]("SELECT verification FROM attempt") == [(proof,)]
+    assert proof["active_seconds"] <= (25 if event == "capped" else seconds)
     assert res.ok == (event == "late" and seconds > 20)
     if decision:
         assert decision.retry == (event == "receipt")
-    assert len(table.refresh().metadata.snapshots) == int(event == "late")
-    assert comparison["observed"] == {"late": "complete", "receipt": "rejection observed"}.get(
+    assert len(table.refresh().metadata.snapshots) == int(event in ("late", "capped"))
+    assert comparison["observed"] == {"late": "complete", "capped": "complete", "receipt": "rejection observed"}.get(
         event, "pristine"
     )
 
@@ -792,3 +808,46 @@ def test_default_baseline_failure_prevents_submit(db, job, monkeypatch):
     assert db["q"]("SELECT state,verification->>'result' FROM attempt") == [
         ("FAILED", "append baseline unavailable")
     ]
+
+
+@needs_db
+def test_default_wrong_history_cannot_prove_prewrite(job, db, monkeypatch):
+    from remediator.jobtypes.spark import collector
+
+    monkeypatch.setattr(config, "WRITE_EVIDENCE", "on")
+    monkeypatch.setenv("REMEDIATOR_HISTORY_URL", "mock")
+    monkeypatch.setattr(collector, "history", lambda path: (
+        {"id": "another", "attempts": [{"completed": True}]}
+        if path == "applications/local-1234567890123" else []
+    ))
+    run, res = job[0]([], 1, ordinary=True)
+    assert not res.ok and not core.judge(run).retry
+    assert db["q"]("SELECT verification->>'prewrite' FROM attempt") == [(None,)]
+
+
+@needs_db
+def test_default_wrong_request_is_not_success(job, db, tmp_path):
+    driver = tmp_path / "driver.py"
+    driver.write_text(driver.read_text().replace('os.environ.get("JR_REQUEST","plain")', '"other"'))
+    run, result = job[0](ROWS, ordinary=True)
+    assert not result.ok and not core.judge(run).retry
+    assert db["q"]("SELECT verification->>'result' FROM attempt") == [("writer unverified",)]
+
+
+@needs_db
+def test_atomic_rejects_other_input_and_reused_request(db):
+    import psycopg2
+    from remediator import atomic_batch as batch
+
+    def publish(key, request, rows):
+        proof = {"request": request, "contract": {
+            "business_key": key, "version": "one", "expected": v.digest(rows)}}
+        return batch.publish(proof, rows)
+
+    assert publish("first", "original", ROWS) == "complete"
+    with pytest.raises(ValueError):
+        publish("first", "different", ROWS[:1])
+    with pytest.raises(psycopg2.errors.UniqueViolation):
+        publish("other", "original", ROWS)
+    assert db["q"]("SELECT business_key,records FROM jr_atomic_batch") == [("first", ROWS)]
+    assert publish("other", "new", ROWS) == "complete"

@@ -222,7 +222,7 @@ MAX_READS = 30
 
 
 def active_budget(seconds):
-    cap = int(os.getenv("REMEDIATOR_ACTIVE_VERIFY_S", "25"))
+    cap = int(os.getenv("REMEDIATOR_ACTIVE_VERIFY_S", str(seconds)))
     if not 2 <= cap <= 120:
         raise ValueError("invalid active verification limit")
     return min(seconds, cap)

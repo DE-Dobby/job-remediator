@@ -71,7 +71,8 @@ def evidence(run, row, outputs):
                 or len((ev.get("task") or {}).get("submits") or []) != 1):
             return False, "output verification held: " + proof["result"]
         if atomic_batch.is_atomic(proof):
-            if (observed or previous.get("state") == "started" or writes.get("state") == "started"
+            if (observed or previous.get("state") == "started"
+                    or not atomic_batch.history_matches(proof, writes)
                     or not atomic_batch.retryable(proof)):
                 return False, "batch committed, conflicting or unavailable"
             return True, "atomic batch still pending"

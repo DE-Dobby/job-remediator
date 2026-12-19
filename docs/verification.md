@@ -177,11 +177,12 @@ for the scan and all other work. Do not change a contract between attempts.
   HTTP calls have separate timeouts. An incomplete history cannot certify
   that a write never started.
 
-The post-driver active limit is the smaller of `seconds` and
-`REMEDIATOR_ACTIVE_VERIFY_S` (integer 2–120, default 25). Raise the latter
-to 45 to retain active recovery throughout a 45-second contract. The default
-preserves a 20-second delay with a 25- or 45-second contract when scan time
-fits. A shorter cap trades late automatic completion for earlier release.
+By default the post-driver reader uses the full contract budget, including
+45-second contracts. To release the worker earlier, explicitly set
+`REMEDIATOR_ACTIVE_VERIFY_S` (integer 2–120). The smaller of this cap and
+`seconds` applies. A cap of 25 on a 45-second contract can miss a commit
+or rejection receipt arriving at 30 seconds. Leave the cap unset when
+late evidence must count within the original budget.
 No background process is left waiting. The attempt stores `active_seconds`
 and `review_until` (Unix seconds from the full contract). The latter is an
 observation horizon, not retry authority. Use an independent monitor to run
@@ -311,7 +312,8 @@ contract field `seconds` does not bound PostgreSQL or Spark.
 A lost acknowledgment can be confirmed by reading the committed row. Only an
 uncertain final database call with no visible result and direct completed
 History Server evidence of no Spark write can propose a retry
-through ordinary judgment, caps, governor and dispatch. Uniqueness remains
+through ordinary judgment, caps, governor and dispatch. The task log must
+match the directly collected no-write code at judgment and before dispatch. Uniqueness remains
 effective against a delayed original transaction even after the last recheck.
 A row appearing before dispatch stops the retry. Reconcile separately.
 The sink is not an exactly-once guarantee for general JDBC, Iceberg or any

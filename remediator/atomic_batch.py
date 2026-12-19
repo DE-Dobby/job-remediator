@@ -31,7 +31,7 @@ def inspect(cur, proof):
 
     spec = proof["contract"]
     cur.execute("SET LOCAL statement_timeout = '5s'")
-    cur.execute("""SELECT count(*) FROM pg_constraint c JOIN pg_attribute a
+    cur.execute("""SELECT count(DISTINCT c.contype) FROM pg_constraint c JOIN pg_attribute a
                    ON a.attrelid=c.conrelid AND c.conkey=ARRAY[a.attnum]
                    WHERE c.conrelid='jr_atomic_batch'::regclass AND NOT c.condeferrable
                      AND ((c.contype='p' AND a.attname='business_key')
@@ -106,6 +106,11 @@ def finish(proof, path):
         # Only this narrow final operation can have an uncertain commit.
         proof["uncertain_batch"] = True
     return read(proof)
+
+
+def history_matches(proof, writes):
+    """Require the task record to agree with direct History Server evidence."""
+    return (writes.get("state") == "none" and writes.get("code") == proof.get("prewrite"))
 
 
 def retryable(proof):

@@ -885,7 +885,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 hold = "output verification held: " + proof["result"]
             elif atomic_batch.is_atomic(proof):
                 if (not stepdown and not (ev.get("history") or {}).get("sql_writes")
-                        and (ev.get("writes") or {}).get("state") != "started"
+                        and atomic_batch.history_matches(proof, ev.get("writes") or {})
                         and atomic_batch.retryable(proof)):
                     certified = True
                     sug = {"action": rules.RETRY}
