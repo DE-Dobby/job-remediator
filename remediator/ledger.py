@@ -1474,3 +1474,47 @@ def govern_snapshot(conn, workflow_id: str, error_code: str | None, env: str,
         failing = cur.fetchone()["n"]
     conn.commit()
     return {"pauses": pauses, "reruns": reruns, "adjusts": adjusts, "failing_jobs": failing}
+
+
+# ---------------------------------------------------------------- re-run claims
+
+def claim_rerun(conn, decision_id: int, ids: Ids, run, via: str, by: str) -> dict:
+    """Claim the one re-run of a failed attempt (rerun_guard.py).
+
+    Returns:
+        {'claimed': True, 'claim_id'} for the first caller, and again for the same decision
+        when its claim is in state 'retry' (the scheduler could not be reached before
+        anything happened); otherwise {'claimed': False, 'existing': the claim row}.
+    """
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            INSERT INTO rerun_claim (decision_id, job_run_id, try_number, generation, via,
+                                     claimed_by)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT DO NOTHING RETURNING claim_id""",
+                    (decision_id, ids.job_run_id, run.attempt, run.generation, via, by))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute("""UPDATE rerun_claim SET state = 'claimed', claimed_by = %s,
+                                  claimed_at = now(), via = %s, finished_at = NULL
+                           WHERE decision_id = %s AND state = 'retry' RETURNING claim_id""",
+                        (by, via, decision_id))
+            row = cur.fetchone()
+        if row is None:
+            cur.execute("""SELECT * FROM rerun_claim WHERE decision_id = %s
+                              OR (job_run_id = %s AND try_number = %s AND generation = %s)
+                           ORDER BY claim_id LIMIT 1""",
+                        (decision_id, ids.job_run_id, run.attempt, run.generation))
+            existing = dict(cur.fetchone())
+            conn.commit()
+            return {"claimed": False, "existing": existing}
+    conn.commit()
+    return {"claimed": True, "claim_id": row["claim_id"]}
+
+
+def finish_claim(conn, claim_id: int, state: str, detail: str = "") -> None:
+    """Record how a claimed re-run ended: 'done', 'refused' or 'retry'."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE rerun_claim SET state = %s, detail = %s, finished_at = now()
+                       WHERE claim_id = %s""", (state, detail[:500], claim_id))
+    conn.commit()

@@ -7,6 +7,8 @@ Only these requests are made, all of them GET:
     /api/v2/dags/{dag}/dagRuns/{run}/taskInstances/{task}/logs/{try}    one attempt's log
     /api/v2/dags/{dag}/dagRuns/~/taskInstances?state=failed&...         failed task instances
     /api/v2/dags/{dag}/dagRuns/{run}/taskInstances/{task}/tries         their attempts
+    /api/v2/dags/{dag}/dagRuns/{run}/taskInstances/{task}[/{map}]       one task instance:
+                                         its state and try number, before a re-run
 
 and one POST, by the side judge only (sidejudge.py), to re-run a task it decided to
 re-run; that needs an account that may edit the DAG:
@@ -158,6 +160,15 @@ def post(path: str, body: dict) -> dict:
         detail = exc.read()[:300].decode(errors="replace") if exc.fp else ""
         raise AirflowApiError(f"Airflow API answered HTTP {exc.code} on {path}"
                               + (f": {detail}" if detail else "")) from None
+
+
+def task_instance(dag_id: str, run_id: str, task_id: str, map_index: int = -1) -> dict | None:
+    """Return one task instance as Airflow reports it (state, try_number), or None when it
+    does not exist. Used to check that the attempt a re-run was decided for is still the
+    one that failed (rerun_guard.moved)."""
+    mapped = f"/{int(map_index)}" if map_index is not None and map_index >= 0 else ""
+    return get(f"/api/v2/dags/{_q(dag_id)}/dagRuns/{_q(run_id)}/taskInstances/{_q(task_id)}"
+               f"{mapped}")
 
 
 def clear_task(dag_id: str, run_id: str, task_id: str, map_index: int = -1) -> list[dict]:

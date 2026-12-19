@@ -11,7 +11,10 @@ process picks the queued failures up and, for each:
     2. stops what is left of the attempt (core.stop_unit)
     3. re-runs the task if the decision is a re-run: asks the scheduler to clear the
        failed task instance, after the decision's delay for retry_after. The next try
-       reads the override as any try does. An escalation is left failed.
+       reads the override as any try does. An escalation is left failed. Right before,
+       a pause is looked for, the task instance must still be failed and on the try the
+       decision was made for, and the re-run is claimed in the ledger: one re-run per
+       failed attempt, whoever else tries (rerun_guard.py, docs/rerun-guarantee.md).
 
     enqueue(run, signal)           from the retry policy: queue one failed attempt
     run_once(apply, limit)         judge what is due, return what was done
@@ -36,7 +39,7 @@ import datetime
 import json
 import time
 
-from remediator import config, core, governor, ledger
+from remediator import config, core, governor, ledger, rerun_guard
 
 PENDING, JUDGED, DONE = "pending", "judged", "done"
 _COLUMNS = ("queue_id", "scheduler", "workflow_id", "task_id", "job", "job_type", "run_key",
@@ -122,6 +125,48 @@ def _paused(run: core.RunIdentity) -> str | None:
         conn.close()
 
 
+def _begin(run: core.RunIdentity, decision_id: int | None) -> tuple[int | None, str | None]:
+    """Everything that must hold right before a re-run is asked for.
+
+    Returns:
+        (claim_id, None) to go ahead (claim_id is None for a scheduler that is not asked),
+        or (None, why) when the re-run must not be made. Raises when the scheduler or the
+        ledger cannot be asked: the row is tried again later, nothing was re-run.
+    """
+    held = _paused(run)
+    if held:                                         # paused since the decision was made
+        return None, held
+    if not run.scheduler.startswith("airflow"):
+        return None, None                            # rerun() says it cannot ask
+    if decision_id is None:
+        return None, "the decision of this attempt is not known"
+    from remediator.jobtypes import airflow_api
+    why = rerun_guard.moved(airflow_api.task_instance(
+        run.workflow_id, run.run_key, run.task_id, run.map_index), run.attempt)
+    if why:
+        return None, why
+    return rerun_guard.claim(run, decision_id, rerun_guard.SIDE_JUDGE)
+
+
+def _end(claim_id: int | None, state: str, detail: str = "") -> None:
+    rerun_guard.finish(claim_id, state, detail)
+
+
+def _make(run: core.RunIdentity, decision_id: int | None, rerun, log) -> str:
+    """Re-run the task once: check, claim, ask the scheduler, write down what happened."""
+    claim_id, why = _begin(run, decision_id)
+    if why:
+        log(f"{run.workflow_id}.{run.task_id} try {run.attempt}: not re-run: {why}")
+        return f"not re-run: {why}"
+    try:
+        said = rerun(run)
+    except Exception as exc:                         # noqa: BLE001
+        _end(claim_id, "retry", f"{type(exc).__name__}: {exc}")
+        raise
+    _end(claim_id, "done" if said.startswith("re-run") else "refused", said)
+    return said
+
+
 def backoff_s(tries: int) -> int:
     """Seconds before a row whose work raised is tried again: 30s, doubling, at most 1h."""
     return min(30 * 2 ** max(tries - 1, 0), 3600)
@@ -161,10 +206,8 @@ def work(row: dict, apply: bool = True, log=print, rerun=rerun) -> dict:
             if d.delay_s:
                 log(f"queue {row['queue_id']}: re-run in {d.delay_s}s")
                 return upd
-        held = _paused(run)
-        if held:                                     # paused since the decision was made
-            return {**upd, "state": DONE, "applied": f"not re-run: {held}"}
-        return {**upd, "state": DONE, "applied": rerun(run)}
+        return {**upd, "state": DONE,
+                "applied": _make(run, upd.get("decision_id", row.get("decision_id")), rerun, log)}
     except Exception as exc:                         # noqa: BLE001
         tries = row["tries"] + 1
         why = f"{type(exc).__name__}: {exc}"[:1000]

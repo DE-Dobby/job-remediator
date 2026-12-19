@@ -128,8 +128,8 @@ Each level gets an internal key and keeps the external ids it was built from:
 - *Scheduler instance* names one deployment (`airflow:prod-a`). A job run by hand has the
   instance `manual` and its name as task id.
 - *Generation* separates a run that was cleared and started again, if the scheduler
-  restarts its try numbers. Whether Airflow 3 does is **to be verified**; if it keeps
-  counting, generation stays 0.
+  restarts its try numbers. Airflow 3 does not (verified on the cluster): generation stays
+  0, and a re-run is guarded by the try number instead ([rerun-guarantee.md](rerun-guarantee.md)).
 - The *data interval* is stored on the Run. It defines "the same input" (6.2) and is the
   key for finding the matching upstream run (Q2).
 - The unit of a Spark attempt is a SparkApplication. Its name is unique only inside one

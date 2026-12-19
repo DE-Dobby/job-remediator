@@ -15,6 +15,22 @@ from airflow.sdk.exceptions import AirflowTaskTimeout  # noqa: E402
 from remediator import core  # noqa: E402
 from remediator.errors import SourceUnavailable  # noqa: E402
 from remediator.adapters import airflow as adapter  # noqa: E402
+from remediator.adapters import airflow_policy as policy  # noqa: E402
+
+REAL_CLAIM_RETRY = adapter.claim_retry
+
+
+@pytest.fixture(autouse=True)
+def one_rerun_claim(monkeypatch):
+    """The decisions here are not stored in a ledger: the claim (rerun_guard.py, tested in
+    test_rerun_guard.py) always succeeds, and the calls are kept in `claims`."""
+    claims = []
+    def claim(run, d):
+        claims.append((run.attempt, d.action))
+        return None
+    monkeypatch.setattr(adapter, "claim_retry", claim)
+    monkeypatch.setattr(policy, "claim_retry", claim, raising=False)
+    return claims
 
 
 def test_run_identity_from_a_task_context():
@@ -244,3 +260,42 @@ def test_the_operator_submits_each_attempt_with_its_labels(monkeypatch):
                                                                             map_index=-1)},
                                      workflow_id=op.dag_id, task_id="run")
     assert JOB_TYPE.labels(run) == labels
+
+
+# ---------------------------------------------------------------- one re-run per attempt
+
+def test_a_re_run_that_was_already_claimed_is_not_made_again(monkeypatch):
+    """The retry policy claims the re-run before it answers `retry`. A second evaluation of
+    the same failure (a restart, the side judge) finds it claimed and fails the task."""
+    from remediator import rerun_guard
+    decision = core.Decision(True, "retrying as-is", action="retry", decision_id=5)
+    monkeypatch.setattr(adapter, "claim_retry", REAL_CLAIM_RETRY)
+    monkeypatch.setattr(core, "judge", lambda run, log, signal: decision)
+    monkeypatch.setattr(core, "stop_unit", lambda run, log: False)
+    answers = iter([(11, None), (None, "re-run already claimed (claimed) by airflow_retry")])
+    monkeypatch.setattr(rerun_guard, "claim", lambda run, decision_id, via: next(answers))
+    p = adapter.Remediate("skew_agg", workflow_id="spark_skew_agg", task_id="run")
+    first = p.evaluate(RuntimeError("x"), 1, 3, {"run_id": "r1"})
+    second = p.evaluate(RuntimeError("x"), 1, 3, {"run_id": "r1"})
+    assert first.action == RetryAction.RETRY
+    assert second.action == RetryAction.FAIL and "already claimed" in second.reason
+
+
+def test_a_ledger_that_cannot_record_the_claim_holds_the_attempt(monkeypatch):
+    from remediator import rerun_guard
+    decision = core.Decision(True, "retrying as-is", action="retry", decision_id=5)
+    monkeypatch.setattr(adapter, "claim_retry", REAL_CLAIM_RETRY)
+    monkeypatch.setattr(core, "judge", lambda run, log, signal: decision)
+    monkeypatch.setattr(core, "stop_unit", lambda run, log: False)
+
+    def down(run, decision_id, via):
+        raise RuntimeError("ledger down")
+    monkeypatch.setattr(rerun_guard, "claim", down)
+    out = adapter.Remediate("skew_agg", workflow_id="spark_skew_agg", task_id="run").evaluate(
+        RuntimeError("x"), 1, 3, {"run_id": "r1"})
+    assert out.action == RetryAction.FAIL and "could not be claimed" in out.reason
+
+
+def test_a_decision_that_is_not_stored_cannot_be_claimed():
+    d = core.Decision(True, "retrying as-is", action="retry")
+    assert "not stored" in REAL_CLAIM_RETRY(core.RunIdentity("j", "r1", 1), d)

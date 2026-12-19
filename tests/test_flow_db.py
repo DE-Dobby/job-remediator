@@ -65,7 +65,7 @@ def db(monkeypatch, evidence):
         admin.commit()
         return rows
 
-    yield {"play": play, "q": q, "log": log, "conn": admin, "opened": opened}
+    yield {"play": play, "q": q, "log": log, "conn": admin, "opened": opened, "schema": schema}
     admin.rollback()
     with admin.cursor() as cur:
         cur.execute(f"DROP SCHEMA {schema} CASCADE")

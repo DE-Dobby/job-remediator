@@ -40,7 +40,7 @@ import time
 from airflow.sdk import RetryDecision, RetryPolicy
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
-from remediator import config, core, sidejudge
+from remediator import config, core, rerun_guard, sidejudge
 from remediator.errors import SourceUnavailable
 
 log = logging.getLogger(__name__)
@@ -129,6 +129,20 @@ def failure_logged(run: core.RunIdentity) -> bool:
         time.sleep(POLL_S)
 
 
+def claim_retry(run: core.RunIdentity, d: core.Decision) -> str | None:
+    """Claim the re-run Airflow is about to make for a failed attempt (rerun_guard.py).
+
+    Returns:
+        None when this is the one re-run of that attempt, or why it is not: another worker,
+        the side judge, or an earlier evaluation of the same failure already claimed it.
+        A ledger that cannot be written raises, and the caller holds the attempt.
+    """
+    if d.decision_id is None:
+        return "the decision is not stored, so the re-run cannot be claimed"
+    _, why = rerun_guard.claim(run, d.decision_id, rerun_guard.AIRFLOW_RETRY)
+    return why
+
+
 def signal_of(exception) -> str | None:
     """Return the reason the core is told when Airflow, not the job, ended the attempt:
     'timeout' for a task that ran past its execution_timeout, None for a failure."""
@@ -213,6 +227,14 @@ class Remediate(RetryPolicy):
             return RetryDecision.fail(reason=d.reason)
         if still_running:
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {still_running}")
+        try:
+            refused = claim_retry(run, d)
+        except Exception as exc:                # noqa: BLE001
+            log.exception("could not claim the re-run of try %s", run.attempt)
+            return RetryDecision.fail(reason=f"not re-run ({d.reason}): the re-run could not "
+                                             f"be claimed in the ledger ({type(exc).__name__})")
+        if refused:
+            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {refused}")
         delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
         return RetryDecision.retry(delay=delay, reason=d.reason)
 

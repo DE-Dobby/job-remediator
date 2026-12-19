@@ -22,6 +22,19 @@ from remediator.adapters import airflow as adapter  # noqa: E402
 from remediator.adapters import airflow_policy as policy  # noqa: E402
 from remediator.jobtypes import airflow_task  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def one_rerun_claim(monkeypatch):
+    """The decisions here are not stored in a ledger: the claim (rerun_guard.py, tested in
+    test_rerun_guard.py) always succeeds, and the calls are kept in `claims`."""
+    claims = []
+    def claim(run, d):
+        claims.append((run.attempt, d.action))
+        return None
+    monkeypatch.setattr(adapter, "claim_retry", claim)
+    monkeypatch.setattr(policy, "claim_retry", claim, raising=False)
+    return claims
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOGS = ROOT / "tests" / "fixtures" / "task_logs" / "plain"
 RUN_ID = "scheduled__2026-01-01T00:00:00+00:00"

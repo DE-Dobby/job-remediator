@@ -143,7 +143,9 @@ The rest is here.
 - Outcomes: `cancelled` is never set (a cleared run is not detected), no job has an
   output check, and the 6h observation window is a placeholder. Airflow try numbers
   keep counting after a clear (`generation` stays 0): seen on the cluster, where the
-  side judge's clear started try 2.
+  side judge's clear started try 2. That is not a hole for re-runs any more: a re-run is
+  made only if the task instance is still failed on the try the decision was made for, and
+  is claimed once in the ledger ([rerun-guarantee.md](rerun-guarantee.md)).
 
 ## The graph
 

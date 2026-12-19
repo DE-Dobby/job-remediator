@@ -44,8 +44,12 @@ def side(monkeypatch):
 
     monkeypatch.setattr(core, "judge", judge)
     monkeypatch.setattr(core, "stop_unit", stop_unit)
-    state["paused"] = None
-    monkeypatch.setattr(sidejudge, "_paused", lambda run: state["paused"])
+    state["paused"], state["ended"] = None, []
+    monkeypatch.setattr(sidejudge, "_begin",
+                        lambda run, decision_id: (7, None) if not state["paused"]
+                        else (None, state["paused"]))
+    monkeypatch.setattr(sidejudge, "_end", lambda claim, st, detail="": state["ended"].append(
+        (claim, st)))
     return {"seen": seen, "state": state,
             "work": lambda row=ROW, apply=True: sidejudge.work(dict(row), apply, lambda m: None,
                                                                rerun)}
@@ -66,6 +70,16 @@ def test_a_pause_set_after_the_decision_stops_the_re_run(side):
     upd = side["work"]()
     assert upd["state"] == "done" and upd["applied"] == "not re-run: paused (global): incident"
     assert side["seen"]["rerun"] == []
+    assert side["state"]["ended"] == []                # nothing was claimed
+
+
+def test_a_claimed_re_run_is_written_down_as_done_or_to_be_retried(side):
+    side["work"]()
+    assert side["state"]["ended"] == [(7, "done")]
+    side["state"]["ended"].clear()
+    side["state"]["rerun"] = airflow_api.AirflowApiError("HTTP 503")
+    upd = side["work"]()
+    assert upd["state"] == "judged" and side["state"]["ended"] == [(7, "retry")]
 
 
 def test_an_escalation_is_left_failed(side):
@@ -225,6 +239,8 @@ def test_queued_judged_and_re_run_against_the_ledger(db, evidence, monkeypatch):
     qid = sidejudge.enqueue(run, None)
     assert sidejudge.enqueue(run, None) == qid                # queued once
     reruns = []
+    monkeypatch.setattr(airflow_api, "task_instance",
+                        lambda *a: {"state": "failed", "try_number": 1})
     done = sidejudge.run_once(log=lambda m: None, rerun=lambda r: reruns.append(r) or "re-run")
     assert [(d["queue_id"], d["state"], d["action"], d["applied"]) for d in done] == [
         (qid, "done", "adjust", "re-run")]
@@ -236,3 +252,5 @@ def test_queued_judged_and_re_run_against_the_ledger(db, evidence, monkeypatch):
     assert core.overrides_for(nxt, log=lambda m: None) == {PARTITIONS: "200"}
     [(state, decision_id)] = db["q"]("SELECT state, decision_id FROM judge_queue")
     assert state == "done" and decision_id
+    assert db["q"]("SELECT decision_id, try_number, via, state FROM rerun_claim") == [
+        (decision_id, 1, "side_judge", "done")]

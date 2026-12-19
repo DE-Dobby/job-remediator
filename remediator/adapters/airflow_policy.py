@@ -50,7 +50,7 @@ import re
 from airflow.sdk import RetryDecision, RetryPolicy
 
 from remediator import config, core, jobtypes
-from remediator.adapters.airflow import (failure_logged, run_identity, signal_of,
+from remediator.adapters.airflow import (claim_retry, failure_logged, run_identity, signal_of,
                                          use_airflow_log_dir)
 
 log = logging.getLogger(__name__)
@@ -197,5 +197,8 @@ class RemediateTask(RetryPolicy):
                      d.incident_id)
         if not d.retry:
             return RetryDecision.fail(reason=d.reason)
+        refused = claim_retry(run, d)         # one re-run per failed attempt, whoever asks
+        if refused:
+            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {refused}")
         delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
         return RetryDecision.retry(delay=delay, reason=d.reason)
