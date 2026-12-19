@@ -197,7 +197,8 @@ others rule changes; the ones after the first four are in
    `container_sigkill`, so the overhead lever applies. Covered by unit tests; a live probe
    on the L1 case showed the evidence it reads (34 killed pods and a stage with 33 failed
    task attempts) and that the loop still read it as `timeout_unknown/still_progressing`
-   before the change. The change was not run end to end on the cluster (see below).
+   before the change. Run end to end afterwards: L1 passed in two attempts at 768m, L2 in
+   three, held-out L3 and L4 in three (see below).
 
 Tried and not adopted:
 
@@ -239,12 +240,16 @@ showed as a difference (`tests/test_flow_db.py::test_reclassify_replays_...`).
 * **Not validated:** `shuffle_fetch` (not reproduced), the `disk_space` partition rule (it
   did not fix G1 - G4; the lever that did is not one the engine can move), the `s3_throttle`
   step sizes (the first step fixes the case, so 1000 and 2000 are untested), the
-  timeout rule 8 on a cluster, and `skew_hot_key` (no workload reaches it).
-* The k3d half of the final run (U3, W4, W5, L3, L4) was not made: the node disk of the
-  shared Docker VM filled (the kubelet reported DiskPressure and evicted the operator
-  pods) and the VM's other contents are not this harness's to remove. The L cases were
-  oracled (`memoryOverhead` 768m for L1, 1g for L2 - L4); the W4 oracle was stopped by the same
-  failure.
+  timeout rule 8 beyond the L cases (a hang that is not a memory kill stays unexplained), and `skew_hot_key` (no workload reaches it).
+* k3d final run (U3, L3, L4, W4, W5; the shared Docker VM had to be cleaned of unused images
+  and volumes first, and the Spark image rebuilt): U3, L3 and L4 pass in three attempts
+  (`memoryOverhead` 768m, then 1536m; the oracle needs 1g, so the overshoot is 1.5). The kill
+  loop rule (rule 8) classified L1, L3 and L4 as `jvm_overhead/container_sigkill` while the
+  job was still running; before it they were `timeout_unknown`. W4 and W5 fail for ours:
+  both hang as `timeout_unknown/driver_idle` and escalate after one attempt (the batch cap
+  of 64m fixes both; the "set the largest config" baseline passes them, plain retry and
+  doubling do not). There is no evidence in a hung W job that a smaller batch is the
+  cause, so no rule was made for it.
 * Disk 400 MB, S3 relay latency 1 s and a one-second heartbeat are choices that make the
   fault happen on a Mac in minutes; they are not a model of production.
 
