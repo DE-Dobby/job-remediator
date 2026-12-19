@@ -29,6 +29,15 @@ SDK print, seven for the [types told apart by wording](failure-types.md#plain-ta
 `remediator spark-submit` wrapper writes. `tests/test_spark_submit.py` runs the wrapper
 against a fake `spark-submit` program (`tests/fakespark.py`).
 
+## The small-team setup
+
+`tests/small_team/samples.py` holds 73 task logs written from the messages SSH, HTTP, database,
+S3-compatible and REST-catalog clients print, each with the type and mode it must be read as;
+`tests/small_team/spark_logs.py` builds a BashOperator `spark-submit` log.
+`tests/test_small_team_failures.py` classifies them, `tests/test_spark_conf.py` reads settings
+from a command, defaults, a fake Standalone master and an event log. Nothing needs Spark or
+Docker. `examples/quickstart-standalone` is the end-to-end check, run by hand.
+
 ## With PyIceberg
 
 `tests/test_iceberg_check.py` tests the Iceberg commit check on hand-written snapshots

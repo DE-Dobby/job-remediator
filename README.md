@@ -13,7 +13,7 @@ evidence.**
 ```mermaid
 flowchart LR
   F["a task or Spark job<br/>fails"] --> E["evidence<br/>log · pods · History Server"]
-  E --> T["error type<br/>(48 of them)"]
+  E --> T["error type<br/>(55 of them)"]
   T --> R["rule<br/>adjust · retry · retry_after · escalate"]
   R --> S{"safety checks<br/>outputs declared safe?<br/>paused? budget left?<br/>already re-run?"}
   S -->|yes| G["re-run<br/>(one setting changed, or as-is)"]
@@ -58,6 +58,11 @@ docker compose run --rm remediator doctor      # checks the setup, says how to f
 docker compose run --rm remediator report      # what it saw and would do
 ```
 
+A larger one, for a common small-team setup (Airflow 3.4 with the `LocalExecutor`, Spark
+Standalone in client mode, an Iceberg REST catalog on S3-compatible storage, plain tasks
+that check, call, copy and wait): [docs/small-team-setup.md](docs/small-team-setup.md) and
+[`examples/quickstart-standalone`](examples/quickstart-standalone).
+
 ## What it guarantees
 
 Defaults, and where each is described:
@@ -93,7 +98,7 @@ Defaults, and where each is described:
 | `spark-submit` run by an Airflow task | the task log, plus what the wrapper records | `remediator spark-submit` wraps the call: settings adjusted and kept |
 | Plain Airflow tasks | the task log | the cluster policy, no DAG changes: re-run as-is, later, or stopped |
 
-Airflow 3.3 and 3.4 (the retry policy needs 3.3). 48 error types and 53 rules
+Airflow 3.3 and 3.4 (the retry policy needs 3.3). 55 error types and 61 rules
 ([failure-types.md](docs/failure-types.md)).
 
 **Not supported:** streaming jobs; schedulers other than Airflow; job types other than Spark and
@@ -182,6 +187,7 @@ inbox, and the public evaluation. All in [docs/advanced.md](docs/advanced.md).
 
 | Document | What is in it |
 |---|---|
+| [small-team-setup.md](docs/small-team-setup.md) | what it does for Airflow with `spark-submit` on Spark Standalone, plain tasks, `retries=0` and `execution_timeout`; `examples/quickstart-standalone` runs it |
 | [quickstart.md](docs/quickstart.md) | five minutes with Docker: Airflow, the remediator and two sample DAGs; observe, act, notify, the kill switch |
 | [install.md](docs/install.md) | installing with pip, the `remediator` command, the local k3d stack |
 | [upgrade.md](docs/upgrade.md) | the ledger's migrations, what each is for, how to apply them |

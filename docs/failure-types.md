@@ -1,6 +1,6 @@
 # Failure types
 
-48 error types and 53 rules. Each type has a rule in Postgres
+55 error types and 61 rules. Each type has a rule in Postgres
 ([how the rules decide](how-it-works.md#from-failure-to-decision)); whatever matches
 nothing is `unknown` → `escalate`. The source of every name the classifier looks for is
 cited next to its type in [`infra/sql/02-ops-seed.sql`](../infra/sql/02-ops-seed.sql).
@@ -143,6 +143,52 @@ this order:
   signal; a sensor's own timeout is `AirflowFailException` territory that the retry hook is
   not asked about ([what the policy does not do](airflow.md#what-it-does-not-do)), so it is
   seen by `observe`, not live.
+
+### A common small-team setup
+
+Job type `airflow_task` too, added for the tasks that sit around Spark in
+[a common setup](small-team-setup.md): checks, monitors, SSH, HTTP calls, databases,
+object storage and an Iceberg REST catalog. All `by_name`, and all tested against 73 task
+logs written the way those tools word their errors
+([`tests/small_team/samples.py`](../tests/small_team/samples.py)). The mode is the second
+part of the code.
+
+| Error type (mode) | Evidence | Action |
+|---|---|---|
+| `http_rate_limited` | status 429, `Too Many Requests` | `retry_after` 120s, three times, then `escalate` |
+| `http_server_error` | status 500, 502, 503, 504 (Airflow's `HttpHook` "503:Service Unavailable", `requests` and `urllib` wording) | `retry_after` 120s, twice, then `escalate` |
+| `http_client_error` | any other 4xx (not 401, 403, 408, 429) | `escalate`: the same request gives the same answer |
+| `auth_rejected` (`http_401`, `ssh_auth`, `db_auth`, `storage_credentials`) | 401, SSH "Authentication failed", "password authentication failed", `InvalidAccessKeyId`, `SignatureDoesNotMatch` | `escalate` |
+| `permission_denied` (`forbidden`, `db_privilege`, `storage_denied`) | 403, "permission denied for table", `AccessDenied` | `escalate` |
+| `service_unreachable` (`ssh_connect`, `connect_timeout`, `storage_endpoint`) | SSH "Connection refused", "Unable to connect to port", connect timeouts, S3 "Could not connect to the endpoint URL" | `retry_after` 300s, twice, then `escalate` |
+| `db_unavailable` (`connection_refused`, `starting_up`, `too_many_connections`, `connect_timeout`) | "could not connect to server", "the database system is starting up", "too many connections" | `retry_after` 120s, three times, then `escalate` |
+| `db_conflict` | deadlock detected, serialization failure, lock wait timeout | `retry_after` 30s, twice, then `escalate` |
+| `connection_lost` (`db_lost`) | "server closed the connection unexpectedly", "Lost connection to MySQL server" | `escalate` |
+| `s3_slowdown` (`throttled_503`) | `SlowDown`, "Please reduce your request rate", S3 503 | `retry_after` 120s |
+| `auth_expired` (`storage_token_expired`, and a REST catalog's expired token) | `ExpiredToken`, `AuthorizationExpiredError`, "token has expired" | `retry`, once (a new attempt gets a new token; a second refusal is a permission) |
+| `commit_conflict` | `CommitFailedException`, "branch main has changed", "Requirement failed" | `retry_after` 240s (+ up to 60s) |
+| `source_missing` (`db_object`, `object_missing`) | `NoSuchTableError`, `NoSuchKey`, `NoSuchBucket`, "relation ... does not exist" | `escalate` |
+| `dependency_missing` | `ModuleNotFoundError`, `ImportError`, "No module named" | `escalate`: no re-run installs a package |
+| `remote_command_failed` (`remote_exit`, `ssh_error`, `remote_missing_command`, `remote_killed`, `remote_timeout`) | exit status 1 to 255 of a remote command: 255 is ssh's own, 126 and 127 a command that is not there, 137, 139 and 143 a killed one, "SSH command timed out" | `escalate` |
+| `validation_failed` | data-check phrases: "Test failed", "Results:", "quality check failed" | `escalate`, never re-run |
+| `freshness_not_met` | lag and freshness phrases | `retry_after` 900s, twice |
+
+A BashOperator or a subprocess failure ("Command ... returned non-zero exit status") is
+read together with the last 30 lines the command printed, so the SSH or database error
+inside it is found.
+
+### A task killed by `execution_timeout`
+
+A task that ends with `AirflowTaskTimeout` is told apart by what it printed before it was
+killed (`REMEDIATOR_HANG_IDLE_S`, default 600s):
+
+| Error type (mode) | Evidence | Action |
+|---|---|---|
+| `timeout_hung` (`silent`) | its output stopped at least that long before the kill | `retry_after` 300s, once; then `escalate` |
+| `timeout_slow` (`progressing`) | it was still printing: the deadline is too short, not the task stuck | `escalate`: the same deadline ends the same way |
+| `task_timeout` (`deadline`) | it printed nothing at all, or the timeout is a sensor's | `escalate` |
+
+For a Spark task, the signs are the executors and the stages, see [hangs](hangs.md#a-spark-submit-that-hit-its-deadline).
 
 ## Hangs
 

@@ -1,0 +1,196 @@
+# A common small-team setup, small: Airflow 3.4 (LocalExecutor) calling Spark Standalone in
+# client mode, Iceberg tables in a REST catalog on S3-compatible storage, sample DAGs of
+# Spark jobs and of plain tasks (checks, monitors, SSH, HTTP, database, storage), and the
+# remediator watching them. Local only: it binds to 127.0.0.1, has no login, and its
+# passwords are the demo's. Walkthrough: docs/small-team-setup.md
+#
+#   docker compose up -d --build                  # observe mode: records, changes nothing
+#   REMEDIATOR_POLICY=act docker compose up -d    # act mode
+#   docker compose down -v                        # stop; remove containers and volumes
+#
+# Memory: every service has a limit; the stack needs about 6.5 GB of the Docker VM.
+name: remediator-standalone
+
+x-remediator-env: &remediator-env
+  REMEDIATOR_DB_DSN: postgresql://quickstart:quickstart@postgres:5432/ops
+  REMEDIATOR_POLICY: ${REMEDIATOR_POLICY:-observe}      # off | observe | act
+  REMEDIATOR_SCHEDULER: airflow:standalone-demo
+  REMEDIATOR_OUTPUTS_FILE: /qs/job_outputs.yaml
+  REMEDIATOR_NOTIFY: ""                                  # the log only; see docs/notify.md
+  REMEDIATOR_HANG_IDLE_S: "45"                           # a task that printed nothing for this long is hung
+  REMEDIATOR_SPARK_EVENT_LOG_DIR: /spark-events          # when the last Spark task finished
+  REMEDIATOR_MANAGED_RETRY: "demo_retries_zero.managed_*"
+  REMEDIATOR_MAX_TRIES: "3"
+  REMEDIATOR_AIRFLOW_LOG_DIR: /opt/airflow/logs          # where a task run on this machine finds its own log
+  REMEDIATOR_BUDGET_DAG_RERUNS_PER_HOUR: "60"            # a demo re-runs a lot; see docs/safety-limits.md
+  REMEDIATOR_TRIP_JOBS: "100"                            # the sample DAGs make a dozen jobs fail at once on purpose;
+                                                         # the default (10 in 5 minutes) would pause everything
+
+x-airflow-env: &airflow-env
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://quickstart:quickstart@postgres:5432/airflow
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__PARALLELISM: "8"
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+  AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"   # no login: local demo only
+  AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "5"
+  AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "5"
+  AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://localhost:8080/execution/
+  AIRFLOW__API__BASE_URL: http://localhost:${QS_PORT:-8080}
+
+x-s3-env: &s3-env
+  AWS_ACCESS_KEY_ID: demo
+  AWS_SECRET_ACCESS_KEY: demo-secret
+  AWS_REGION: us-east-1
+
+x-build: &build
+  context: ../..
+  dockerfile: examples/quickstart-standalone/Dockerfile
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: quickstart
+      POSTGRES_PASSWORD: quickstart
+      POSTGRES_DB: airflow            # Airflow's own database; the ledger's (ops) is created by init
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quickstart -d airflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    mem_limit: 320m
+    cpus: 1
+
+  s3:                                 # S3-compatible storage (SeaweedFS, no keys required)
+    image: chrislusf/seaweedfs:4.56
+    command: ["server", "-s3", "-dir=/data", "-volume.max=8", "-ip.bind=0.0.0.0"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8333/ >/dev/null 2>&1 || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    mem_limit: 384m
+    cpus: 1
+
+  iceberg-rest:                       # the REST catalog; its tables' files go to s3
+    image: apache/iceberg-rest-fixture:1.10.1
+    environment:
+      <<: *s3-env
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://s3:8333
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      JAVA_TOOL_OPTIONS: -Xmx320m
+    depends_on:
+      s3: {condition: service_healthy}
+    mem_limit: 640m
+    cpus: 1
+
+  spark-master:
+    build: {<<: *build, target: spark}
+    image: remediator-standalone-spark:local
+    entrypoint: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master",
+                 "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    ports:
+      - "127.0.0.1:${QS_SPARK_UI_PORT:-8081}:8080"
+    mem_limit: 384m
+    cpus: 1
+
+  spark-worker:                       # one small worker: 2 cores, 2 GB for executors
+    image: remediator-standalone-spark:local
+    entrypoint: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker",
+                 "spark://spark-master:7077", "--cores", "2", "--memory", "2g",
+                 "--webui-port", "8081"]
+    environment: {<<: *s3-env}
+    depends_on: [spark-master]
+    mem_limit: 2700m
+    cpus: 2
+
+  flaky:                              # an HTTP service that rate-limits and fails (jobs/flaky_service.py)
+    image: remediator-standalone-airflow:local
+    entrypoint: ["python", "/opt/jobs/flaky_service.py"]
+    volumes:
+      - ./jobs:/opt/jobs:ro
+    mem_limit: 96m
+    cpus: 0.5
+
+  init:                               # runs once: buckets, the ledger, declared outputs, Airflow's database
+    build: {<<: *build, target: airflow}
+    image: remediator-standalone-airflow:local
+    entrypoint: ["/bin/sh", "/qs/init.sh"]
+    environment: {<<: [*remediator-env, *airflow-env, *s3-env]}
+    volumes:
+      - ./init.sh:/qs/init.sh:ro
+      - ./job_outputs.yaml:/qs/job_outputs.yaml:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      s3: {condition: service_healthy}
+    restart: "no"
+    mem_limit: 768m
+    cpus: 1
+
+  airflow:                            # api server, scheduler, DAG processor, triggerer in one; spark-submit runs here
+    image: remediator-standalone-airflow:local
+    command: standalone
+    environment:
+      <<: [*remediator-env, *airflow-env, *s3-env]
+      REMEDIATOR_AIRFLOW_API_URL: http://localhost:8080
+    ports:
+      - "127.0.0.1:${QS_PORT:-8080}:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./jobs:/opt/jobs:ro
+      - ./job_outputs.yaml:/qs/job_outputs.yaml:ro
+      - spark-events:/spark-events
+      - out:/out
+      - airflow-logs:/opt/airflow/logs
+    depends_on:
+      init: {condition: service_completed_successfully}
+      spark-worker: {condition: service_started}
+      iceberg-rest: {condition: service_started}
+      flaky: {condition: service_started}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/v2/monitor/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 80
+      start_period: 30s
+    mem_limit: 2600m
+    cpus: 2
+
+  judge:                              # the side judge: clears tasks that have no retries left (retries=0)
+    image: remediator-standalone-airflow:local
+    entrypoint: ["remediator", "judge-pending", "--loop", "--interval", "5"]
+    environment:
+      <<: [*remediator-env, *airflow-env]
+      REMEDIATOR_AIRFLOW_LOG_SOURCE: api                  # no log directory is shared with this container
+      REMEDIATOR_AIRFLOW_API_URL: http://airflow:8080
+      REMEDIATOR_AIRFLOW_API_USER: admin
+      REMEDIATOR_AIRFLOW_API_PASSWORD: admin
+    depends_on:
+      airflow: {condition: service_healthy}
+    mem_limit: 256m
+    cpus: 0.5
+
+  remediator:                         # the command line: docker compose run --rm remediator report
+    image: remediator-standalone-airflow:local
+    entrypoint: ["remediator"]
+    environment:
+      <<: [*remediator-env, *airflow-env]
+      REMEDIATOR_AIRFLOW_LOG_SOURCE: api
+      REMEDIATOR_AIRFLOW_API_URL: http://airflow:8080
+      REMEDIATOR_AIRFLOW_API_USER: admin
+      REMEDIATOR_AIRFLOW_API_PASSWORD: admin
+    volumes:
+      - ./job_outputs.yaml:/qs/job_outputs.yaml:ro
+    depends_on:
+      init: {condition: service_completed_successfully}
+    profiles: ["tools"]
+    mem_limit: 512m
+    cpus: 1
+
+volumes:
+  spark-events:
+  out:
+  airflow-logs:

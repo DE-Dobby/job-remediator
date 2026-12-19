@@ -39,6 +39,25 @@ To see what a running job would be read as, without stopping or storing anything
 python -m remediator.cli collect <app-name> --timeout
 ```
 
+## A spark-submit that hit its deadline
+
+A task that runs `spark-submit` itself (Standalone, client mode) has no pods to read, so the
+timeout is judged from the task log, the master and the event log
+([a common setup](small-team-setup.md#executiontimeout)):
+
+| Error type (mode) | What was seen | Action |
+|---|---|---|
+| `hang_no_executors` (`standalone_too_large`) | the master has workers, none has the memory or cores one executor needs (`--executor-memory` larger than the largest worker), and "Initial job has not accepted any resources" repeats | `escalate`: no re-run changes the cluster |
+| `hang_no_executors` (`standalone_no_resources`) | the same warning, but a worker could hold the executor (it is busy or absent) | `retry_after`, as for pods that are Pending |
+| `timeout_hung` (`spark_no_progress`) | executors ran, and no task finished for `REMEDIATOR_HANG_IDLE_S` before the kill | `retry_after` 300s once, if the job's outputs are declared safe |
+| `timeout_slow` (`spark_progressing`) | tasks were still finishing | `escalate`: raise the deadline or shrink the job |
+| `timeout_unknown` (`no_progress_evidence`) | nothing says (no event log, no master, no task lines) | `escalate` |
+
+The last task's finish time comes from the event log (`REMEDIATOR_SPARK_EVENT_LOG_DIR`, the
+`spark.eventLog.dir` as the policy sees it, uncompressed), then from the History Server,
+then from the driver's own `Finished task` lines. Spark logs those at `INFO`; with the
+default `WARN` they are absent, which is why the event log is the better source.
+
 ## Run on the cluster
 
 k3d on one machine, 2026-12-14, with the two jobs kept for it

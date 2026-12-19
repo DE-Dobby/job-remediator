@@ -7,6 +7,21 @@ All notable changes are listed here. The format follows
 
 ### Added
 
+- A common small-team setup (Airflow 3.4 with the `LocalExecutor`, Spark Standalone in
+  client mode, Iceberg through a REST catalog on S3-compatible storage): `docs/small-team-setup.md`
+  and `examples/quickstart-standalone`, which runs it, small, with Docker.
+- `spark-submit` read from where it was written down: the logged command, `spark-defaults.conf`,
+  the Standalone master's `/json/`, the event log and the History Server; `remediator spark-args`
+  gives an override to a plain `spark-submit` command; an executor larger than any worker is
+  `hang_no_executors` (`standalone_too_large`) and escalates.
+- Seven error types and eight rules for plain tasks (HTTP 429 and 5xx, other 4xx, database
+  unavailable and conflicts, hung and slow timeouts); the readings of SSH, database, S3 and
+  REST-catalog failures, with 73 sample logs in the tests. 55 error types and 61 rules in all.
+- `execution_timeout` is told apart: `timeout_hung` (it had stopped printing) from
+  `timeout_slow` (still working), for plain tasks and for Spark.
+- Tasks with `retries=0`: a person is told what would have been done; with the DAG tag
+  `remediator:retry` or `REMEDIATOR_MANAGED_RETRY` the side judge clears the task itself.
+
 - A kill switch: `remediator pause`, `resume` and `paused` at global, DAG or error-type
   scope. It is stored in the ledger and checked on every decision, so it takes effect
   without restarting Airflow. While paused, a decision that would re-run or adjust

@@ -39,7 +39,8 @@ def test_the_image_only_sees_what_it_installs():
     assert text.count("*") == 1
     allowed = {line[1:] for line in text if line.startswith("!")}
     assert allowed == {"pyproject.toml", "README.md", "LICENSE", "remediator", "infra/sql",
-                       "infra/airflow/config/airflow_local_settings.py"}
+                       "infra/airflow/config/airflow_local_settings.py",
+                       "examples/quickstart-standalone/conf"}
     for name in allowed:
         assert (ROOT / name).exists()
 
@@ -48,3 +49,33 @@ def test_the_quickstart_names_commands_that_exist():
     doc = (ROOT / "docs" / "quickstart.md").read_text()
     for command in ("doctor", "report --days 1", "pause --reason", "resume"):
         assert f"remediator {command}" in doc
+
+
+QSS = ROOT / "examples" / "quickstart-standalone"
+
+
+def test_the_standalone_dags_are_valid_python_and_their_declarations_name_real_tasks():
+    tree = ast.parse((QSS / "dags" / "standalone_demo.py").read_text())
+    names = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
+             and isinstance(n.value, str)}
+    names |= {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    jobs = cli.load_outputs(QSS / "job_outputs.yaml")
+    assert jobs
+    for j in jobs:
+        assert j["workflow_id"] in names, j
+        assert j["task_id"] in names, j
+        assert j["scheduler"] == "airflow:standalone-demo"
+    declared = {j["task_id"] for j in jobs}
+    assert not {"slow_job", "stuck_job"} & declared      # left out on purpose: held by default
+
+
+def test_the_standalone_compose_file_limits_every_container_and_binds_to_localhost():
+    compose = yaml.safe_load((QSS / "docker-compose.yml").read_text())
+    for name, svc in compose["services"].items():
+        assert svc.get("mem_limit") and svc.get("cpus"), f"{name} has no resource limit"
+        for port in svc.get("ports", []):
+            assert str(port).startswith("127.0.0.1:"), f"{name} publishes {port} to everyone"
+    env = compose["services"]["airflow"]["environment"]
+    assert env["REMEDIATOR_SCHEDULER"] == "airflow:standalone-demo"
+    assert env["REMEDIATOR_POLICY"].startswith("${REMEDIATOR_POLICY:-observe}")
+    assert env["AIRFLOW__CORE__EXECUTOR"] == "LocalExecutor"

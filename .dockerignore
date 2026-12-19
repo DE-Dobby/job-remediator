@@ -7,4 +7,5 @@
 !remediator
 !infra/sql
 !infra/airflow/config/airflow_local_settings.py
+!examples/quickstart-standalone/conf
 **/__pycache__

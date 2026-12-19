@@ -82,7 +82,11 @@ them cannot fire and no `adjust` rule has a current value to step from. Storage 
 while collecting, before the evidence is stored.
 
 Written by hand, that log has no settings in it. For a task that calls `spark-submit`
-through the wrapper below it has them, and the path is a full one.
+through the wrapper below it has them, and the path is a full one. A `BashOperator` that
+runs `spark-submit` plainly is read too: the settings come from its logged command, from
+`spark-defaults.conf`, from the Standalone master and from the event log
+([a common setup](small-team-setup.md#spark-called-plainly)), and `remediator spark-args`
+lets it take an override without the wrapper (below).
 
 ### spark-submit run by the task itself
 
@@ -159,6 +163,21 @@ deploy modes and Kubernetes masters pass through, but the driver output is not i
 wrapper's pipe then, so only the exit code and the launcher's output are evidence.
 Tested with a fake `spark-submit` (and, where Spark is installed, by hand); not run
 against a real YARN or Standalone cluster.
+
+### spark-submit in a BashOperator, without the wrapper
+
+The task's own log is enough to *decide* an adjustment; applying it needs the command to
+ask. `remediator spark-args --job NAME [--master URL]` prints the override flags in force
+for the job (nothing if there is none) and goes into the command, after your own options:
+
+```sh
+spark-submit --master spark://spark-master:7077 --executor-memory 2g \
+    $(remediator spark-args --job orders_daily --master spark://spark-master:7077) \
+    /opt/jobs/orders.py
+```
+
+Without it, a plain Spark task whose decision is `adjust` is **held**: it fails as Airflow
+would have, and a person is told which setting would have been raised and how to allow it.
 
 ### Reading the log over the REST API
 
@@ -302,15 +321,26 @@ the task fails, since no run should be made that nobody judged;
 task log is read from Airflow's own `[logging] base_log_folder` unless
 `REMEDIATOR_AIRFLOW_LOG_DIR` or the REST API source is set.
 
+### Tasks with `retries=0`, and `REMEDIATOR_MANAGED_RETRY`
+
+The retry policy is consulted for a task with no retries and for a timeout, but a `retry`
+decision has nothing to retry with. The task fails, a person is told what the rules
+would have done, and nothing is re-run, unless the task opted in with the DAG tag
+`remediator:retry` or `REMEDIATOR_MANAGED_RETRY` (comma-separated `dag.task` globs): then the
+decision is queued for the side judge (`remediator judge-pending --loop`), which clears the
+task through the REST API after the rule's delay. Same gates as any re-run
+([small-team setup](small-team-setup.md#tasks-with-retries0)).
+
 ### What it does not do
 
-- It judges every covered task as a plain task, from its task log. A Spark job gets no
-  Spark evidence this way (no pods, no stage shapes, no History Server), no setting is
-  moved, and a job left running by a timed-out task is not stopped. For that the DAG
-  still has to use `RemediatedSparkJob`: applying overrides needs the manifest rendered
-  at submit time, which a policy cannot add to someone else's operator.
+- It judges every covered task from its task log. A Spark job gets no pods or stage
+  shapes this way. A `spark-submit` task gets what its command, the master and the event
+  log say (above), but no setting is moved unless the task calls the wrapper or
+  `remediator spark-args`, and a job left running by a timed-out task is not stopped. A
+  SparkApplication needs `RemediatedSparkJob`: applying overrides needs the manifest
+  rendered at submit time, which a policy cannot add to someone else's operator.
 - In `act` it can only end a task's retries early or change the wait. It cannot add
-  attempts, and the remediator's own caps apply on top of the task's `retries`
+  attempts (apart from the opt-in [managed retry](#tasks-with-retries0-and-remediator_managed_retry)), and the remediator's own caps apply on top of the task's `retries`
   (`REMEDIATOR_MAX_TRIES`, default 3: a task with `retries=5` is stopped after its
   third attempt once a rule matched).
 - A failure Airflow does not ask a retry policy about is not seen: `AirflowFailException`,

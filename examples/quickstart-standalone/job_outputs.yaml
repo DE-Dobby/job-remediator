@@ -1,0 +1,140 @@
+# What each sample task writes, and whether writing it twice is harmless.
+# The remediator reads this before it re-runs anything (docs/rerun-safety.md).
+# `slow_job` and `stuck_job` are left out on purpose: a job that is not listed is "unknown",
+# and an unknown job is held, never re-run.
+jobs:
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_spark_standalone
+    task_id: oom_wrapper
+    job: oom_wrapper
+    outputs:
+      - kind: path
+        identifier: /out/oom_wrapper.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_spark_standalone
+    task_id: oom_args
+    job: oom_args
+    outputs:
+      - kind: path
+        identifier: /out/oom_args.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_spark_standalone
+    task_id: oom_plain
+    job: oom_plain
+    outputs:
+      - kind: path
+        identifier: /out/oom_plain.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_spark_standalone
+    task_id: oversized_executor
+    job: oversized_executor
+    outputs:
+      - kind: path
+        identifier: /out/oversized.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_spark_standalone
+    task_id: iceberg_load
+    job: iceberg_load
+    outputs:
+      - kind: iceberg_table
+        identifier: lake.sales.orders_demo
+        write_mode: overwrite_partition      # the day's partition is replaced, not added to
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: freshness_monitor
+    job: freshness_monitor
+    outputs:
+      - kind: path
+        identifier: /out/freshness_monitor.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: http_rate_limited
+    job: http_rate_limited
+    outputs:
+      - kind: path
+        identifier: /out/http_rate_limited.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: http_unavailable
+    job: http_unavailable
+    outputs:
+      - kind: path
+        identifier: /out/http_unavailable.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_retries_zero
+    task_id: managed_503
+    job: managed_503
+    outputs:
+      - kind: path
+        identifier: /out/report503.ok
+        write_mode: overwrite_partition
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: db_closed_port
+    job: db_closed_port
+    outputs:
+      - kind: path
+        identifier: /out/db_closed_port.ok
+        write_mode: overwrite_partition      # a check or a read: running it twice leaves the same
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: db_deadlock
+    job: db_deadlock
+    outputs:
+      - kind: path
+        identifier: /out/db_deadlock.ok
+        write_mode: overwrite_partition      # a check or a read: running it twice leaves the same
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: s3_slowdown
+    job: s3_slowdown
+    outputs:
+      - kind: path
+        identifier: /out/s3_slowdown.ok
+        write_mode: overwrite_partition      # a check or a read: running it twice leaves the same
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: iceberg_commit_conflict
+    job: iceberg_commit_conflict
+    outputs:
+      - kind: path
+        identifier: /out/iceberg_commit_conflict.ok
+        write_mode: overwrite_partition      # a check or a read: running it twice leaves the same
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: ssh_closed_port
+    job: ssh_closed_port
+    outputs:
+      - kind: path
+        identifier: /out/ssh_closed_port.ok
+        write_mode: overwrite_partition      # a check or a read: running it twice leaves the same
+        rerun_safe: "yes"
+  - scheduler: airflow:standalone-demo
+    workflow_id: demo_plain_tasks
+    task_id: ssh_remote_127
+    job: ssh_remote_127
+    outputs:
+      - kind: path
+        identifier: /out/ssh_remote_127.ok
+        write_mode: overwrite_partition      # a check or a read: running it twice leaves the same
+        rerun_safe: "yes"

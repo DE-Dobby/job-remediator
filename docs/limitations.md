@@ -205,3 +205,34 @@ History Server, an Iceberg catalog or Airflow Assets.
   said otherwise. It replays only re-runs that happened, so a judge's effect on failures
   the rules would have escalated is not measured, and thresholds tuned and checked on the
   same rows are optimistic.
+
+## A common small-team setup
+
+What [that setup](small-team-setup.md) does not give you:
+
+- **A plain `spark-submit` is never adjusted without the wrapper or `remediator spark-args`.**
+  The decision is made and recorded, the task is held and a person is told. A successful
+  attempt of a plain task is not reported, so an override applied through `spark-args` is
+  not marked verified afterwards.
+- **Settings are read, not measured.** The command line, `spark-defaults.conf`, the master
+  and the event log are what the job was *asked* to run with. A value set inside the
+  application (`SparkSession.builder.config`) is seen only when the event log or History
+  Server is readable, and a value taken from a shell variable is not known; the adjust rule
+  then escalates (no current value to step from).
+- **The master's application list is matched, not looked up.** By application id when the
+  log has it, otherwise by name and start time. Two applications of one name started within
+  seconds are not told apart.
+- **Spark logs at `WARN` by default,** so lines such as "Finished task" are absent; the
+  hung-or-slow verdict of a Spark task then rests on the event log. With none, it is
+  `timeout_unknown`.
+- **The new plain-task error types are `by_name`:** the 73 sample logs
+  ([`tests/small_team/samples.py`](../tests/small_team/samples.py)) are written from the
+  libraries' own messages, not read from a production system; a task that words its failure
+  differently is `unknown` (and escalated). Five samples are kept as `unknown` on purpose.
+- **A hung plain task is told from a slow one by its output only.** A task that is slow and
+  silent looks hung; one that prints in a loop while stuck looks slow.
+- **`retries=0`:** `AirflowFailException` and a sensor's timeout never reach the policy; a
+  managed retry needs the side judge running and an Airflow account that may clear tasks.
+- **Quick start:** a few failures (deadlock, `SlowDown`, expired catalog token, commit
+  conflict, remote exit status, SSH key refusal) are raised by the sample task with the
+  library's own message, not produced by a service.
