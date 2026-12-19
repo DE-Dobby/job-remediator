@@ -1,7 +1,9 @@
 """Offline diagnosis of one attempt, with no deployment settings or services."""
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -110,3 +112,14 @@ def test_human_comparison(capsys):
                      "--compare", str(EXAMPLES / "previous.log")]) == 0
     out = capsys.readouterr().out
     assert "320 MiB -> 960 MiB" in out and "safety is unknown" in out
+
+
+def test_standalone_diagnosis_ignores_invalid_deployment_settings():
+    result = subprocess.run(
+        [sys.executable, "-m", "remediator.cli", "diagnose", "-", "--json"],
+        env={**os.environ, "REMEDIATOR_DB_PORT": "INVALID_SENTINEL"},
+        input="FileNotFoundError: orders.csv", text=True, capture_output=True,
+    )
+    assert "INVALID_SENTINEL" not in result.stdout + result.stderr
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["failed"]["error_code"] == "source_missing"

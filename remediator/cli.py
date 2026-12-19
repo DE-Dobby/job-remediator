@@ -75,6 +75,10 @@ import types
 # the deployment's environment files, even when run from a checkout.
 if sys.argv[1:2] == ["diagnose"] and (__name__ == "__main__" or
                                       pathlib.Path(sys.argv[0]).name == "remediator"):
+    # Invalid deployment values can otherwise surface verbatim in conversion errors.
+    for name in tuple(os.environ):
+        if name.startswith("REMEDIATOR_"):
+            del os.environ[name]
     os.environ["REMEDIATOR_ENV_FILE"] = os.devnull
 
 import psycopg2
