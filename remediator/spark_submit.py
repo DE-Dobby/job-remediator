@@ -423,7 +423,7 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     cfg = redact(config_of(parse(cmd_args)))
     emit(f"spark-submit {name}: conf {json.dumps(cfg, sort_keys=True)}")
     with closing(checks.Reader()) as reader, ExitStack() as scratch:
-        batch_path = None
+        batch_path = observation_path = None
         proof = None
         if verification is not None:
             try:
@@ -447,6 +447,17 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
                 core.record_attempt(run, settings, succeeded=False, log=emit)
                 raise
             extra["JR_REQUEST"] = declared["request"]
+            resource = parse(cmd_args).resource
+            if (expected_rows is None and pathlib.Path(program).name == "spark-submit"
+                    and resource and resource[0].endswith(".py") and pathlib.Path(resource[0]).is_file()):
+                folder = scratch.enter_context(tempfile.TemporaryDirectory())
+                observation_path = pathlib.Path(folder) / "append.jsonl"
+                extra["JR_OBSERVATION_FILE"] = str(observation_path)
+                extra["JR_OBSERVATION_TARGET"] = declared["contract"]["target"]
+                # Preserve Spark's default application name and the driver's import path.
+                script = pathlib.Path(folder) / pathlib.Path(resource[0]).name
+                script.write_bytes(pathlib.Path(__file__).with_name("observed_append.py").read_bytes())
+                cmd_args = [*cmd_args[:-len(resource)], str(script), *resource]
         command = [program, *cmd_args]
         emit(f"spark-submit {name}: running {shlex.join(command[:1] + _safe(cmd_args))}")
         started, kept, rc = time.monotonic(), collections.deque(maxlen=KEEP_LINES), None
@@ -472,6 +483,10 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         for line in kept:
             emit(PREFIX + tasklog.scrub(line))
         app = APP_ID.search(tail)
+        if observation_path is not None:
+            checks.collect_observation(declared, observation_path, set(APP_ID.findall(tail)))
+            if not app and declared.get("observation"):
+                app = APP_ID.fullmatch(declared["observation"]["app"])
         url = history_url or config.get("REMEDIATOR_HISTORY_URL")
         history = None
         if url:
@@ -486,6 +501,8 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
                 rc = 1
         elif guarded:
             ids = set(APP_ID.findall(tail))
+            if not ids and app:
+                ids.add(app.group(1))
             rc = checks.check_declared(run, declared, ids.pop() if len(ids) == 1 else None,
                                        rc, history, emit)
         emit(f"spark-submit {name}: rc={rc} {seconds}s")

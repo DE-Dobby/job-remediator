@@ -45,12 +45,58 @@ def digest(rows):
     return hashlib.sha256("\n".join(sorted(encoded)).encode()).hexdigest()
 
 
+def collect_observation(proof, path, apps):
+    """Read exactly one matching start/end pair from the per-submission driver."""
+    try:
+        if not path.exists():
+            return
+        proof["observation_error"] = True
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return
+        with path.open("rb") as stream:
+            data = stream.read(8193)
+        if len(data) > 8192:
+            return
+        start, end = [
+            json.loads(line, object_pairs_hook=_unique_fields) for line in data.splitlines()
+        ]
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            return
+        rows = end.pop("rows", None)
+        if (
+            type(rows) is not int
+            or rows < 0
+            or start != end
+            or set(start) - {"app", "request", "target", "token", "version"}
+            or not all(type(v) is str and v for v in start.values())
+            or start.get("request") != proof["request"]
+            or start.get("target") != proof["contract"]["target"]
+            or not re.fullmatch("[0-9a-f]{64}", start.get("token", ""))
+            or not start.get("app")
+            or (apps and apps != {start["app"]})
+        ):
+            return
+        proof["observation"] = dict(start, rows=rows)
+        del proof["observation_error"]
+    except (OSError, ValueError, RecursionError):
+        proof["observation_error"] = True
+
+
 def presence(table, proof):
     """Evidence of a new current append, not an exact content guarantee."""
     meta = table.metadata
+    snap = table.current_snapshot()
+    totals = (
+        snap.summary.additional_properties
+        if snap
+        else {"total-records": "0", "total-data-files": "0"}
+    )
+    total = totals.get("total-records")
     current = {
         "uuid": str(meta.table_uuid),
         "snapshot": meta.current_snapshot_id,
+        "total": total,
+        "files": totals.get("total-data-files"),
         "sequence": getattr(meta, "last_sequence_number", 0),
     }
     if "baseline" not in proof:
@@ -60,13 +106,15 @@ def presence(table, proof):
     if not app or current["uuid"] != before["uuid"]:
         return "application or table unverified"
     expected = proof["expected_rows"]
+    measured = proof.get("observation")
+    if proof.get("observation_error") or (measured and measured["app"] != app):
+        return "conflicting or incomplete write observation"
     if current == before:
         if proof.get("rc"):
             return "pristine" if not meta.snapshots and not meta.snapshot_log else "unchanged"
         if expected == 0:
             return "complete"
         return "missing output" if expected else "output intent unverified"
-    snap = table.current_snapshot()
     if not snap or snap.parent_snapshot_id != before["snapshot"]:
         return "concurrent or unexpected snapshot"
     summary = snap.summary.additional_properties
@@ -78,6 +126,37 @@ def presence(table, proof):
     ):
         return "writer unverified"
     count = int(summary.get("added-records", "0")) if "added-records" in summary else None
+    if measured:
+        if (
+            summary.get("jr-request") != proof["request"]
+            or summary.get("jr-observation") != measured["token"]
+            or summary.get("jr-input") != measured.get("version")
+        ):
+            return "write observation mismatch"
+        if measured["rows"] == 0:
+            if (
+                count not in (0, None)
+                or any(
+                    not str(current[k]).isdecimal() or before.get(k) != current[k]
+                    for k in ("files", "total")
+                )
+                or any(
+                    int(summary.get(key, 0)) != 0
+                    for key in (
+                        "added-data-files",
+                        "deleted-data-files",
+                        "deleted-records",
+                        "added-delete-files",
+                        "removed-delete-files",
+                        "added-position-deletes",
+                        "added-equality-deletes",
+                    )
+                )
+            ):
+                return "zero-row write contradicted"
+            return "complete"
+        if measured["rows"] != count:
+            return "observed row count mismatch"
     if count is None or count < 0:
         return "row count unverified"
     if expected is None:

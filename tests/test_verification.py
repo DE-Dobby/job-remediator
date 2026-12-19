@@ -851,3 +851,121 @@ def test_atomic_rejects_other_input_and_reused_request(db):
         publish("other", "original", ROWS)
     assert db["q"]("SELECT business_key,records FROM jr_atomic_batch") == [("first", ROWS)]
     assert publish("other", "new", ROWS) == "complete"
+
+
+@needs_db
+@pytest.mark.skipif(os.getenv("JR_LOCAL_SPARK") != "1", reason="requires local PySpark 4.1")
+@pytest.mark.parametrize(
+    "case,size,minimum,rows",
+    [
+        ("empty", 0, 0, 0),
+        ("filtered", 4, 9, 0),
+        ("positive", 4, 2, 2),
+        ("aggregate", 0, 0, 1),
+        ("skip", 4, 9, None),
+        ("existing", 4, 9, 0),
+        ("version", 0, 0, 0),
+        ("intermediate", 4, 9, 2),
+    ],
+)
+def test_local_observed_append(db, job, tmp_path, case, size, minimum, rows, monkeypatch):
+    import getpass
+    from pathlib import Path
+
+    import pyarrow as pa
+    from pyiceberg.catalog import load_catalog
+
+    port = int(os.environ["JR_TEST_PG_PORT"])
+    schema = db["schema"]
+    uri = f"postgresql+psycopg2://127.0.0.1:{port}/postgres?options=-csearch_path%3D{schema}"
+    monkeypatch.setenv("PYICEBERG_CATALOG__CHECKS__URI", uri)
+    cat = load_catalog("checks", type="sql", uri=uri, warehouse=(tmp_path / "jdbc").as_uri())
+    monkeypatch.setenv("PYICEBERG_CATALOG__CHECKS__WAREHOUSE", (tmp_path / "jdbc").as_uri())
+    cat.create_namespace("sales")
+    table = cat.create_table("sales.export", schema=pa.schema([("id", pa.int64())]))
+    if case == "existing":
+        table.append(pa.Table.from_pylist(ROWS))
+    driver = tmp_path / "load.py"
+    script = (Path(__file__).resolve().parents[1] / "examples/empty_append.py").read_text()
+    if case == "aggregate":
+        script = script.replace(
+            "source.filter(source.id >= int(lower))",
+            'source.groupBy().count().withColumnRenamed("count","id")',
+        )
+    if case == "version":
+        script = script.replace(
+            "result.writeTo(target).append()",
+            'result.writeTo(target).options(**{"snapshot-property.jr-input":"test-v1"}).append()',
+        )
+    if case == "intermediate":
+        script = script.replace(
+            "result.writeTo(target).append()",
+            "result.collect()\n    source.limit(2).writeTo(target).append()",
+        )
+    if case == "skip":
+        script = script.replace(
+            "result.writeTo(target).append()", 'result.collect()\n    print("JR_EMPTY fake 0")'
+        )
+    driver.write_text(script)
+    run = core.RunIdentity(
+        "orders", RUN, 1, scheduler=config.SCHEDULER, workflow_id=DAG, task_id=TASK
+    )
+    args = [
+        "--master",
+        "local[1]",
+        "--driver-memory",
+        "512m",
+        "--conf",
+        "spark.ui.enabled=false",
+        "--conf",
+        "spark.driver.bindAddress=127.0.0.1",
+        "--conf",
+        "spark.driver.host=127.0.0.1",
+        "--conf",
+        f"spark.sql.warehouse.dir={tmp_path.as_uri()}/spark",
+        "--jars",
+        os.environ["JR_TEST_SPARK_JARS"],
+        "--conf",
+        "spark.sql.catalog.checks=org.apache.iceberg.spark.SparkCatalog",
+        "--conf",
+        "spark.sql.catalog.checks.type=jdbc",
+        "--conf",
+        f"spark.sql.catalog.checks.jdbc.user={getpass.getuser()}",
+        "--conf",
+        f"spark.sql.catalog.checks.uri=jdbc:postgresql://127.0.0.1:{port}/postgres?currentSchema={schema}",
+        "--conf",
+        f"spark.sql.catalog.checks.warehouse={tmp_path.as_uri()}/jdbc",
+        str(driver),
+        "checks.sales.export",
+        str(size),
+        str(minimum),
+    ]
+    messages = []
+    result = spark_submit.submit(
+        "orders", args, run=run, emit=messages.append, spark_submit="spark-submit"
+    )
+    state, proof = db["q"]("SELECT state,verification FROM attempt")[0]
+    table.refresh()
+    print(
+        case,
+        result.rc,
+        proof["result"],
+        proof.get("observation", {}).get("rows"),
+        state,
+        len(table.metadata.snapshots),
+    )
+    assert result.ok == (rows is not None), [
+        m for m in messages if "Exception" in m or "Error" in m
+    ][:5]
+    if rows is None:
+        assert state == "FAILED" and not table.metadata.snapshots and not proof.get("observation")
+        return
+    assert state == "COMPLETED" and proof["observation"]["rows"] == rows
+    assert len(table.metadata.snapshots) == 1 + int(case == "existing")
+    assert (
+        table.current_snapshot().summary.additional_properties["jr-observation"]
+        == proof["observation"]["token"]
+    )
+    assert table.scan().to_arrow().num_rows == rows + (2 if case == "existing" else 0)
+    if case == "version":
+        assert proof["observation"]["version"] == "test-v1"

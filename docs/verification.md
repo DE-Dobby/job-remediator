@@ -25,6 +25,69 @@ metadata prevent success and override learning. A nonzero exit never becomes
 success in this mode. An unchanged table without a trusted count is held as
 `output intent unverified`. It does not establish loss.
 
+### Automatically recognizing an empty append
+
+For a local Python file launched through `spark-submit` in client mode,
+a standard PySpark DataFrame V2 append can now confirm a legitimate zero
+without `expected_rows`, a verification contract or a special log line.
+Use the declared table identifier verbatim and still execute the final
+append when the transformation produces no records.
+
+```python
+source = spark.range(4)
+result = source.filter(source.id >= 9)
+result.writeTo("lake.sales.orders_batch_42").append()
+```
+
+The launcher runs the original script and arguments in the same driver.
+It instruments the matching Python `DataFrameWriterV2` in that process.
+Spark's `Observation` measures a row count on the actual DataFrame consumed
+by that append. It adds an aggregate to the existing action. It never runs
+a separate count, repeats a nondeterministic transformation, collects the
+dataset on the driver or scans the output table. The instrumentation adds
+plan processing, per-row counting and up to two seconds to retrieve the
+metric after the append. It needs a writable private temporary directory
+shared by the wrapper and client driver.
+
+The driver records one matching start and completion in the per-attempt
+directory. The snapshot carries `jr-request` and `jr-observation`. The latter
+binds the generated request, Spark application, destination and analyzed
+plan for this action. The plan text is not stored. If the job already
+supplies a `snapshot-property.jr-input` version, that value must match too.
+The metric describes the data consumed in this evaluation. A plan fingerprint
+cannot establish the correct upstream version or the business correctness
+of a filter. Use a full immutable input contract when these are required.
+The mechanism assumes a trusted driver and local filesystem. It does not
+authenticate a hostile application.
+
+For zero rows, the reader still requires a clean exit and one fresh,
+consistent append. Row and data file totals must be known and unchanged,
+including when the table already has data. An empty Iceberg append can
+omit `added-records`. Its absence alone never indicates zero. Contradictory
+file or row deltas, different identity, absent completion or multiple
+writes prevent confirmation. A one-row global aggregation on an empty
+input is measured as one output row.
+
+An early return, `if not df.isEmpty()`, a write the connector optimizes
+away without a snapshot, and a missing write can look identical. They
+remain held in this mode. Automatic zero detection does not cover SQL
+strings, JVM drivers, remote scripts, custom launcher names, Spark Connect,
+streaming or other sinks. It does not change explicit contracts or
+the checked PostgreSQL path. With no observation the normal positive
+presence check still applies.
+
+For a local reproduction see [the uninstrumented example](../examples/empty_append.py).
+The optional integration test uses Spark 4.1.3, Java 17, Iceberg's Spark 4.1
+runtime 1.11.0 and a PostgreSQL JDBC driver. Use a disposable local PostgreSQL
+database named `postgres` with the current OS user and trusted loopback
+access. Point `REMEDIATOR_TEST_DSN` and `JR_TEST_PG_PORT` at that same server,
+set `JR_TEST_SPARK_JARS` to the comma-separated local Iceberg and JDBC jar
+paths, and run
+`JR_LOCAL_SPARK=1 python -m pytest -qs tests/test_verification.py -k local_observed_append`.
+This runs serial `local[1]` submissions using a separate schema per case.
+
+### Independent expectations
+
 The optional Python argument `expected_rows` is the independently known
 **output** count after filtering and aggregation. Use `expected_rows=0` for
 a legitimate empty or completely filtered batch, with a clean exit, one
