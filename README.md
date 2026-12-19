@@ -39,7 +39,8 @@ remediator diagnose examples/diagnose/failed.log --compare examples/diagnose/pre
 `diagnose` reads a local log or stdin (`-`). It points to evidence, suggests
 checks and leaves re-run safety unresolved. Add `--json` for a structured
 report. Try the [Python, shell, SQL, service and Spark examples](examples/diagnose/).
-No Airflow, Spark or Iceberg installation is needed.
+For a missing file, [compare a success and consult reviewed delivery cases](docs/casebook.md#compare-a-missing-delivery-with-two-reviewed-cases)
+without Airflow, Spark or Iceberg.
 
 To see the decision process, run `remediator demo`. It simulates three recorded
 failures with the real classifier and rules. Nothing is submitted or re-run.

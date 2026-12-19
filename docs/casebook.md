@@ -1,7 +1,7 @@
 # Which action resolved this batch failure?
 
-Use `python -m remediator.casebook` from the checkout when investigating a recurring
-failure. It reads one local JSON Lines file. It needs no database, scheduler, model,
+After installing the wheel, run `python -m remediator.casebook` from any directory.
+It reads one local JSON Lines file. It needs no database, scheduler, model,
 table format or service. Nobody consumes the answer automatically. It grants no
 permission to retry, makes no safety decision and changes no rules or training data.
 
@@ -11,7 +11,27 @@ that someone applied a particular action and checked the resulting business data
 against the failed input. Record that evidence separately. Never infer it from a
 green run the next morning.
 
-## Try two reviewed deliveries
+## Compare a missing delivery with two reviewed cases
+
+Suppose today's Python collector cannot open the orders file. Supply a comparable
+success yourself. These synthetic logs also work outside the checkout.
+
+```sh
+previous=$(mktemp)
+printf 'stage=ingest\ninput_rows=80\nsuccess\n' > "$previous"
+printf 'stage=ingest\nFileNotFoundError: orders.csv\n' | remediator diagnose - --compare "$previous"
+rm "$previous"
+```
+
+The new signal is a missing file. Today's row count is unknown. Check the date,
+path, permissions and producer manifest before concluding the delivery is late.
+See [more diagnostic examples](../examples/diagnose/README.md).
+
+There is no automatic handoff. For this example, a person verifies
+`source_missing`, maps the reported ingestion stage to the team's `collect`
+label, checks the destination is empty and gets **80 expected rows** from
+today's manifest. Never copy yesterday's count to fill a gap. If today's size
+is unknown, omit `--input-size 80` from the advice query to get a hold.
 
 Run in a POSIX shell with Python 3.10 or later. The confirmations below are synthetic.
 For real work, use a restricted local file with a single writer. Use opaque aliases

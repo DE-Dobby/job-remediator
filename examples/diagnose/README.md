@@ -22,6 +22,9 @@ Check what the driver collected or broadcast. The differences do not prove
 a cause. Supply the last comparable success yourself. The tool cannot verify
 that it succeeded, that a requested setting took effect or that writes are safe.
 
+For a Python collector, [compare a missing delivery with reviewed cases](../../docs/casebook.md#compare-a-missing-delivery-with-two-reviewed-cases).
+You supply the verified context to the casebook separately.
+
 ## Add a case
 
 Create a text file with the minimum synthetic output that reproduces the
