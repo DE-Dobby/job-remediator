@@ -1,6 +1,7 @@
 """Exercise the wrapper, SQL ledger and policy with a local Iceberg table."""
 
 # ruff: noqa: F811
+import itertools
 import json
 import os
 import sys
@@ -120,6 +121,7 @@ sys.exit(int(sys.argv[3]))
 @pytest.mark.parametrize(
     "rows,rc,version,expected,result",
     [
+        (ROWS, 0, "input-v2", ROWS, "verified"),
         (ROWS, 1, "input-v2", ROWS, "original confirmed"),
         ([], 0, "input-v2", ROWS, "missing output"),
         ([], 0, "input-v2", [], "verified"),
@@ -151,10 +153,12 @@ def test_fenced_retry(db, job, airflow, tmp_path, monkeypatch, conflict):
 
     submit, spec, _ = job
     # Simulated independent admission controller. Real driver has no receipt write access.
-    original = v.absence
+    original = v.Reader.read
 
-    def reject(proof, outputs):
-        monkeypatch.setattr(v, "absence", original)
+    def reject(self, proof, **kwargs):
+        if not kwargs.get("wait"):
+            return original(self, proof, **kwargs)
+        monkeypatch.setattr(v.Reader, "read", original)
         path = tmp_path / (proof["request"] + ".json")
         if not path.exists():
             path.write_text(
@@ -166,9 +170,9 @@ def test_fenced_retry(db, job, airflow, tmp_path, monkeypatch, conflict):
                     }
                 )
             )
-        return original(proof, outputs)
+        return original(self, proof, **kwargs)
 
-    monkeypatch.setattr(v, "absence", reject)
+    monkeypatch.setattr(v.Reader, "read", reject)
     _run, res = submit([], 1)
     assert not res.ok
     ti = SimpleNamespace(dag_id=DAG, task_id=TASK, run_id=RUN, try_number=1, map_index=-1)
@@ -202,34 +206,34 @@ def test_fenced_retry(db, job, airflow, tmp_path, monkeypatch, conflict):
 
 
 @needs_db
-@pytest.mark.parametrize("same_request", [True, False])
-def test_delayed_append(job, monkeypatch, same_request):
+@pytest.mark.parametrize("same_request,delay,budget", [(True, 1, 8), (False, 1, 8), (True, 20, 25)])
+def test_delayed_append(job, monkeypatch, same_request, delay, budget):
     import threading
 
     import pyarrow as pa
 
     submit, spec, table = job
-    spec["seconds"] = 8
-    original = v.probe
+    spec["seconds"] = budget
+    original = v.Reader.read
 
-    def delayed(proof, wait=False):
+    def delayed(self, proof, wait=False, **kwargs):
         if not wait:
-            return original(proof)
+            return original(self, proof, **kwargs)
         summary = {
             "jr-request": proof["request"] if same_request else "another-request",
             "jr-input": spec["version"],
             "spark.app.id": "local-1234567890123",
         }
         timer = threading.Timer(
-            1, lambda: table.append(pa.Table.from_pylist(ROWS), snapshot_properties=summary)
+            delay, lambda: table.append(pa.Table.from_pylist(ROWS), snapshot_properties=summary)
         )
         timer.start()
         try:
-            return original(proof, wait=True)
+            return original(self, proof, wait=True)
         finally:
             timer.join()
 
-    monkeypatch.setattr(v, "probe", delayed)
+    monkeypatch.setattr(v.Reader, "read", delayed)
     assert submit([], 1)[1].ok is same_request
     assert len(table.metadata.snapshots) == 1
 
@@ -245,7 +249,21 @@ def test_invalid_contract_never_launches(job, field, value):
 
 
 @needs_db
-def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch):
+@pytest.mark.parametrize("direct", [True, False])
+def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch, direct):
+    from remediator.jobtypes.spark import collector
+
+    if direct:
+        monkeypatch.setenv("REMEDIATOR_HISTORY_URL", "mock")
+        monkeypatch.setattr(
+            collector,
+            "history",
+            lambda path: (
+                {"attempts": [{"completed": True}]}
+                if path == "applications/local-1234567890123"
+                else []
+            ),
+        )
     from tests.test_spark_submit import BROADCAST
 
     monkeypatch.setattr(config, "WRITE_EVIDENCE", "on")
@@ -256,23 +274,182 @@ def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch):
     for r in records:
         if r["event"].startswith("spark| java.net.SocketException"):
             r["event"] = "spark| " + BROADCAST
-    records.insert(
-        -1,
-        dict(
-            records[0], event='spark-submit orders: writes {"state":"none","code":"no_write_query"}'
-        ),
-    )
+    if not direct:
+        records.insert(
+            -1,
+            dict(
+                records[0],
+                event='spark-submit orders: writes {"state":"none","code":"no_write_query"}',
+            ),
+        )
     path.write_text("\n".join(json.dumps(r) for r in records))
     decision = core.judge(run)
-    assert decision.retry and "driver.memory" in decision.applied, decision.reason
+    assert decision.retry is direct
+    if direct:
+        assert "driver.memory" in decision.applied, decision.reason
 
 
 @needs_db
 def test_unreadable_after_exit_never_verifies(db, job, monkeypatch):
-    probe = v.probe
+    probe = v.Reader.read
     monkeypatch.setattr(
-        v, "probe", lambda proof, wait=False: "verification unavailable" if wait else probe(proof)
+        v.Reader,
+        "read",
+        lambda self, proof, wait=False, **kw: (
+            "verification unavailable" if wait else probe(self, proof, **kw)
+        ),
     )
     run, res = job[0](ROWS)
     assert not res.ok and not core.judge(run).retry
     assert db["q"]("SELECT state FROM attempt") == [("FAILED",)]
+
+
+def test_observation_window_and_load(monkeypatch):
+    clock = [0.0]
+    reads = []
+    monkeypatch.setattr(
+        v,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)
+        ),
+    )
+    monkeypatch.setattr(v, "inspect_table", lambda proof: reads.append(clock[0]) or "pristine")
+    monkeypatch.delenv("REMEDIATOR_FINAL_RECEIPTS", raising=False)
+    for seconds in (2, 15, 25, 120):
+        clock[0] = 0
+        reads.clear()
+        data = {"contract": {"seconds": seconds}, "rc": 1}
+        assert v.observe(data, True, seconds) == "pristine"
+        assert len(reads) <= 60
+        assert all(b - a >= 0.249 for a, b in itertools.pairwise(reads))
+        assert seconds - 1.25 <= reads[-1] < seconds
+
+
+@needs_db
+@pytest.mark.parametrize("valid", [True, False])
+def test_receipt_during_poll(job, db, monkeypatch, tmp_path, valid):
+    import threading
+    import time
+
+    original = v.Reader.read
+    elapsed = []
+
+    def issue(self, proof, **kwargs):
+        if not kwargs.get("wait"):
+            return original(self, proof, **kwargs)
+        path = tmp_path / (proof["request"] + ".json")
+        contract = dict(proof["contract"])
+        if not valid:
+            contract["version"] += "-other"
+        receipt = {
+            "request": proof["request"],
+            "contract": contract,
+            "state": "terminal_absent_fenced_exclusive",
+        }
+        pending = tmp_path / "pending"
+        pending.write_text(json.dumps(receipt))
+        timer = threading.Timer(0.4, pending.rename, args=(path,))
+        start = time.monotonic()
+        timer.start()
+        try:
+            return original(self, proof, **kwargs)
+        finally:
+            timer.join()
+            elapsed.append(time.monotonic() - start)
+
+    monkeypatch.setattr(v.Reader, "read", issue)
+    run, result = job[0]([], 1)
+    assert not result.ok
+    proof = db["q"]("SELECT verification FROM attempt")[0][0]
+    assert bool(proof.get("authority")) is valid
+    assert (elapsed[0] < 3) is valid
+    assert core.judge(run).retry is valid
+    assert not job[2].refresh().metadata.snapshots
+
+
+@needs_db
+def test_post_deadline_comparison_does_not_recover(job, db):
+    import pyarrow as pa
+
+    submit, spec, table = job
+    spec["seconds"] = 3
+    run, res = submit([], 1)
+    assert not res.ok and not core.judge(run).retry
+    proof = db["q"]("SELECT verification FROM attempt")[0][0]
+    table.append(
+        pa.Table.from_pylist(ROWS),
+        snapshot_properties={
+            "jr-request": proof["request"],
+            "jr-input": spec["version"],
+            "spark.app.id": proof["app"],
+        },
+    )
+    assert v.probe(proof) == "complete"
+    assert db["q"]("SELECT state, verification->>'result' FROM attempt") == [("FAILED", "pristine")]
+    assert len(table.refresh().metadata.snapshots) == 1
+
+
+def test_stalled_verifier_killed(monkeypatch):
+    import subprocess
+    import time
+
+    launch = subprocess.Popen
+    children = []
+
+    def stalled(args, **kwargs):
+        child = launch([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(v.subprocess, "Popen", stalled)
+    start = time.monotonic()
+    assert v.probe({"contract": {"seconds": 2}}) == v.UNAVAILABLE
+    assert time.monotonic() - start < 2.25
+    assert children[0].poll() is not None
+
+
+@needs_db
+def test_external_write_overrides_exact_result(job, db, monkeypatch):
+    monkeypatch.setenv("REMEDIATOR_HISTORY_URL", "mock")
+    monkeypatch.setattr(
+        spark_submit, "_history", lambda *args: {"sql_writes": [["iceberg_table", "x.y.z"]]}
+    )
+    run, result = job[0](ROWS)
+    assert not result.ok and not core.judge(run).retry
+    assert db["q"]("SELECT verification->>'result' FROM attempt") == [("undeclared Spark write",)]
+    assert len(job[2].refresh().metadata.snapshots) == 1
+
+
+@pytest.mark.parametrize("field", ["request", "version", "table_uuid", "exclusive_final_append"])
+def test_exact_receipt_identity(tmp_path, monkeypatch, field):
+    monkeypatch.setenv("REMEDIATOR_FINAL_RECEIPTS", str(tmp_path))
+    proof = {
+        "request": "a" * 32,
+        "contract": {
+            "version": "v1",
+            "table_uuid": "t",
+            "exclusive_final_append": True,
+        },
+    }
+    receipt = json.loads(json.dumps(proof))
+    receipt["state"] = "terminal_absent_fenced_exclusive"
+    if field == "request":
+        receipt[field] = "b" * 32
+    else:
+        receipt["contract"][field] = 1 if field == "exclusive_final_append" else "other"
+    (tmp_path / (proof["request"] + ".json")).write_text(json.dumps(receipt))
+    assert not v.receipt_matches(proof)
+
+
+def test_receipt_rejects_duplicate_fields_and_links(tmp_path, monkeypatch):
+    monkeypatch.setenv("REMEDIATOR_FINAL_RECEIPTS", str(tmp_path))
+    proof = {"request": "a" * 32, "contract": {"version": "v1"}}
+    payload = json.dumps({**proof, "state": "terminal_absent_fenced_exclusive"})
+    path = tmp_path / (proof["request"] + ".json")
+    path.write_text('{"request":"old",' + payload[1:])
+    assert not v.receipt_matches(proof)
+    path.rename(tmp_path / "other")
+    (tmp_path / "other").write_text(payload)
+    path.symlink_to(tmp_path / "other")
+    assert not v.receipt_matches(proof)

@@ -336,3 +336,19 @@ def test_only_a_job_that_did_not_complete_is_read(monkeypatch, state, read):
     assert ("writes" in ev) == read
     if read:
         assert ev["writes"]["code"] == "no_write_query"
+
+
+def test_early_completion_backoff(monkeypatch):
+    clock = [0.0]
+    delays = []
+
+    def sleep(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(collector.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(collector.time, "sleep", sleep)
+    monkeypatch.setattr(collector, "history", lambda path: (
+        {"attempts": [{"completed": False}]} if path.endswith("spark-1") else []))
+    assert collector.write_signals("spark-1", "", wait_s=7, early=True)["code"] == "event_log_incomplete"
+    assert delays == [0.25, 0.5, 1, 2, 3, 0.25]

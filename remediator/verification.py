@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import socket
+import stat
 import subprocess
 import sys
 import time
@@ -79,30 +81,84 @@ def inspect_table(proof):
     ):
         return "writer or input unverified"
     rows = table.scan(snapshot_id=snap.snapshot_id).to_arrow().to_pylist()
-    if digest(rows) != spec["expected"]:
+    if not rows or digest(rows) != spec["expected"]:
         return "output multiset mismatch"
     table.refresh()
-    if table.current_snapshot() != snap or str(table.metadata.table_uuid) != spec["table_uuid"]:
+    if (
+        table.current_snapshot() != snap
+        or str(table.metadata.table_uuid) != spec["table_uuid"]
+        or len(table.metadata.snapshots) != 1
+        or len(table.metadata.snapshot_log) != 1
+        or getattr(table.metadata, "last_sequence_number", 1) != 1
+    ):
         return "table changed during scan"
     return "complete"
 
 
+UNAVAILABLE = "verification unavailable or timed out"
+MAX_READS = 60
+
+
+class Reader:
+    """Reuse imports across one submission, never a table or catalog handle."""
+
+    process = None
+    channel = None
+
+    def close(self):
+        if self.channel is not None:
+            self.channel.close()
+            self.channel = None
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.kill()
+            self.process.wait()
+            self.process = None
+
+    def read(self, proof, *, preflight=False, wait=False):
+        deadline = time.monotonic() + proof["contract"]["seconds"]
+
+        def remaining():
+            # Leave time for forced cleanup, including on startup or scan stalls.
+            left = deadline - time.monotonic() - 0.1
+            if left <= 0:
+                raise TimeoutError
+            return left
+
+        try:
+            if self.process is None:
+                self.channel, peer = socket.socketpair()
+                with peer:
+                    self.process = subprocess.Popen(
+                        [sys.executable, "-m", "remediator.verification"],
+                        stdin=peer,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+            payload = json.dumps([proof, preflight, wait, deadline]).encode() + b"\n"
+            self.channel.settimeout(remaining())
+            self.channel.sendall(payload)
+            response = b""
+            while not response.endswith(b"\n"):
+                self.channel.settimeout(remaining())
+                part = self.channel.recv(512)
+                if not part or len(response) + len(part) > 512:
+                    raise ValueError("invalid verifier response")
+                response += part
+            result = json.loads(response)
+            if preflight and result == "pristine" and time.monotonic() < deadline:
+                return result
+            if self.process.wait(timeout=remaining()) != 0:
+                result = UNAVAILABLE
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            result = UNAVAILABLE
+        self.close()
+        return result if time.monotonic() < deadline else UNAVAILABLE
+
+
 def probe(proof, wait=False):
-    # Keep catalog I/O, retries and native Arrow reads under one wall-clock limit.
-    try:
-        p = subprocess.run(
-            [sys.executable, "-m", "remediator.verification"],
-            input=json.dumps([proof, wait]),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=proof["contract"]["seconds"],
-        )
-        if p.returncode == 0:
-            return p.stdout.strip().splitlines()[-1]
-    except (OSError, subprocess.TimeoutExpired, IndexError):
-        pass
-    return "verification unavailable or timed out"
+    with closing(Reader()) as reader:
+        return reader.read(proof, wait=wait)
 
 
 def save(conn, ids, run, proof, reserve=False):
@@ -137,25 +193,41 @@ def absence(proof, outputs):
     """A trusted independent coordinator can certify permanent rejection."""
     if not matches(outputs, proof) or proof["result"] != "pristine" or not proof.get("rc"):
         return False
+    return receipt_matches(proof) and probe(proof) == "pristine"
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate receipt field")
+    return result
+
+
+def receipt_matches(proof):
     directory = os.getenv("REMEDIATOR_FINAL_RECEIPTS")
-    if not directory:
+    if not directory or not re.fullmatch("[a-f0-9]{32}", proof["request"]):
         return False
+    path = Path(directory) / (proof["request"] + ".json")
     try:
-        receipt = json.loads((Path(directory) / (proof["request"] + ".json")).read_text())
-    except (OSError, ValueError):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                return False
+            payload = f.read(65537)
+            if len(payload) != info.st_size:
+                return False
+            receipt = json.loads(payload, object_pairs_hook=_unique_fields)
+    except (OSError, ValueError, RecursionError):
         return False
-    return (
-        receipt
-        == {
-            "request": proof["request"],
-            "contract": proof["contract"],
-            "state": "terminal_absent_fenced_exclusive",
-        }
-        and probe(proof) == "pristine"
-    )
+    expected = {
+        "request": proof["request"],
+        "contract": proof["contract"],
+        "state": "terminal_absent_fenced_exclusive",
+    }
+    return json.dumps(receipt, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
-def prepare(run, contract, deploy_mode):
+def prepare(run, contract, deploy_mode, reader):
     from dataclasses import replace
 
     with closing(ledger.connect()) as conn:
@@ -217,17 +289,32 @@ def prepare(run, contract, deploy_mode):
                     or prev["outputs"] != outputs
                 ):
                     raise ValueError("retry not checked or contract changed")
-            if prev.get("authority") and not absence(prev, outputs):
-                raise ValueError("final receipt unavailable")
-        if probe(proof) != "pristine":
+            # The preflight below rechecks the same table after the receipt.
+            if prev.get("authority"):
+                if not receipt_matches(prev):
+                    raise ValueError("final receipt unavailable")
+            elif prev.get("prewrite") not in ("no_write_query", "write_stage_not_started"):
+                raise ValueError("missing pre-write proof")
+        if reader.read(proof, preflight=True) != "pristine":
             raise ValueError("target not pristine or unavailable")
         save(conn, ids, run, proof)
         return proof
 
 
-def finish(run, proof, app, rc, emit, lines, history):
+def finish(run, proof, app, rc, emit, lines, history, reader):
     proof.update(app=app, rc=rc)
-    result = probe(proof, wait=True)
+    writes = (history or {}).get("write_evidence") or {}
+    if (
+        rc
+        and app
+        and writes.get("state") == "none"
+        and writes.get("code") in ("no_write_query", "write_stage_not_started")
+    ):
+        proof["prewrite"] = writes["code"]
+    result = reader.read(proof, wait=True) if rc is not None else UNAVAILABLE
+    if result == "fenced pristine":
+        proof["authority"] = True
+        result = "pristine"
     with closing(ledger.connect()) as conn:
         ids = ledger.ensure_run(conn, run)
         outputs = ledger.job_outputs(conn, ids.job_id, ledger.now(conn))
@@ -248,27 +335,48 @@ def finish(run, proof, app, rc, emit, lines, history):
             proof["outcome"] = (
                 "original confirmed" if rc else "retry verified" if run.attempt > 1 else "verified"
             )
-        elif result == "pristine":
-            proof["authority"] = absence(proof, outputs)
+        elif result == "pristine" and not proof.get("authority") and not proof.get("prewrite"):
+            emit(
+                "remediator: unresolved append, compare request and snapshot or verify "
+                "permanent rejection and exclusive fence before retry"
+            )
         save(conn, ids, run, proof)
     emit(f"remediator: output verification {proof.get('outcome', result)} (driver rc={rc})")
     return 0 if result == "complete" else rc or 1
 
 
-if __name__ == "__main__":
-    data, poll = json.load(sys.stdin)
-    until = time.monotonic() + data["contract"]["seconds"] / 2
-    while True:
+def observe(data, poll, deadline):
+    # Reserve time for the final read, Arrow conversion and process shutdown.
+    stop = deadline - min(1.0, data["contract"]["seconds"] / 4)
+    interval = max(0.25, (stop - time.monotonic()) / (MAX_READS - 1))
+    for index in range(MAX_READS):
+        fenced = poll and data.get("rc") and receipt_matches(data)
         try:
             answer = inspect_table(data)
         except Exception:  # noqa: BLE001 - a catalog read can fail in any backend
             answer = "verification unavailable"
+        if answer == "pristine" and fenced:
+            return "fenced pristine"
+        remaining = stop - time.monotonic()
         if (
             not poll
             or answer not in ("pristine", "verification unavailable")
-            or time.monotonic() >= until
+            or remaining < 0.25
+            or data.get("prewrite")
             or (data["rc"] == 0 and data["contract"]["expected"] == digest([]))
+            or index == MAX_READS - 1
         ):
-            print(answer)
-            break
-        time.sleep(0.25)
+            return answer
+        time.sleep(min(interval, remaining))
+    return UNAVAILABLE
+
+
+if __name__ == "__main__":
+    # A private full-duplex channel keeps catalog stdout out of the protocol.
+    with socket.socket(fileno=0) as peer, peer.makefile("rb") as stream:
+        for line in stream:
+            data, first, poll, end = json.loads(line)
+            answer = observe(data, poll, end)
+            peer.sendall(json.dumps(answer).encode() + b"\n")
+            if not first or answer != "pristine":
+                break

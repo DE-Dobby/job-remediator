@@ -74,7 +74,7 @@ def load(manifest):
         target="lake.sales.orders_batch_42",
         table_uuid=manifest["table_uuid"],
         expected=manifest["expected"],
-        seconds=15,
+        seconds=25,
         exclusive_final_append=True,
     )
     result = spark_submit.submit(
@@ -108,18 +108,54 @@ application ID in the captured driver tail. An empty no-op requires a clean exit
 the matching marker and a pristine table. For an append, the reader requires the
 sole current root append, matching request, version and Spark application ID,
 and the entire expected multiset. A later attempt cannot supply that evidence.
-The wrapper polls a pristine table after driver exit for about half of `seconds`
-and limits each catalog subprocess to `seconds` (integer 2–120). Allow additional
-task time for preflight, History Server collection, rechecks and process startup.
+
+## Time and load limits
+
+Verification is off unless the wrapper receives the contract. The required
+`seconds` field (integer 2–120, no default) limits **each verification phase**.
+Use 25 for a potential 20-second delay when the remaining task budget allows
+for the scan and all other work. Do not change a contract between attempts.
+
+* Preflight starts one isolated reader and requires an immediate pristine
+  result. The reader stays idle during Spark execution to reuse loaded modules.
+  Budget memory for this process alongside Spark. It opens the catalog afresh
+  on each inspection and exits after the post-driver phase.
+* Post-driver polling starts after History Server collection. A monotonic
+  deadline includes IPC, any startup, reads, full scan and process exit.
+  One-shot rechecks at judgment and dispatch each have their own deadline.
+  A late response is discarded. The parent reserves 100 ms for forced cleanup
+  and reaps the child. OS process creation or uninterruptible I/O may still
+  delay return, so also configure a scheduler execution timeout.
+* The old polling loop used only half the budget (about 7.5 s for 15).
+  The reader now stops scheduling polls with roughly one second left
+  (one quarter of shorter budgets). It waits at least 250 ms between
+  inspections, spreading up to 60 inspections across the window. A matching
+  scan also refreshes the table. These limits count inspections, not backend
+  requests or catalog library retries. Completion, mismatched data and
+  proved pre-write failures need no further polls after a conclusive read.
+  An unconfirmed nonempty result can take longer than in earlier releases.
+* Spark execution, ledger access, History Server requests and scheduler hooks
+  are outside the catalog budget. Allow time for all of them. Verified jobs
+  recheck an incomplete History Server application after 0.25, 0.5, 1 and 2
+  seconds, then every 3 seconds within `REMEDIATOR_HISTORY_WAIT_S` (default 20).
+  HTTP calls have separate timeouts. An incomplete history cannot certify
+  that a write never started.
+
 A full Arrow scan and sorted records use memory proportional to the output
-and O(n log n) sorting time. Use this for bounded exports.
+and O(n log n) sorting time. Use this for bounded exports. An empty snapshot
+is rejected. An intentional empty result must take the no-op path above.
 
 ## Optional final rejection evidence
 
 Iceberg and a connection reset alone cannot certify that an in-flight request
 will never commit. Without additional evidence ambiguous failures remain held.
-Ordinary pre-write failures such as memory exhaustion can still use the existing
-History Server proof, commit check and adjustment rules.
+For a pre-write retry the wrapper must persist evidence from the completed
+History Server record for the unique application (`no_write_query` or
+`write_stage_not_started`). Judgment and dispatch require matching evidence
+and retain the commit check, policy and adjustment rules. A task log or
+memory error alone is insufficient. Attempts from an older wrapper without
+the new evidence can be held. Connection loss and unknown commit state still
+require authoritative rejection to retry.
 
 For automatic retry of a lost request, an independent authoritative writer
 gateway must track the submitted `jr-request` and enforce exclusive ownership
@@ -132,7 +168,10 @@ approval, empty lookup or client error is a rejection certificate.
 Configure `REMEDIATOR_FINAL_RECEIPTS` as a trusted local directory on workers and
 judges. Only the authority may write it. Give the job and the remediator no write
 access. The authority must atomically publish a small immutable regular file
-named `<request>.json` by the end of post-exit polling. It can correlate the
+named `<request>.json` (at most 64 KiB, no symlink) before the last poll.
+Each poll checks the receipt before reading the table. A matching receipt
+and a subsequent pristine read end the wait immediately. Malformed or stale
+receipts cannot grant permission. The authority can correlate the
 request with the registered contract in `attempt.verification`. The exact JSON
 payload is given by this Python expression.
 
@@ -161,3 +200,32 @@ FROM attempt WHERE verification IS NOT NULL ORDER BY job_run_id, try_number;
 returns normally to the task and never sets Airflow state. Missing, incorrect
 or unverifiable output prevents success and override promotion. Raising on a
 failed result lets Remediate record the hold and send its normal notification.
+
+
+For a held attempt, check the immutable input and table UUID, then compare
+the original request and application against the current snapshot. With a
+trusted, unchanged `attempt.verification` JSON object loaded as `proof` from
+that specific attempt, run a single read-only comparison on the worker.
+
+```python
+from remediator.verification import probe
+print(probe(proof))
+```
+
+A later `complete` here means the original append is visible and exact now.
+Count it separately from in-window recovery. This comparison changes neither
+the ledger nor Airflow and cannot validate an empty no-op or other side
+effects. A pristine read cannot distinguish loss from delay. Check the
+authoritative gateway for permanent rejection and exclusive ownership.
+If no guarantee exists, keep the hold. Never clear the task or submit a
+replacement on the strength of this comparison.
+
+## Local regression
+
+Use a dedicated disposable PostgreSQL database via `REMEDIATOR_TEST_DSN`,
+the test requirements and the supported Airflow SDK. Run
+`python -m pytest -q tests/test_verification.py tests/test_write_evidence.py --durations=15`.
+The integration tests use a local SQLite Iceberg catalog, a subprocess Python
+driver, simulated gateway receipts and simulated History Server and scheduler
+responses. The delayed append case includes a real 20-second timer. These
+tests do not measure a Spark deployment or establish gateway enforcement.

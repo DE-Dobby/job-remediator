@@ -75,6 +75,8 @@ def evidence(run, row, outputs):
             return True, "terminal rejection and exclusive fence confirmed"
         if row["error_code"] in ("connection_lost", "commit_state_unknown"):
             return False, "late commit unresolved"
+        if proof.get("prewrite") != w["code"]:
+            return False, "pre-write evidence missing or changed"
     checks = [o for o in outputs if o["commit_check"] is not None]
     answer = "no configured commit check"
     if checks:

@@ -35,6 +35,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 
 from remediator import config, core, verification as checks
@@ -335,7 +336,7 @@ def _interesting(line: str) -> bool:
             or bool(collector.COMMIT_END_RE.search(line)))
 
 
-def _history(name: str, app_id: str | None, tail: str, url: str, emit) -> dict | None:
+def _history(name: str, app_id: str | None, tail: str, url: str, emit, verified=False) -> dict | None:
     """Read the History Server's record of the run and put it in the log. Never raises."""
     from remediator.jobtypes.spark import collector
     if not app_id:
@@ -343,8 +344,13 @@ def _history(name: str, app_id: str | None, tail: str, url: str, emit) -> dict |
     keep = config.HISTORY_URL
     config.HISTORY_URL = url.rstrip("/")
     try:
+        writes = None
+        if verified and config.WRITE_EVIDENCE == "on":
+            # Read declared targets after the wait for the final event log.
+            writes = collector.write_signals(app_id, tail, early=True)
         hist = collector.history_signals(app_id)
-        writes = collector.write_signals(app_id, tail) if config.WRITE_EVIDENCE == "on" else None
+        if not verified and config.WRITE_EVIDENCE == "on":
+            writes = collector.write_signals(app_id, tail)
     except Exception as exc:                   # noqa: BLE001
         emit(f"spark-submit {name}: history unreadable ({type(exc).__name__})")
         return
@@ -355,7 +361,7 @@ def _history(name: str, app_id: str | None, tail: str, url: str, emit) -> dict |
     emit(f"spark-submit {name}: history {json.dumps({**hist, 'sql_ops': hist['sql_ops'][:50]})}")
     if writes:
         emit(f"spark-submit {name}: writes {json.dumps(writes)}")
-    return hist
+    return {**hist, "write_evidence": writes}
 
 
 def submit(job: str | None, args: list[str], context=None, *, spark_submit: str | None = None,
@@ -408,61 +414,62 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     program = spark_submit or os.environ.get("SPARK_SUBMIT") or "spark-submit"
     cfg = redact(config_of(parse(cmd_args)))
     emit(f"spark-submit {name}: conf {json.dumps(cfg, sort_keys=True)}")
-    proof = None
-    if verification is not None:
+    with closing(checks.Reader()) as reader:
+        proof = None
+        if verification is not None:
+            try:
+                proof = checks.prepare(run, verification, cfg.get("deploy_mode"), reader)
+                extra["JR_REQUEST"] = proof["request"]
+            except checks.ContractRequired:
+                raise
+            except Exception as exc:
+                emit(f"remediator: output unverified, submission held ({type(exc).__name__})")
+                emit(f"spark-submit {name}: rc=1 0s")
+                core.record_attempt(run, settings, succeeded=False, log=emit)
+                return Result(1, 0, settings, [])
+        command = [program, *cmd_args]
+        emit(f"spark-submit {name}: running {shlex.join(command[:1] + _safe(cmd_args))}")
+        started, kept, rc = time.monotonic(), collections.deque(maxlen=KEEP_LINES), None
+        proc = None
         try:
-            proof = checks.prepare(run, verification, cfg.get("deploy_mode"))
-            extra["JR_REQUEST"] = proof["request"]
-        except checks.ContractRequired:
-            raise
-        except Exception as exc:
-            emit(f"remediator: output unverified, submission held ({type(exc).__name__})")
-            emit(f"spark-submit {name}: rc=1 0s")
-            core.record_attempt(run, settings, succeeded=False, log=emit)
-            return Result(1, 0, settings, [])
-    command = [program, *cmd_args]
-    emit(f"spark-submit {name}: running {shlex.join(command[:1] + _safe(cmd_args))}")
-    started, kept, rc = time.monotonic(), collections.deque(maxlen=KEEP_LINES), None
-    proc = None
-    try:
-        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors="replace", bufsize=1,
-                                env={**(os.environ if env is None else env), **extra})
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            if echo:
-                emit(line)
-            if line and _interesting(line):
-                kept.append(line[:LINE_MAX - len(PREFIX)])
-        rc = proc.wait()
-    except OSError as exc:
-        emit(f"spark-submit {name}: could not start {program}: {exc}")
-    finally:
-        if proc is not None and proc.poll() is None:       # the task was killed
-            proc.terminate()
-    seconds = int(time.monotonic() - started)
-    tail = "\n".join(kept)
-    for line in kept:
-        emit(PREFIX + tasklog.scrub(line))
-    app = APP_ID.search(tail)
-    url = history_url or config.get("REMEDIATOR_HISTORY_URL")
-    history = None
-    if url:
-        history = _history(name, app.group(1) if app else None, tail, url, emit)
-    if proof:
-        ids = set(APP_ID.findall(tail))
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, errors="replace", bufsize=1,
+                                    env={**(os.environ if env is None else env), **extra})
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if echo:
+                    emit(line)
+                if line and _interesting(line):
+                    kept.append(line[:LINE_MAX - len(PREFIX)])
+            rc = proc.wait()
+        except OSError as exc:
+            emit(f"spark-submit {name}: could not start {program}: {exc}")
+        finally:
+            if proc is not None and proc.poll() is None:       # the task was killed
+                proc.terminate()
+        seconds = int(time.monotonic() - started)
+        tail = "\n".join(kept)
+        for line in kept:
+            emit(PREFIX + tasklog.scrub(line))
+        app = APP_ID.search(tail)
+        url = history_url or config.get("REMEDIATOR_HISTORY_URL")
+        history = None
+        if url:
+            history = _history(name, app.group(1) if app else None, tail, url, emit, bool(proof))
+        if proof:
+            ids = set(APP_ID.findall(tail))
+            try:
+                rc = checks.finish(run, proof, ids.pop() if len(ids) == 1 else None, rc, emit,
+                                   tail.splitlines(), history, reader)
+            except Exception as exc:
+                emit(f"remediator: output unverified ({type(exc).__name__})")
+                rc = 1
+        emit(f"spark-submit {name}: rc={rc} {seconds}s")
         try:
-            rc = checks.finish(run, proof, ids.pop() if len(ids) == 1 else None, rc, emit,
-                               tail.splitlines(), history)
-        except Exception as exc:
-            emit(f"remediator: output unverified ({type(exc).__name__})")
-            rc = 1
-    emit(f"spark-submit {name}: rc={rc} {seconds}s")
-    try:
-        core.record_attempt(run, settings, succeeded=rc == 0, log=emit)
-    except Exception as exc:                   # noqa: BLE001 - bookkeeping never changes the outcome
-        emit(f"remediator: could not record the attempt ({type(exc).__name__}: {exc})")
-    return Result(rc, seconds, settings, command, app.group(1) if app else None)
+            core.record_attempt(run, settings, succeeded=rc == 0, log=emit)
+        except Exception as exc:                   # noqa: BLE001 - bookkeeping never changes the outcome
+            emit(f"remediator: could not record the attempt ({type(exc).__name__}: {exc})")
+        return Result(rc, seconds, settings, command, app.group(1) if app else None)
 
 
 def _safe(args: list[str]) -> list[str]:

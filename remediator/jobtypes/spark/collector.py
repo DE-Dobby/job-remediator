@@ -807,7 +807,8 @@ def write_evidence(app: dict | None, executions: list | None, jobs: list | None,
     return result("none", "write_stage_not_started" if reached else "no_write_query")
 
 
-def write_signals(app_id: str, log: str, wait_s: float | None = None) -> dict:
+def write_signals(app_id: str, log: str, wait_s: float | None = None, *,
+                  early: bool = False) -> dict:
     """Read what write_evidence() needs from the History Server.
 
     The History Server reads an event log some seconds after the driver closed it. An
@@ -817,9 +818,11 @@ def write_signals(app_id: str, log: str, wait_s: float | None = None) -> dict:
     wait_s = config.HISTORY_WAIT_S if wait_s is None else wait_s
     base = f"applications/{app_id}"
     app, deadline = history(base), time.monotonic() + wait_s
+    delay = 0.25 if early else 3.0
     while app and not all(a.get("completed") for a in app.get("attempts") or [{}]) \
             and time.monotonic() < deadline:
-        time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(3.0, delay * 2)
         app = history(base)
     executions: list | None = []
     for page in range(SQL_MAX_PAGES + 1):

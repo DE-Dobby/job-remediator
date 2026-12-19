@@ -882,9 +882,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 if ambiguous and not stepdown:
                     sug = {"action": rules.RETRY}
                     rule, retryable = {"action": rules.RETRY, "source": "final rejection"}, True
-            elif ambiguous or w["verdict"] != "none" or w["code"] not in (
-                    "no_write_query", "write_stage_not_started"):
-                hold = "output unverified: no final rejection or pre-write proof"
+            elif (ambiguous or proof.get("prewrite") != w["code"] or w["verdict"] != "none"
+                  or w["code"] not in ("no_write_query", "write_stage_not_started")):
+                hold = "output unverified: check request fence or complete pre-write history"
         if sug.get("action") == rules.RETRY_AFTER and sug.get("jitter_s"):
             # This failure's own wait, fixed by its identity. Set before anything is
             # stored, so the failure, the candidate and the decision all carry it and
