@@ -61,6 +61,45 @@ class BatchExchangeTests(unittest.TestCase):
     def operations(self):
         return [r["op"] for r in self.requests]
 
+    def test_complete_delivery_uses_constant_size_confirmation(self):
+        rows = [[str(i), i] for i in range(1000)]
+        self.sender.seal(rows, retain=True)
+        self.assertEqual(repair(self.receiver, rows), rows)
+        (request,) = self.requests
+        self.assertEqual(len(request["have"]), 64)
+        reply = self.sender.respond(pack(request), allowed=permit)
+        self.assertIsNone(json.loads(reply)["record"][0])
+        self.assertLess(len(reply), 512)
+        self.assertEqual(self.receiver.check(reversed(rows)), rows[::-1])
+        full = self.sender.respond(pack(self.requests[-1]), allowed=permit)
+        self.assertEqual(len(json.loads(json.loads(full)["record"][0])), len(rows))
+
+    def test_compact_reply_cannot_validate_a_different_delivery(self):
+        self.sender.seal(ROWS, retain=True)
+        self.receiver.check(ROWS)
+        reply = self.sender.respond(pack(self.requests[0]), allowed=permit)
+        receiver = Batch(self.consumer, JOB, DAY, exchange=lambda _: reply)
+        for delivery in (
+            [],
+            ROWS[:1],
+            ROWS[::-1],
+            [*ROWS, ROWS[0]],
+            [["z", 0], *ROWS[1:]],
+        ):
+            with self.subTest(received=delivery), self.assertRaises(BatchBlocked):
+                repair(receiver, delivery)
+        self.assertFalse((self.consumer / "staging.db").exists())
+
+    def test_sender_still_supports_a_full_manifest_request(self):
+        self.sender.seal(ROWS)
+        self.receiver.check(ROWS)
+        request = self.requests[0].copy()
+        request.pop("have")
+        reply = self.sender.respond(pack(request), allowed=permit)
+        self.assertIsInstance(json.loads(reply)["record"][0], str)
+        receiver = Batch(self.consumer, JOB, DAY, exchange=lambda _: reply)
+        self.assertEqual(receiver.check(ROWS), ROWS)
+
     def test_check_only_close_contains_no_rows(self):
         self.sender.seal(ROWS)
         self.assertEqual(self.receiver.check(reversed(ROWS)), ROWS[::-1])

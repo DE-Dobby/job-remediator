@@ -161,9 +161,9 @@ class Batch:
         except sqlite3.Error:
             raise BatchBlocked("source unavailable") from None
 
-    def _record(self, db):
+    def _record(self, db, pairs=()):
         if self._exchange is not None:
-            return self._channel.call(self._exchange, "close")["record"]
+            return self._channel.fetch_close(self._exchange, pairs)
         return db.execute(
             "SELECT entries,seal,retained,checksum FROM closes WHERE job=? AND day=?",
             self._partition,
@@ -199,6 +199,8 @@ class Batch:
             record = self._record(db)
             close = read_close(self.scope, record)
             if message["op"] == "close":
+                if message.get("have") == digest(record[0]):
+                    record = (None, *record[1:])
                 reply = self._channel.pack("close", record=record)
             else:
                 keys = message["keys"]
@@ -218,7 +220,7 @@ class Batch:
         originals = {}
         pairs = tuple(self._pairs(rows, originals))
         with self._reader() as db:
-            close = read_close(self.scope, self._record(db))
+            close = read_close(self.scope, self._record(db, pairs))
         check = source.compare(self.scope, pairs, close.proof)
         if not check.ok:
             raise BatchBlocked(check.reason)
@@ -245,7 +247,7 @@ class Batch:
         pairs = tuple(self._pairs(rows, originals))
         stage = SQLiteSink(self.root / "staging.db")
         with self._reader() as db:
-            close = read_close(self.scope, self._record(db))
+            close = read_close(self.scope, self._record(db, pairs))
             if not close.retained:
                 raise BatchBlocked("retention not enabled")
             if self._exchange is not None:

@@ -131,6 +131,10 @@ class Channel:
             op = msg.get("op")
             if op == "close":
                 fields = {"record"} if reply else set()
+                if not reply and "have" in msg:
+                    if type(msg["have"]) is not str or len(msg["have"]) != 64:
+                        raise ValueError
+                    fields.add("have")
             elif op == "rows":
                 fields = {"checksum", "rows" if reply else "keys"}
             else:
@@ -150,6 +154,17 @@ class Channel:
         if reply["op"] != op or reply.get("checksum") != fields.get("checksum"):
             raise BatchBlocked("wrong exchange reply")
         return reply
+
+    def fetch_close(self, exchange, pairs):
+        # A matching ordered manifest can be reconstructed locally. Its seal
+        # and checksum still come from the producer and are verified as usual.
+        entries = encode(
+            [(source.fingerprint(k), source.fingerprint(v)) for k, v in pairs]
+        )
+        record = self.call(exchange, "close", have=digest(entries))["record"]
+        if type(record) is list and len(record) == 4 and record[0] is None:
+            record[0] = entries
+        return record
 
 
 def verify_requested(close, checksum, keys):

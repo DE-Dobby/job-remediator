@@ -113,8 +113,11 @@ write_orders(rows)
 ```
 
 * For verification alone, omit `retain=True` and use `batch.check(delivered_rows)`.
-  Both methods fetch a manifest containing a pair of fingerprints per row.
-  Its size grows with the batch and may exceed the size of short rows.
+  Both methods first send a digest of the received rows in delivery order.
+  An exact match needs only a small confirmation. The receiver reconstructs
+  the manifest and verifies the sender's seal and checksum. A mismatch,
+  including a change in order, returns the full manifest containing a pair
+  of fingerprints per row. Its size may exceed the size of short rows.
   Verification performs no archive reads and writes no consumer state.
 * Recovery requests only the missing keys. A complete delivery needs one
   exchange. A partial one normally needs two. A lost row reply can cause a
