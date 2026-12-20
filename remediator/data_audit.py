@@ -1,13 +1,13 @@
 """Compare one closed partition with its independent publication."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Context, localcontext
 from typing import Callable, Iterable, Mapping
 
-from .bad_records import CSV, Schema, _Budget, _Hold, _label, _records, _stamp
+from .bad_records import CSV, Limits, Schema, _Budget, _Hold, _label, _records, _stamp
 
 
 @dataclass(frozen=True)
@@ -76,37 +76,47 @@ def _read(source, schema, budget):
             yield row
 
 
-def _group(source, schema, aggregate=False):
-    grouped = defaultdict(Counter)
-    for row in _read(source, schema, _Budget()):
-        key = schema.key(row)
-        if aggregate:
-            grouped[key][()] += row[-1]
-        else:
-            grouped[key][row] += 1
+def _reference(rows, schema, aggregate):
     if aggregate:
-        for key, total in grouped.items():
-            grouped[key] = Counter({key + (total[()],): 1})
-    return grouped
+        totals = Counter()
+        for row in rows:
+            totals[row[:-1]] += row[-1]
+        return Counter(key + (amount,) for key, amount in totals.items())
+    counts = Counter()
+    seen = set()
+    for row in rows:
+        if schema.unique:
+            key = schema.key(row)
+            if key in seen:
+                raise _Hold("inspect_reference_keys")
+            seen.add(key)
+        counts[row] += 1
+    return counts
 
 
-def _compare(expected, actual, evidence, unique):
-    missing = extra = duplicate = changed = 0
-    for key in expected.keys() | actual.keys():
-        want, got = expected.get(key, Counter()), actual.get(key, Counter())
-        if unique and want.total() > 1:
-            raise _Hold("inspect_reference_keys")
-        deficit, surplus = (want - got).total(), got - want
+def _compare(balance, actual, evidence, schema, unique):
+    # Consume the publication once. Positive counts are missing exact rows,
+    # negative counts are surplus. Keep zeros to recognize excess copies.
+    seen = set()
+    duplicate = 0
+    for row in actual:
         if unique:
-            duplicate += max(0, got.total() - 1)
-        else:
-            duplicate += sum(n if row in want else n - 1 for row, n in surplus.items())
-        # Repeated surplus can also replace a missing
-        # value, so report duplicate evidence separately from net excess.
-        replacements = min(deficit, surplus.total())
-        changed += replacements
-        missing += deficit - replacements
-        extra += surplus.total() - replacements
+            key = schema.key(row)
+            duplicate += key in seen
+            seen.add(key)
+        elif row in balance and balance[row] <= 0:
+            duplicate += 1
+        balance[row] -= 1
+
+    net = Counter()
+    deficit = 0
+    for row, count in balance.items():
+        if count:
+            net[schema.key(row)] += count
+            deficit += max(count, 0)
+    missing = sum(n for n in net.values() if n > 0)
+    extra = -sum(n for n in net.values() if n < 0)
+    changed = deficit - missing
     stale = evidence.input_version != evidence.used_version
     if missing or extra or changed or stale:
         return Audit("difference", "review_correction", evidence,
@@ -115,7 +125,8 @@ def _compare(expected, actual, evidence, unique):
 
 
 def audit(schema: Schema, reference: Rows, published: Rows,
-          observe: Callable[[], Evidence], *, rule: str) -> Audit:
+          observe: Callable[[], Evidence], *, rule: str,
+          limits: Limits | None = None) -> Audit:
     """Observe both generations before and after consuming bounded snapshots."""
     evidence = None
     try:
@@ -136,16 +147,18 @@ def audit(schema: Schema, reference: Rows, published: Rows,
         stamps = [_stamp(f) for f in files]
         if reference is published or len({s[:2] for s in stamps}) != len(files):
             raise _Hold("verify_independence")
-        # 64 integral + 64 fractional digits and at most five carry digits.
+        limits = Limits() if limits is None else limits
+        # 64 integral + 64 fractional digits and at most six carry digits.
         with localcontext(Context(prec=140)):
-            expected = _group(reference, schema, aggregate)
-            actual = _group(published, schema)
+            expected = _reference(_read(reference, schema, _Budget(limits)), schema, aggregate)
+            actual = _read(published, schema, _Budget(limits))
+            result = _compare(expected, actual, before, schema, aggregate or schema.unique)
         after = observe()
         if (type(after) is not Evidence or before != after
                 or not all(v is True for v in (after.closed, after.committed, after.consistent))
                 or stamps != [_stamp(f) for f in files]):
             raise _Hold("refresh_snapshot")
-        return _compare(expected, actual, before, aggregate or schema.unique)
+        return result
     except _Hold as exc:
         return Audit("unknown", str(exc), evidence)
     except Exception:

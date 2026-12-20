@@ -18,6 +18,21 @@ MAX_FILES = 128
 MAX_FIELD = 64_000
 
 
+@dataclass(frozen=True)
+class Limits:
+    """Per audit side or per inspection batch. Only trusted callers set limits."""
+    rows: int = field(default_factory=lambda: MAX_ROWS)
+    cells: int = field(default_factory=lambda: MAX_CELLS)
+    bytes: int = field(default_factory=lambda: MAX_BYTES)
+    files: int = field(default_factory=lambda: MAX_FILES)
+
+    def __post_init__(self):
+        for value, ceiling in ((self.rows, 250_000), (self.cells, 1_000_000),
+                               (self.bytes, 32 * 1024 * 1024), (self.files, 2048)):
+            if type(value) is not int or not 1 <= value <= ceiling:
+                raise ValueError("invalid resource limit")
+
+
 def _label(value):
     return isinstance(value, str) and re.fullmatch(r"[\w.:+-]{1,128}", value)
 
@@ -131,14 +146,20 @@ def _parse(c, raw, csv_input):
 
 @dataclass
 class _Budget:
-    remaining: int = field(default_factory=lambda: MAX_BYTES)
+    limits: Limits
+    remaining: int = field(init=False)
     rows: int = 0
     cells: int = 0
+
+    def __post_init__(self):
+        if type(self.limits) is not Limits:
+            raise ValueError("expected Limits")
+        self.remaining = self.limits.bytes
 
     def convert(self, schema, values, csv_input=False):
         self.rows += 1
         self.cells += len(schema.columns)
-        if self.rows > MAX_ROWS or self.cells > MAX_CELLS:
+        if self.rows > self.limits.rows or self.cells > self.limits.cells:
             raise _Hold("limit")
         if len(values) != len(schema.columns):
             return (), [((), "width")]
@@ -231,20 +252,23 @@ def _records(source, schema, budget):
         raise _Hold("csv_or_limit") from None
 
 
-def _scan(files, schema, separate):
-    budget = _Budget()
+def _scan(files, schema, separate, limits):
+    budget = _Budget(Limits() if limits is None else limits)
     issues, accepted, seen, groups = [], {}, {}, {}
     rejected = set()
     current = Location("batch")
     try:
-        if not 1 <= len(files) <= MAX_FILES or len({f.alias for f in files}) != len(files):
+        if len(files) > budget.limits.files:
+            raise _Hold("limit")
+        if not files or len({f.alias for f in files}) != len(files):
             raise _Hold("inventory")
-        stamps = []
+        stamps, identities = [], set()
         for source in files:
             current = Location(source.alias)
             stamp = _stamp(source)
-            if any(prev[:2] == stamp[:2] for prev in stamps):
+            if stamp[:2] in identities:
                 raise _Hold("inventory")
+            identities.add(stamp[:2])
             stamps.append(stamp)
         for source in files:
             current = Location(source.alias)
@@ -276,15 +300,17 @@ def _scan(files, schema, separate):
     return Report("invalid" if issues else "valid", tuple(issues), budget.rows, len(rejected)), rows
 
 
-def inspect_csv(files: tuple[CSV, ...], schema: Schema) -> Report:
-    return _scan(files, schema, False)[0]
+def inspect_csv(files: tuple[CSV, ...], schema: Schema, *,
+                limits: Limits | None = None) -> Report:
+    return _scan(files, schema, False, limits)[0]
 
 
-def separate_csv(files: tuple[CSV, ...], schema: Schema, *, allow_partial=False) -> Partial:
+def separate_csv(files: tuple[CSV, ...], schema: Schema, *, allow_partial=False,
+                 limits: Limits | None = None) -> Partial:
     """Explicit sensitive output, never a completed publication."""
     if allow_partial is not True:
         raise PermissionError("partial output disabled")
-    report, rows = _scan(files, schema, True)
+    report, rows = _scan(files, schema, True, limits)
     if report.status != "invalid" or any(i.reason == "width" for i in report.issues):
         return Partial(Report("hold", report.issues, report.records, report.rejected), ())
     return Partial(Report("incomplete", report.issues, report.records, report.rejected), rows)

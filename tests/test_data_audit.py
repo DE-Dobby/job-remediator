@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from remediator.bad_records import CSV, Column, Schema
+from remediator.bad_records import CSV, Column, Limits, Schema
 from remediator.data_audit import Evidence, audit
 
 
@@ -112,3 +112,18 @@ class AuditTests(unittest.TestCase):
                            lambda: db.execute("SELECT * FROM totals"),
                            lambda: replace(self.evidence, rule="sum"), rule="sum")
             self.assertEqual(result.status, "match")
+
+    def test_each_side_has_its_own_budget(self):
+        def rows():
+            yield dict(store="a", day="2025-02-01", amount=1)
+
+        result = audit(self.schema, rows, lambda: rows(), lambda: self.evidence,
+                       rule="copy", limits=Limits(rows=1, cells=3))
+        self.assertEqual(result.status, "match")
+        result = audit(self.schema, rows, lambda: list(rows()) * 2, lambda: self.evidence,
+                       rule="copy", limits=Limits(rows=1))
+        self.assertEqual((result.status, result.action, result.affected), ("unknown", "limit", ()))
+
+    def test_surplus_distinct_and_repeated(self):
+        result = self.compare([("a", 1), ("a", 2)], [("a", 3), ("a", 3), ("b", 1)])
+        self.assertEqual((result.changed, result.duplicate, result.extra), (2, 1, 1))
