@@ -138,7 +138,7 @@ this order:
   but nothing here knows that: a task not declared safe is held like any other. List the
   monitors in `config/job_outputs.yaml`, or `freshness_not_met` in
   `REMEDIATOR_NO_WRITE_ERRORS`, to let the wait happen
-  ([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)).
+  ([rerun-safety.md](rerun-safety.md#final-dispatch-check)).
 - A timeout the scheduler ends (`execution_timeout`) is passed to the policy as a timeout
   signal; a sensor's own timeout is `AirflowFailException` territory that the retry hook is
   not asked about ([what the policy does not do](airflow.md#what-it-does-not-do)), so it is

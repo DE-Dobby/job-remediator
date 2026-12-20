@@ -195,7 +195,7 @@ Spark, `REMEDIATOR_SPARK_COLLECTOR=airflow_api` says the same) with
 - A missing log (404) is "no such attempt", not an error; a timeout
   (`REMEDIATOR_AIRFLOW_API_TIMEOUT_S`, default 10) or a refusal ends the judgment with
   an error. The task is then held, or with `REMEDIATOR_RERUN_UNKNOWN=allow` the
-  scheduler's own retry settings apply ([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)).
+  scheduler's own retry settings apply ([rerun-safety.md](rerun-safety.md#final-dispatch-check)).
 
 Checked by hand against a local Airflow 3.3.2 and 3.4.1; the tests use a fake server.
 
@@ -317,7 +317,7 @@ any error in the policy. The policy itself never raises, so a DAG always loads. 
 while judging in `act` mode is the exception to "keeps Airflow's own retry": by default
 the task fails, since no run should be made that nobody judged;
 `REMEDIATOR_RERUN_UNKNOWN=allow` restores the fallback
-([rerun-safety.md](rerun-safety.md#the-default-is-to-hold)). The
+([rerun-safety.md](rerun-safety.md#final-dispatch-check)). The
 task log is read from Airflow's own `[logging] base_log_folder` unless
 `REMEDIATOR_AIRFLOW_LOG_DIR` or the REST API source is set.
 

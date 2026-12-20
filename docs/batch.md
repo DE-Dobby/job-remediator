@@ -146,7 +146,7 @@ write_orders(rows)
 * The same close can be retried. Changing rows, row order, key selector or
   retention for the same job and day is rejected. Each batch must fit in
   memory. Use a dedicated local directory with SQLite and advisory file locking
-  support. Protect `source.db`, `ledger.db`, `ledger.db.recovery` and
+  support. Protect `source.db`, `receipts.db`, `ledger.db`, `ledger.db.recovery` and
   `staging.db` as sensitive data. With retention enabled, the archive and
   recovery files can contain full plaintext rows. The application controls
   access, backups and expiry. Checksums detect accidental changes. The source

@@ -32,7 +32,7 @@ the cluster policy in `observe`). The ledger has every attempt.
 | `jdbc_single_partition` | 2, completed | `jdbc_partition`: `JDBC_NUM_PARTITIONS` 1 to 4 |
 | `ansi_error` | 1, failed | `non_resource`: escalated |
 | `driver_broadcast` | 2, failed | `driver`: `driver.memory` 1g to 1536m, then escalated: 2304m fits no node |
-| `commit_conflict_a`, `_b`, `_c` | 1, 3 and 2; all completed | `commit_conflict`: `retry_after` 250-287s; one incident; see [re-run safety](rerun-safety.md#run-on-the-cluster) for the run with the Iceberg check |
+| `commit_conflict_a`, `_b`, `_c` | 1, 3 and 2; all completed | `commit_conflict`: `retry_after` 250-287s; one incident; see [re-run safety](rerun-safety.md#the-iceberg-check-on-a-real-table) for the run with the Iceberg check |
 | `hang_no_executors` | 2, failed | `hang_no_executors`: re-run after 300s, then escalated; stopped each time |
 | `hang_stuck_stage` | 2, failed | `hang_stuck_stage`: re-run, then escalated; stopped each time |
 

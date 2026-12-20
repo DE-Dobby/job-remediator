@@ -4,7 +4,8 @@
 make test
 ```
 
-The tests need no cluster, no database and no network. They classify stored evidence
+The default suite uses local fixtures, temporary files and loopback services.
+It runs without a cluster or a PostgreSQL server. Tests classify stored evidence
 (JSON fixtures in the collector's output shape), check the rule and stop logic, and play
 whole runs through the core on an in-memory ledger: identity, repeated judgments,
 outcomes, grouping, and shadow scoring with a fake Jev, including that no raw text
@@ -57,11 +58,26 @@ Slack workspace.
 
 ## With a database
 
+Use a [disposable PostgreSQL instance](../CONTRIBUTING.md#setup).
+The shared fixtures in `tests/conftest.py` create a schema for each test.
+`base` loads the initial schema, `conn` adds migrations and seed data,
+and `db` also directs application connections to that schema.
+
 The SQL itself (migrations, the decision transaction, the grouping query) is tested only
 when `REMEDIATOR_TEST_DSN` points at a Postgres (see `tests/test_ledger_db.py` and
 `tests/test_flow_db.py`). `tests/test_promotion_db.py` covers the policy store, the replay
 check, rollback and the notification table there. `tests/test_dbinit.py` runs `remediator db-init` there too: on
 an empty schema, twice, over an older ledger, and with a migration that fails.
+
+## Additional coverage
+
+- For the delivery APIs, run `python -m pytest tests/test_batch_adoption.py tests/test_batch_exchange.py`.
+  The [recovery testing guide](recovery-testing.md) explains how to exercise a custom batch.
+- With the database and Iceberg dependencies installed, set `JR_LONG_TESTS=1`
+  to exercise real retry windows in `tests/test_verification.py::test_live_window`.
+  The local append tests require `JR_LOCAL_SPARK=1`, PySpark 4.1 and a compatible JVM.
+- The [documentation index](README.md) lists every guide. Run
+  `python -m pytest tests/test_doc_links.py` to check files and heading links.
 
 ## CI
 

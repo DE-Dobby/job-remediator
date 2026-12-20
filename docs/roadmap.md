@@ -1,6 +1,12 @@
 # Roadmap
 
-Done:
+## Available in the checkout
+
+- [x] [Delivery checks and missing row recovery](batch.md) with shared or separate storage
+- [x] [Daily corrections](daily-close.md), [independent source checks](intake-witness.md)
+      and [resumable publication](multi-sink.md)
+- [x] [Recovery tests](recovery-testing.md) for interrupted batch jobs
+- [x] [Review and approval](review.md) with a fresh check before dispatch
 
 - [x] A kill switch (`remediator pause`) and global re-run, memory and trip budgets
       ([safety-limits.md](safety-limits.md))
@@ -37,7 +43,7 @@ Done:
 - [x] Exception to fix catalog in the graph, cross-checked by a second reader
 - [x] New-error inbox, recorded resolutions, promotion with approval, redacted training export
 
-Next:
+## Open work
 
 - [ ] Policy: Spark evidence for a Spark task it covers (find the job a foreign operator
       submitted), and choosing the job type per task

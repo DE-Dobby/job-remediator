@@ -43,7 +43,7 @@ python -m remediator.cli collect <app-name> --timeout
 
 A task that runs `spark-submit` itself (Standalone, client mode) has no pods to read, so the
 timeout is judged from the task log, the master and the event log
-([a common setup](small-team-setup.md#executiontimeout)):
+([a common setup](small-team-setup.md#execution_timeout)):
 
 | Error type (mode) | What was seen | Action |
 |---|---|---|

@@ -7,25 +7,34 @@ Limits of one feature are listed with it:
 [Jev](jev.md#how-well-it-scores), [Kubernetes access and cleanup](kubernetes.md#limits).
 The rest is here.
 
-## Scope
+## Python batch recovery
 
-- Only Spark and Airflow are supported: Spark on Kubernetes (spark-operator) in full;
-  Spark run by `spark-submit` inside an Airflow task: from its task log, by `observe`,
-  or live through the [`remediator spark-submit` wrapper](airflow.md#spark-submit-run-by-the-task-itself)
-  (settings adjusted and kept, client mode on Standalone, `local[N]` and YARN; not run
-  against a real YARN or Standalone cluster, and no pod, node-capacity or hang
-  evidence); plain Airflow tasks from their task logs only, by `observe` or live
-  through the [cluster policy](airflow.md#cluster-policy-no-dag-changes). Only
-  `RemediatedSparkJob` submits SparkApplications and applies overrides.
-- Batch only. Rows carry `job_kind` (`batch` or `streaming`), but nothing handles
-  streaming jobs yet.
-- Collection uses the Kubernetes API and the History Server REST API from where the
-  scheduler runs; both must be reachable from there
-  ([Kubernetes access](kubernetes.md#limits)).
-- `escalate` marks the failure in the ledger (`failures.decision`) and fails the task
-  with the reason, and tells a person on the channels `REMEDIATOR_NOTIFY` names (Slack, a
-  generic webhook; [notify.md](notify.md)). Nothing reads a reply, a failed message is not
-  retried, and the Slack and webhook senders were only tested against a local fake server.
+- [Batch](batch.md) checks one immutable delivery per job and date. It can
+  detect transit loss only after the sender has sealed the source. Detecting
+  earlier loss requires an [independent record](intake-witness.md). When both
+  records omit the same row, the comparison can pass.
+- Each side needs durable local state for recovery. Separate stores require
+  an authenticated request channel and an available sender. The included
+  HTTP example runs on loopback.
+- The caller owns the write lock and final business commit. A successful
+  check cannot protect against a later change in the destination.
+  [Multi-destination recovery](multi-sink.md) verifies each destination
+  separately. Readers can see changes at different times.
+
+## Scheduled retries
+
+- Airflow is the supported scheduler. The [cluster policy](airflow.md#cluster-policy-no-dag-changes)
+  reads task logs, and the [Spark wrapper](airflow.md#spark-submit-run-by-the-task-itself)
+  can apply settings in client mode. The [Standalone example](small-team-setup.md)
+  runs locally. YARN has no end-to-end validation.
+- `RemediatedSparkJob` submits SparkApplications. Collecting Kubernetes
+  evidence requires access to the [cluster](kubernetes.md#limits) and
+  Spark History Server.
+- Automated recovery covers batch jobs. Streaming jobs are outside its scope.
+- Escalation records a decision and sends a [notification](notify.md) on
+  configured channels. Delivery failures are not retried. Tests use local
+  substitutes for Slack and webhook services. Optional [review forms](review.md)
+  accept approvals and feedback. Plain message replies have no effect.
 
 ## What was verified
 

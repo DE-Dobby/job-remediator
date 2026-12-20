@@ -7,6 +7,19 @@ All notable changes are listed here. The format follows
 
 ### Added
 
+- [Python batch checks](docs/batch.md) can stop a partial delivery before
+  the application writes it or recover missing rows from a retained snapshot.
+  The sender and receiver can use separate storage.
+- [Daily recovery](docs/daily-close.md) reconciles late and corrected data.
+  [Independent sender records](docs/intake-witness.md) help detect earlier
+  losses. [Per-destination verification](docs/multi-sink.md) supports restarts.
+- [Recovery tests](docs/recovery-testing.md) exercise a batch under interruption.
+  [Calendar checks](docs/recovery-flow.md) identify missing partitions.
+- `remediator diagnose` reads local logs and compares runs. See the
+  [example logs](examples/diagnose/) and [reviewed cases](docs/casebook.md).
+- [Review actions](docs/review.md) and [verified loads](docs/verification.md)
+  use ledger migrations 26 through 28. See [upgrade steps](docs/upgrade.md)
+  before restarting workers.
 - A common small-team setup (Airflow 3.4 with the `LocalExecutor`, Spark Standalone in
   client mode, Iceberg through a REST catalog on S3-compatible storage): `docs/small-team-setup.md`
   and `examples/quickstart-standalone`, which runs it, small, with Docker.
@@ -44,9 +57,12 @@ All notable changes are listed here. The format follows
 
 ### Changed
 
-- The README starts with a short summary, a demo and the safety guarantees; the judges,
-  knowledge graph, classifier, exception catalog and public evaluation moved to
-  `docs/advanced.md`.
+- The [documentation index](docs/README.md) groups guides by task.
+- Resource and infrastructure incidents share the same membership updates.
+  Tests now share PostgreSQL fixtures and a local Airflow API simulator.
+- Removed unused helpers `governor.paused_reason` and
+  `jobtypes.spark.collector.log_signals`. The dispatch path uses
+  `governor.check`. For driver logs, use `parse_log(driver_log(...))`.
 - Migration `19-ops-migrate-notify-promotion.sql` is now `20-ops-migrate-notify-promotion.sql`
   so number 19 stays free for another branch. It is idempotent; a database that already ran
   the old file needs nothing but `remediator db-init`.

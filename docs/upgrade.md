@@ -1,7 +1,7 @@
 # Upgrading
 
-There is no release yet, so "upgrading" means moving a checkout (or an installed commit) to
-a newer commit and bringing the ledger database along.
+These steps cover the PostgreSQL ledger used by the Airflow and Spark
+integrations. The [Batch API](batch.md) uses separate local SQLite files.
 
 ## Steps
 
@@ -23,7 +23,10 @@ a newer commit and bringing the ledger database along.
    ```
 
    It lists the migration files this database has not had applied.
-5. Restart anything long-lived that imports `remediator` (the side judge worker). The
+5. Review [external writes](review.md) and [verified loads](verification.md).
+   Earlier declarations default to unknown external effects. Named Spark
+   submissions require a reachable ledger.
+6. Restart anything long-lived that imports `remediator` (the side judge worker). The
    Airflow policy and adapters read the ledger on each decision, but a restarted
    scheduler is the simple way to pick up new code.
 
@@ -59,6 +62,8 @@ keep a backup for rollback.
 | 23 `migrate-schema-version` | which migration files were applied |
 | 24 `migrate-result-size-hot-key` | result size and skew priorities, doubled heap steps |
 | 26 `migrate-review` | external write declarations, review actions and dispatch audit |
+| 27 `migrate-verification` | attempt evidence and one initial reservation per verified table UUID |
+| 28 `migrate-atomic-batch` | optional PostgreSQL batch table with unique business and request keys |
 
 File 25 is unused. Earlier branches used 19 for notifications and 20 for result size.
 Run `remediator db-init` even on those databases. It replays migrations by full

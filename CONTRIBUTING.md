@@ -1,14 +1,14 @@
 # Contributing
 
-Thanks for looking. This is a small project; a short issue before a large change saves
-everyone time.
+Read the [guides](docs/README.md) to find the relevant API. For a large change,
+open a short issue first so contributors can agree on the scope.
 
 ## Setup
 
 ```bash
-python3.13 -m venv .venv          # 3.10 or newer works
-.venv/bin/pip install -e . pytest psycopg2-binary
-.venv/bin/pytest
+python3 -m venv .venv          # Python 3.10 or newer
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest
 ```
 
 Tests that need a database are skipped unless `REMEDIATOR_TEST_DSN` is set. Use a
@@ -22,8 +22,8 @@ export REMEDIATOR_TEST_DSN="host=127.0.0.1 port=55432 user=postgres password=pg 
 docker stop remediator-test-pg
 ```
 
-Each database test creates and drops its own schema. A few tests also need Apache Airflow
-installed (see `docs/install.md`); they are skipped without it.
+Database tests use disposable schemas. See the [test guide](docs/testing.md)
+for optional suites and [installation](docs/install.md) for Airflow dependencies.
 
 ## Rules the code keeps
 
@@ -42,6 +42,6 @@ installed (see `docs/install.md`); they are skipped without it.
 
 - One topic per pull request, with tests. The whole suite must pass, with and without
   `REMEDIATOR_TEST_DSN`.
-- Add a line under "Unreleased" in `CHANGELOG.md`.
-- Update the document that describes the behaviour you changed.
+- Describe the change under “Unreleased” in [the changelog](CHANGELOG.md).
+- Update the relevant guide and link new guides from the [documentation index](docs/README.md).
 - Everything in the repository is written in English.

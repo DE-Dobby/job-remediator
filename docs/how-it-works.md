@@ -1,4 +1,7 @@
-# How it works
+# How a retry decision works
+
+This guide covers the Airflow and Spark retry path. For a scheduled Python
+job that verifies rows before writing, start with the [Batch API](batch.md).
 
 ```mermaid
 flowchart LR
