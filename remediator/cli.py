@@ -609,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--job-type", default="spark",
                     help="spark (default) or airflow_task: a task that is not a Spark job")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    from remediator import integrity_cli
+    integrity_cli.configure(sub)
     sub.add_parser("spark-args", add_help=False,
                    help="print the spark-submit options the remediator has for this job and "
                         "attempt: remediator spark-args [--job J] [--master M]")
@@ -808,12 +810,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=20,
                    help="rows worked on per pass (default: %(default)s)")
     # argparse echoes unknown options, which may include a sensitive filename.
-    if argv[:1] == ["diagnose"]:
+    if argv[:1] in (["diagnose"], ["integrity"]):
         args, extra = ap.parse_known_args(argv)
         if extra:
-            ap.error("unexpected diagnose argument (use -- before a filename starting with -)")
+            ap.error(f"unexpected {args.cmd} argument (use -- before a filename starting with -)")
     else:
         args = ap.parse_args(argv)
+    if args.cmd == "integrity":
+        return integrity_cli.run(args)
     if args.cmd == "diagnose":
         return diagnose.run(args)
     if args.cmd == "demo":

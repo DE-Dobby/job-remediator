@@ -66,6 +66,14 @@ failures with the real classifier and rules. Nothing is submitted or re-run.
   decision : escalate (no re-run)
 ```
 
+## Check a successful batch
+
+Run `python -m remediator.demo.integrity` after installation. The example collects
+CSV files into resumable SQLite storage, checks the publication against independent
+SQL rows and verifies a separately approved new file. For read-only checks use
+`remediator integrity review inventory.json --json`. See the [inventory example,
+resume API and recovery conditions](docs/integrity.md).
+
 ## Quick start with Airflow (5 minutes, Docker only)
 
 [**docs/quickstart.md**](docs/quickstart.md): Postgres, Airflow 3 and two sample DAGs, one safe
