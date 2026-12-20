@@ -5,8 +5,9 @@ import sqlite3
 import time
 from contextlib import closing
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import TCPServer
 from tempfile import TemporaryDirectory
 
 from remediator.batch import Batch, BatchBlocked
@@ -71,10 +72,11 @@ def main():
                 self.end_headers()
                 self.wfile.write(reply)
 
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        # Serve HTTP on loopback without a reverse DNS lookup at startup.
+        with TCPServer(("127.0.0.1", 0), Handler) as server:
             server.timeout = 0.1
             process = multiprocessing.get_context("spawn").Process(
-                target=receive, args=(server.server_port, original[1:])
+                target=receive, args=(server.server_address[1], original[1:])
             )
             process.start()
             try:
