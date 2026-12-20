@@ -88,6 +88,24 @@ failures with the real classifier and rules. Nothing is submitted or re-run.
 
 ## Check a successful batch
 
+For a single, immutable delivery per day, [verify rows before your existing
+writer runs](docs/batch.md). The sender seals the complete input before
+transport. The receiver can stop on a mismatch or recover missing keys.
+
+```python
+from remediator.batch import Batch
+
+batch = Batch(state_dir, "orders", day, key="id")
+batch.seal(original, retain=True)  # Sender, before transport
+
+# Receiver, while holding exclusive ownership of this write
+rows = batch.repair(delivery, allowed=may_repair, fenced=still_owner)
+write_orders(rows)
+```
+
+Use `batch.seal(original)` and `batch.check(delivery)` for verification alone.
+Recovery stores row data locally and requires both live permission checks.
+
 Run `python -m remediator.demo.integrity` after installation. The example collects
 CSV files into resumable SQLite storage, checks the publication against independent
 SQL rows and verifies a separately approved new file. For read-only checks use
