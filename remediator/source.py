@@ -118,7 +118,10 @@ def compare(
         return Check(scope, "invalid_evidence")
     if observed is not True:
         return Check(scope, "incomplete_read")
-    entries = list(_entries(received))
+    return _compare_entries(scope, list(_entries(received)), expected)
+
+
+def _compare_entries(scope, entries, expected):
     actual = dict(entries)
     duplicates = len(entries) - len(actual)
     missing = sorted(expected.keys() - actual.keys())
@@ -212,3 +215,31 @@ def record(db, stream, check, evidence, apply):
             ),
         )
     return check
+
+
+@dataclass(frozen=True)
+class Audit:
+    origin: Check
+    transit: Check
+    end_to_end: Check
+
+
+def audit(
+    scope: Scope,
+    receipt: Evidence | None,
+    producer: Evidence | None,
+    received: Rows,
+    *,
+    observed=True,
+) -> Audit:
+    """Measure pre-storage and transport gaps separately without decoding proofs."""
+    rows = tuple(received)
+    transit = compare(scope, rows, producer, observed=observed)
+    end = compare(scope, rows, receipt, observed=observed)
+    if end.missing is None and end.reason != "incomplete_read":
+        origin = Check(scope, end.reason)
+    elif transit.missing is None and transit.reason != "incomplete_read":
+        origin = Check(scope, "producer_" + transit.reason)
+    else:
+        origin = _compare_entries(scope, producer.entries, dict(receipt.entries))
+    return Audit(origin, transit, end)

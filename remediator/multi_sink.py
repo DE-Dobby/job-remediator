@@ -98,6 +98,10 @@ class Conflict(ValueError):
     """Scope changed or generation already reserved."""
 
 
+class RecoveryStop(Exception):
+    """Stop the whole pass when a shared recovery constraint fails."""
+
+
 class _Denied(Exception):
     pass
 
@@ -325,6 +329,8 @@ def _reconcile(
         def inspect(name):
             try:
                 return _inspect(targets[name].sink, plan[name], name in verified)
+            except RecoveryStop:
+                raise
             except Exception:  # noqa: BLE001 - isolate adapter failures
                 return "unknown", None
 
@@ -357,6 +363,8 @@ def _reconcile(
                 try:
                     check()
                     targets[name].sink.publish(wanted, previous, guard)
+                except RecoveryStop:
+                    raise
                 except _Denied:
                     state = "blocked"
                 except Exception:

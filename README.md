@@ -25,6 +25,12 @@ partitions, trace blocked jobs and publish verified replacements with Python
 and SQLite. Run `python -m remediator.recovery_example` for an offline example.
 The recovery API defaults to read-only inspection.
 
+[Recover missing deliveries automatically](docs/recollection.md) from a scheduled
+Python batch. Run `python -m remediator.recollection_example` to compare independent
+intake, stored orders and delivery, then refill missing keys from an authorized
+archive and verify SQL, CSV, search and daily outputs. A producer-only mode
+covers transport loss when independent intake is unavailable.
+
 [Verify a closed producer snapshot](docs/source-completeness.md) before publishing
 received rows or computing daily totals. Run `python -m remediator.source_example`
 to see a missing order block SQL and CSV until retransmission.

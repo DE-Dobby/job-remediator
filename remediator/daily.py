@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -58,25 +59,33 @@ def publication(output: c.Output, sources: Mapping[str, c.Source]) -> ms.Batch:
     )
 
 
+@contextmanager
+def _exclusive(directory, write, wait=None):
+    import fcntl
+    import os
+
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+        if wait is None:
+            fcntl.flock(fd, mode)
+        else:
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    wait()
+        yield
+    finally:
+        os.close(fd)
+
+
 def _serialize(function):
     @wraps(function)
     def locked(store, *args, **kwargs):
-        import fcntl
-
-        # Independent of SQLite transaction boundaries, released on process exit.
-        import os
-
-        fd = os.open(store.parent, os.O_RDONLY)
-        try:
-            fcntl.flock(
-                fd,
-                fcntl.LOCK_EX
-                if kwargs.get("approved_store") is not None
-                else fcntl.LOCK_SH,
-            )
+        with _exclusive(store.parent, kwargs.get("approved_store") is not None):
             return function(store, *args, **kwargs)
-        finally:
-            os.close(fd)
 
     return locked
 
@@ -126,6 +135,10 @@ def _collect(store, deliveries, guard):
                     check = proof.Check(scope, "version_reused")
             check = proof.record(db, src.day, check, delivery.evidence, True)
             attempts.append(check)
+            if check.reason == "generation_conflict":
+                db.execute(
+                    "UPDATE calendar SET state='pending' WHERE day=?", (src.day,)
+                )
             if check.ok:
                 c._register(db, src, digest, job, revision)
                 db.execute(
@@ -136,7 +149,6 @@ def _collect(store, deliveries, guard):
     return tuple(attempts)
 
 
-@_serialize
 def run(
     store: Path,
     ledger: Path,
@@ -152,6 +164,7 @@ def run(
     fenced: Callable[[], bool] | None = None,
     budget: int = 0,
     observer: Callable[[str], None] | None = None,
+    recheck_sql: Callable[[c.Plan], bool] | None = None,
 ) -> Progress:
     """Inspect by default. Apply with explicit store approval and a live writer fence."""
     sinks = dict(sinks)
@@ -177,7 +190,9 @@ def run(
             if point == "before_commit" and fenced() is not True:
                 raise PermissionError("inactive SQL fence")
 
-        c.advance(store, initial.as_of if as_of is None else as_of, states=states)
+        if as_of is not None or states:
+            check_fence("before_commit")
+            c.advance(store, initial.as_of if as_of is None else as_of, states=states)
         if deliveries is not None:
             attempts = _collect(store, deliveries, check_fence)
         for source, evidence in inputs:
@@ -190,8 +205,18 @@ def run(
             and approve_sql(reviewed) is True
             and fenced() is True
         ):
+
+            def commit_guard(point):
+                if (
+                    point == "before_commit"
+                    and recheck_sql
+                    and recheck_sql(reviewed) is not True
+                ):
+                    raise PermissionError("SQL approval expired")
+                check_fence(point)
+
             c.repair(
-                store, reviewed, approved_store=approved_store, observer=check_fence
+                store, reviewed, approved_store=approved_store, observer=commit_guard
             )
     elif inputs or states or as_of or deliveries is not None:
         raise PermissionError("inventory changes require store approval")
@@ -248,3 +273,8 @@ def run(
                 break
             through = day
         return Progress(plan, results, through, proof.history(db), attempts)
+
+
+# The recovery scheduler holds the same lock across source selection and publication.
+_run_locked = run
+run = _serialize(run)
