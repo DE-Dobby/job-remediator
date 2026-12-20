@@ -122,10 +122,40 @@ and no rows. An incomplete result contains sensitive typed tuples in schema
 order, even when the accepted set is empty. Never log or serialize Partial or
 input descriptors. Keep partial rows isolated from completed publications.
 
-Each audit side or whole inspection batch is limited to 8 MiB of CSV bytes
+By default each audit side or whole inspection batch is limited to 8 MiB of CSV bytes
 or rendered mapping values, 50,000 data records and 250,000 declared cells.
 Schemas allow 128 fields, inspection allows 128 files, CSV parsing allows
 1,024 fields per record and individual values allow 64,000 characters.
 Exceeding limits holds the operation. Memory includes decoded data, typed
 groups and diagnostics. Split larger workloads at independently sealed
 partition boundaries without splitting a key group.
+
+## Larger closed batches
+
+Choose a budget in trusted application code before the read. Omitted dimensions
+keep their defaults. Only positive integers are accepted, up to 250,000 rows,
+1,000,000 cells, 32 MiB and 2,048 files. Invalid settings raise ValueError.
+The file count applies to inspection and separation. Each audit reader has its
+own row, byte and cell allowance. Inspection shares all four limits across files.
+
+```python
+from remediator.bad_records import Limits
+
+result = audit(schema, source, output, observe, rule="copy",
+               limits=Limits(rows=100_000, cells=300_000))
+report = inspect_csv(files, schema, limits=Limits(files=500))
+```
+
+Pass the same limits to any explicitly approved separate_csv call. Exceeding
+the budget returns unknown for comparison or hold for inspection and separation.
+Do not act on partial counts. Increasing a limit does not establish consistency.
+
+Comparison tracks signed counts of distinct typed rows and nets unmatched
+counts by key. Files are decoded individually in memory. Duplicate detection
+retains keys across files. Limits bound input size, not process memory or CPU.
+Allow additional space for Python objects, issues and optional separated rows.
+
+Run `python3 -m examples.audit_scale missing` on macOS or Linux for an isolated
+synthetic 100,000 versus 90,000 row comparison. Other cases are replace, swap,
+row_limit, date, duplicate and file_limit. Each reports API wall time excluding
+setup and process peak resident memory including setup.

@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from remediator.bad_records import CSV, Column, Location, Schema, inspect_csv, separate_csv
+from remediator.bad_records import CSV, Column, Limits, Location, Schema, inspect_csv, separate_csv
 
 
 class RecordTests(unittest.TestCase):
@@ -86,3 +86,23 @@ class RecordTests(unittest.TestCase):
         self.assertNotIn("sensitive", repr(report))
         with patch("remediator.bad_records.MAX_BYTES", 2):
             self.assertEqual(inspect_csv((self.a,), self.schema).issues[0].reason, "limit")
+
+    def test_budget_shared_by_all_files(self):
+        self.a.path.write_bytes(self.header + b"2024-01-01,1,x,1\n")
+        self.b.path.write_bytes(self.header + b"2024-01-01,2,x,2\n")
+        files = (self.a, self.b)
+        size = sum(f.path.stat().st_size for f in files)
+        exact = Limits(files=2, rows=2, cells=8, bytes=size)
+        self.assertEqual(inspect_csv(files, self.schema, limits=exact).status, "valid")
+        for limits in (replace(exact, files=1), replace(exact, rows=1),
+                       replace(exact, cells=7), replace(exact, bytes=size - 1)):
+            partial = separate_csv(files, self.schema, allow_partial=True, limits=limits)
+            self.assertEqual((partial.report.status, partial.rows), ("hold", ()))
+            self.assertEqual(partial.report.issues[-1].reason, "limit")
+
+    def test_invalid_budgets(self):
+        for kwargs in (dict(rows=0), dict(files=True), dict(cells=1.5),
+                       dict(bytes=33 * 1024 * 1024), dict(rows=250_001),
+                       dict(files=2049), dict(cells=1_000_001)):
+            with self.assertRaises(ValueError):
+                Limits(**kwargs)
