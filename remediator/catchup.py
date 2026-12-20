@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Callable
 from uuid import uuid4
+
+from . import source as proof
 
 Rows = tuple[tuple[str, int], ...]
 DAY = timedelta(days=1)
@@ -138,8 +140,9 @@ def _connection(path, write=False):
 
 
 def _identity(db):
-    if set(db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")) != {
-            (s,) for s in _schema()}:
+    allowed = {(s,) for s in _schema()}
+    actual = set(db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    if actual not in (allowed, allowed | {(proof.SCHEMA,)}):
         raise ValueError("unapproved schema")
     identity, = db.execute("SELECT * FROM identity")
     return identity
@@ -174,6 +177,9 @@ def advance(path: Path, as_of: str, *, states: dict[str, str] | None = None) -> 
             db.execute("INSERT INTO calendar VALUES(?, 'missing')", (current.isoformat(),))
         for day, state in (states or {}).items():
             _date(day)
+            if state == "off" and _protected(db) and db.execute(
+                    "SELECT 1 FROM source_checks WHERE stream=?", (day,)).fetchone():
+                raise ValueError("cannot discard observed day")
             if (not first <= day <= as_of or state not in ("off", "pending", "missing", "error")
                     or (state == "off" and db.execute(
                         "SELECT 1 FROM source WHERE day=?", (day,)).fetchone())):
@@ -185,22 +191,32 @@ def register(path: Path, source: Source, *, verified_digest: str) -> None:
     """Record independently verified evidence, never overwrite an earlier generation."""
     with _connection(path, True) as db:
         _, job, revision, _ = _identity(db)
-        if source.digest(job, revision) != verified_digest:
-            raise ValueError("unverified input")
-        state = db.execute("SELECT state FROM calendar WHERE day=?", (source.day,)).fetchone()
-        if (not state or state == ("off",)
-                or source.arrived > db.execute("SELECT max(day) FROM calendar").fetchone()[0]):
-            raise ValueError("outside calendar")
-        latest = db.execute("SELECT generation,digest FROM source WHERE day=? "
-                            "ORDER BY generation DESC LIMIT 1", (source.day,)).fetchone()
-        if latest == (source.generation, verified_digest):
-            return
-        if latest and latest[0] >= source.generation:
-            raise ValueError("stale or conflicting source")
-        db.execute("INSERT INTO source VALUES(?,?,?,?,?,?)",
-                   (source.day, source.arrived, source.generation, source.input_version,
-                    json.dumps((source.rows, source.row_arrivals)), verified_digest))
-        db.execute("UPDATE calendar SET state='ready' WHERE day=?", (source.day,))
+        if _protected(db):
+            raise ValueError("independent evidence required")
+        _register(db, source, verified_digest, job, revision)
+
+
+def _protected(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='source_checks'").fetchone())
+
+
+def _register(db, source, verified_digest, job, revision):
+    if source.digest(job, revision) != verified_digest:
+        raise ValueError("unverified input")
+    state = db.execute("SELECT state FROM calendar WHERE day=?", (source.day,)).fetchone()
+    if (not state or state == ("off",)
+            or source.arrived > db.execute("SELECT max(day) FROM calendar").fetchone()[0]):
+        raise ValueError("outside calendar")
+    latest = db.execute("SELECT generation,digest FROM source WHERE day=? "
+                        "ORDER BY generation DESC LIMIT 1", (source.day,)).fetchone()
+    if latest == (source.generation, verified_digest):
+        return
+    if latest and latest[0] >= source.generation:
+        raise ValueError("stale or conflicting source")
+    db.execute("INSERT INTO source VALUES(?,?,?,?,?,?)",
+               (source.day, source.arrived, source.generation, source.input_version,
+                json.dumps((source.rows, source.row_arrivals)), verified_digest))
+    db.execute("UPDATE calendar SET state='ready' WHERE day=?", (source.day,))
 
 
 def _read(db, output):
@@ -251,6 +267,13 @@ def _plan(db):
         sources[day] = source
 
     latest = tuple(sources[d] for d in days if d in sources)
+    if _protected(db):
+        accepted = {r.scope.day: r.scope for r in proof.history(db) if r.ok}
+        for day, state in calendar.items():
+            src = sources.get(day)
+            if state == "ready" and src and accepted.get(day) != proof.Scope(
+                    job, day, src.input_version, revision, src.generation):
+                calendar[day] = "pending"
     sources = {s.day: s for s in latest if calendar[s.day] == "ready"}
     totals = {}
     expected, changes, blocked, states = [], [], [], []

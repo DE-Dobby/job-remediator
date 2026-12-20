@@ -10,6 +10,8 @@ from datetime import date
 from pathlib import Path
 from typing import Protocol
 
+from . import source as proof
+
 
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
@@ -88,6 +90,8 @@ class Result:
     complete: bool
     states: dict[str, str]
     manifest: str
+    source_check: proof.Check | None = None
+    outstanding: tuple[proof.Check, ...] = ()
 
 
 class Conflict(ValueError):
@@ -146,8 +150,85 @@ def reconcile(
     observer: Callable[[str], None] | None = None,
 ) -> Result:
     """Serialize cooperating writers. A successful read-only check requires a prior receipt."""
+    return _reconcile(
+        ledger, batch, targets, apply, authorize, fenced, budget, observer
+    )
+
+
+def reconcile_source(
+    ledger: Path,
+    scope: proof.Scope,
+    received: proof.Rows,
+    evidence: proof.Evidence | None,
+    sinks: Mapping[str, Sink],
+    *,
+    observed: bool = True,
+    transform: Callable[
+        [tuple[tuple[str, str | int], ...]], Mapping[str, Mapping[str, str]]
+    ]
+    | None = None,
+    apply: bool = False,
+    authorize: Callable[[str, Snapshot], bool] | None = None,
+    fenced: Callable[[], bool] | None = None,
+    budget: int = 0,
+    observer: Callable[[str], None] | None = None,
+) -> Result:
+    """Verify one full replacement and derive every target from the same verified tuple."""
+    rows = tuple((k, v) for k, v in received)
+    check = proof.compare(scope, rows, evidence, observed=observed)
+    batch = Batch(
+        scope.job,
+        scope.day,
+        scope.input_version,
+        scope.revision,
+        scope.generation,
+        digest(sorted(rows)) if check.ok else "unverified",
+    )
+    sinks = dict(sinks)
+    if not sinks:
+        raise ValueError("no sinks")
+
+    def project():
+        if transform is None:
+            values = {k: str(v) for k, v in rows}
+            outputs = dict.fromkeys(sinks, values)
+        else:
+            outputs = dict(transform(tuple(sorted(rows))))
+        if outputs.keys() != sinks.keys():
+            raise ValueError("expected one output per destination")
+        return {name: Target(sink, outputs[name]) for name, sink in sinks.items()}
+
+    return _reconcile(
+        ledger,
+        batch,
+        sinks,
+        apply,
+        authorize,
+        fenced,
+        budget,
+        observer,
+        check,
+        evidence,
+        project,
+    )
+
+
+def _reconcile(
+    ledger,
+    batch,
+    targets,
+    apply,
+    authorize,
+    fenced,
+    budget,
+    observer,
+    check_source=None,
+    evidence=None,
+    project=None,
+):
     targets = dict(targets)
-    manifest, plan = _plan(batch, targets)
+    if check_source is None:
+        manifest, plan = _plan(batch, targets)
     if type(budget) is not int or budget < 0 or type(apply) is not bool:
         raise ValueError("invalid apply or budget")
     path = Path(ledger).resolve()
@@ -171,8 +252,52 @@ def reconcile(
                 verified TEXT DEFAULT '[]', complete INTEGER DEFAULT 0,
                 UNIQUE(stream,generation))""")
 
-        def begin():
+        def outstanding():
+            return tuple(r for r in proof.history(db, batch.job) if not r.ok)
+
+        def status():
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='source_checks'"
+            ).fetchone():
+                return db.execute(
+                    "SELECT generation,seal,ok FROM source_checks WHERE stream=?",
+                    (batch.stream,),
+                ).fetchone()
+
+        if check_source is not None:
             db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+            if apply and (not fenced or fenced() is not True):
+                raise PermissionError("inactive source fence")
+            latest = db.execute(
+                "SELECT max(generation) FROM batches WHERE stream=?", (batch.stream,)
+            ).fetchone()[0]
+            if latest and latest > batch.generation:
+                check_source = proof.Check(check_source.scope, "stale_delivery")
+            else:
+                check_source = proof.record(
+                    db, batch.stream, check_source, evidence, apply
+                )
+            if not check_source.ok or status() != (batch.generation, evidence.seal, 1):
+                pending = outstanding()
+                db.commit()
+                return Result(
+                    False,
+                    {name: "source_blocked" for name in targets},
+                    "",
+                    check_source,
+                    pending,
+                )
+            targets = project()
+            manifest, plan = _plan(batch, targets)
+
+        def begin():
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+            required = status()
+            if required is not None and (
+                check_source is None or required != (batch.generation, evidence.seal, 1)
+            ):
+                raise Conflict("source verification required or superseded")
             row = db.execute(
                 "SELECT manifest,verified,complete FROM batches WHERE id=?",
                 (batch.key,),
@@ -268,4 +393,10 @@ def reconcile(
                 (encode(sorted(verified)), int(ok), batch.key),
             )
             db.commit()
-        return Result(ok and (apply or receipt), states, manifest)
+        return Result(
+            ok and (apply or receipt),
+            states,
+            manifest,
+            check_source,
+            outstanding() if check_source is not None else (),
+        )

@@ -25,6 +25,10 @@ partitions, trace blocked jobs and publish verified replacements with Python
 and SQLite. Run `python -m remediator.recovery_example` for an offline example.
 The recovery API defaults to read-only inspection.
 
+[Verify a closed producer snapshot](docs/source-completeness.md) before publishing
+received rows or computing daily totals. Run `python -m remediator.source_example`
+to see a missing order block SQL and CSV until retransmission.
+
 [Resume a daily Python batch](docs/daily.md) with `remediator.daily.run`.
 It checks missing dates, repairs approved SQLite detail and totals, and resumes
 conditional publication to SQL, CSV and a search index. Run
