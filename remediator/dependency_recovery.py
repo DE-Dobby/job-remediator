@@ -58,17 +58,17 @@ def _exclusive(path, data):
         os.fsync(stream.fileno())
 
 
-def publish(key: Key, file: File, data: bytes | None):
+def publish(key: Key, file: File, data: bytes | None, *, clock=time.time):
     """Producer protocol. None records definitive failure. Never replace a generation."""
     if data is not None:
         if not data or not isinstance(data, bytes):
             raise ValueError("expected nonempty bytes")
         _exclusive(file.path, data)
-    record = [*key, file.version, time.time(), _digest(data) if data is not None else None]
+    record = [*key, file.version, clock(), _digest(data) if data is not None else None]
     _exclusive(file.marker, json.dumps(record).encode())
 
 
-def _read(key, file):
+def _read(key, file, *, clock=time.time):
     try:
         marker = file.marker.read_bytes()
         record = json.loads(marker)
@@ -77,7 +77,7 @@ def _read(key, file):
         job, partition, version, stamp, digest = record
         if (job, partition, version) != (*key, file.version):
             return None, "wrong job, partition or version"
-        if type(stamp) not in (int, float) or not file.since <= stamp <= time.time():
+        if type(stamp) not in (int, float) or not file.since <= stamp <= clock():
             return None, "stale or future commit"
         if digest is None:
             return None, "producer failed"

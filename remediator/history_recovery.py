@@ -94,7 +94,7 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _history(path, incident, now, size):
+def _history(path, incident, now, size, action="wait_for_delivery"):
     # Use the casebook validators, retaining two additional scope fields.
     cases = {}
     for line in path.read_text(encoding="utf8").splitlines():
@@ -121,7 +121,7 @@ def _history(path, incident, now, size):
         if case["error_code"] != incident.error_code or any(case[k] != v for k, v in scope.items()):
             continue
         conf = case["confirmation"]
-        _require(conf and conf["result"] == "resolved" and case["action"] == "wait_for_delivery"
+        _require(conf and conf["result"] == "resolved" and case["action"] == action
                  and case["write_state"] == "empty", "unconfirmed or conflicting history")
         _require(conf["confirmed_at"] <= _utc(incident.failed_at), "confirmation after incident")
         if (now - case["occurred_at"]).total_seconds() > casebook.DEFAULTS["max_age_days"] * 86400:

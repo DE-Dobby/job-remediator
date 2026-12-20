@@ -14,6 +14,11 @@ def _key(row, default=None) -> Key:
     if not all(isinstance(s, str) and s and s.strip() == s for s in key):
         raise ValueError("expected job, partition and version")
     part = key[1]
+    if len(part) == 22:
+        hour = datetime.fromisoformat(part)
+        if hour.utcoffset() is None or hour.minute or hour.isoformat(timespec="minutes") != part:
+            raise ValueError("invalid offset hour")
+        return key
     pattern = {7: "%Y-%m", 10: "%Y-%m-%d", 13: "%Y-%m-%dT%H"}.get(len(part))
     if not pattern or not re.fullmatch(r"[0-9]{4}-[0-9]{2}(-[0-9]{2}(T[0-9]{2})?)?", part):
         raise ValueError("expected month, date or hour")

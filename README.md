@@ -20,6 +20,11 @@ flowchart LR
   S -->|no| H["a person is told<br/>reason + evidence"]
 ```
 
+[Recover missing batches](docs/recovery-flow.md) shows how to find missed
+partitions, trace blocked jobs and publish verified replacements with Python
+and SQLite. Run `python -m remediator.recovery_example` for an offline example.
+The recovery API defaults to read-only inspection.
+
 [Review a failure](docs/review.md) explains how to draft output declarations from Spark
 logs, declare effects outside Spark, and optionally enable Slack or webhook approvals
 and feedback. Run `remediator db-init` and review `external_writes` before upgrading
