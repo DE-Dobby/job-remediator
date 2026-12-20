@@ -66,9 +66,6 @@ SIGNAL = re.compile(r"OutOfMemory|out of memory|\bOOM\b|java heap space|GC overh
                     r"Size exceeds|executor lost|lost executor|spill|too large|too big|"
                     r"fail(?:s|ed|ing)? (?:with|due)|ExecutorLostFailure|MetadataFetchFailed|"
                     r"FetchFailed|Kryo", re.I)
-RESOURCE_CODES = {"heap", "driver", "jvm_overhead", "python_mem", "skew_partition", "disk_space",
-                  "serializer_buffer", "broadcast_timeout", "s3_throttle", "shuffle_fetch",
-                  "executor_lost"}
 
 
 def canon(key: str) -> str | None:
@@ -187,7 +184,6 @@ def compare_by_cause(item: dict) -> dict:
         return {"verdict": "no_cause_label", "type": None}
     if not paths:
         return {"verdict": "type_has_no_adjust", "type": ours["cause_type"]}
-    first = paths[0]
     for p, d in paths:
         for n in named:
             if n["path"] == p:

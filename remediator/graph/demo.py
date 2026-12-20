@@ -31,7 +31,7 @@ from importlib import resources
 import psycopg2
 
 from remediator import config, core, dbinit, jev, jobtypes, ledger, llm_judge
-from remediator.graph import context, export, queries
+from remediator.graph import context, export
 from remediator.jobtypes.spark import JOB_TYPE as SPARK
 
 JOB_TYPE_NAME = "graph_demo"

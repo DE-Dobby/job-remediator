@@ -19,8 +19,6 @@ import psycopg2.extras
 
 from remediator import ledger
 
-RERUNS = ("adjust", "retry", "retry_after")
-
 
 def _rows(conn, sql: str, *params) -> list[dict]:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:

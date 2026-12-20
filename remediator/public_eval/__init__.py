@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import math
 import random
-import sys
 
 from remediator.public_eval import evaluate, traces
 

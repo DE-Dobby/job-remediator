@@ -30,7 +30,6 @@ from remediator import ledger
 from remediator.graph import plan
 
 KINDS = ("iceberg_table", "path", "jdbc_table")
-INFRA_ROLE = {"catalog": "catalog", "object_store": "object_store", "k8s_node": "node"}
 _FS_SCHEMES = ("s3", "s3a", "s3n", "gs", "gcs", "abfs", "abfss", "wasbs", "hdfs", "file")
 
 

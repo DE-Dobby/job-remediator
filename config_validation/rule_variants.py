@@ -79,7 +79,6 @@ def v3(d: dict) -> dict:
     rs.append({**ovh, "rule_id": nid + 1, "error_code": "python_mem",
                "condition": "mode:container_sigkill", "priority": 3})
     # order within python_mem: arrow_alloc, pyspark.memory, declared batch, overhead, default batch
-    order = {None: 4}
     def key(r):
         if r["error_code"] != "python_mem":
             return (r["error_code"], 0)
@@ -88,8 +87,7 @@ def v3(d: dict) -> dict:
                 "mode:container_sigkill&conf_set:spark.sql.execution.arrow.maxBytesPerBatch": 2,
                 "mode:container_sigkill": 3}.get(c, 4)
         return (r["error_code"], rank)
-    rs.sort(key=lambda r: (key(r)[0], key(r)[1]) if r["error_code"] == "python_mem"
-           else (r["error_code"], 0))
+    rs.sort(key=key)
     return d
 
 

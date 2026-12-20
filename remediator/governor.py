@@ -142,13 +142,6 @@ def check(conn, run, cls: dict, sug: dict, log=print, led=ledger, exclude=None) 
     return None
 
 
-def paused_reason(conn, run, error_code: str | None) -> str | None:
-    """The reason a pause is in force for this run, or None. For a re-run decided earlier
-    that has not been made yet (a queued retry_after): a pause set since stops it too."""
-    snap = ledger.govern_snapshot(conn, run.workflow_id or "", error_code, config.ENV, 1)
-    return _describe_pause(snap["pauses"][0]) if snap["pauses"] else None
-
-
 def event(v: Verdict, run) -> notify.Event:
     """The one message for a budget or a trip (the first failure that hit it)."""
     where = "/".join(p for p in (run.workflow_id, run.task_id) if p) or run.job

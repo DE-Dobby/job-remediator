@@ -305,10 +305,6 @@ def _remote_exit(texts: list[str]) -> str | None:
     return None
 
 
-def _lower(texts: list[str]) -> list[str]:
-    return [t.lower() for t in texts]
-
-
 def _any(texts: list[str], *phrases: str) -> str | None:
     """Return the first text that holds one of the phrases (compared in lower case)."""
     low = [(t, t.lower()) for t in texts]

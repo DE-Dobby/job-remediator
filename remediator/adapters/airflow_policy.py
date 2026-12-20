@@ -48,7 +48,7 @@ import re
 
 from airflow.sdk import RetryDecision, RetryPolicy
 
-from remediator import config, core, jobtypes, rules, sidejudge, spark_conf, spark_submit
+from remediator import config, core, rules, sidejudge, spark_conf, spark_submit
 from remediator.policy_scope import (ACT, OBSERVE, TAG, covers, managed_retry,  # noqa: F401
                                      _matches)
 from remediator.adapters.airflow import (claim_retry, failure_logged, run_identity, signal_of,

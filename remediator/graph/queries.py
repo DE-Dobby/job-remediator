@@ -18,7 +18,7 @@ is decided in context.facts, never here.
 """
 from __future__ import annotations
 
-from remediator.ledger import RESULTS
+from remediator.ledger import RESULTS, add_incident_members
 
 _INCIDENT_LOCK = 4244        # advisory lock namespace of group_by_infra
 
@@ -123,7 +123,7 @@ def q2_upstream(conn, failure_id: int, as_of) -> dict:
          'failed' | 'running' | 'missing'), job_run_id, failure_id}], "worst": the worst state
          among them or None}
     """
-    base = f"""
+    base = """
         FROM failures f
         JOIN job_run r ON r.job_run_id = f.job_run_id"""
     dag = _all(conn, f"""
@@ -262,16 +262,7 @@ def group_by_infra(conn, failure_id: int, as_of, window_s: int, infra: dict) -> 
                            VALUES (%s,%s,'suspected',%s,%s) RETURNING incident_id""",
                         (code, key, earlier[0][2], earlier[0][2]))
             incident_id = cur.fetchone()[0]
-        for fid in [r[0] for r in earlier] + [failure_id]:
-            cur.execute("""INSERT INTO incident_member (incident_id, failure_id, method)
-                           VALUES (%s,%s,'rule') ON CONFLICT DO NOTHING""", (incident_id, fid))
-        cur.execute("SELECT count(*) FROM incident_member WHERE incident_id = %s", (incident_id,))
-        size = cur.fetchone()[0]
-        confidence = round(1 - 1 / size, 3)
-        cur.execute("UPDATE incident SET confidence = %s WHERE incident_id = %s",
-                    (confidence, incident_id))
-        cur.execute("""UPDATE incident_member SET confidence = %s
-                       WHERE incident_id = %s AND confidence IS NULL""", (confidence, incident_id))
+        size, confidence = add_incident_members(cur, incident_id, [r[0] for r in earlier] + [failure_id])
         out.update(incident_id=incident_id, members=size, confidence=confidence)
     conn.commit()
     return out

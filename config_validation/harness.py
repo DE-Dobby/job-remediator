@@ -176,7 +176,7 @@ def run_loop(case: dict, master: str, tag: str, rules_file=None, max_tries: int 
     core, jt = _setup(rules_file, log_dir, max_tries)
     from remediator import spark_submit
     base = build_args(case, {}, master)
-    attempts, settings_seen, decision = [], [], None
+    attempts, decision = [], None
     t_all = time.monotonic()
     for n in range(1, max_tries + 1):
         run = core.RunIdentity(case["id"], "cv-run", n, scheduler="cv", workflow_id="cv",

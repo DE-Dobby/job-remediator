@@ -9,8 +9,6 @@ parallel. start(lane) -> master URL; stop(lane).
 """
 from __future__ import annotations
 
-import os
-import pathlib
 import subprocess
 import sys
 import time

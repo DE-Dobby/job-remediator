@@ -392,11 +392,6 @@ def driver_log(driver_pod: str, namespace: str | None = None, strict: bool = Fal
         return ""
 
 
-def log_signals(driver_pod: str, namespace: str | None = None) -> dict:
-    """Read a driver pod's log and extract its error content. See parse_log()."""
-    return parse_log(driver_log(driver_pod, namespace))
-
-
 def parse_log(log: str) -> dict:
     """Extract the error content from a driver log's text.
 

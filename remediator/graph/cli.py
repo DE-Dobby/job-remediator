@@ -17,7 +17,6 @@ what had been recorded by then.
 """
 from __future__ import annotations
 
-import argparse
 import datetime
 import json
 import pathlib
@@ -25,7 +24,7 @@ import sys
 
 import psycopg2
 
-from remediator import config, iceberg_check, ledger
+from remediator import iceberg_check, ledger
 from remediator.graph import context, demo, exceptions, export, lineage
 
 QUESTIONS = ("q1", "q2", "q3", "q4", "q5", "q6", "all")

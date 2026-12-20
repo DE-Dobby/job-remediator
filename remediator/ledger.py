@@ -1286,6 +1286,21 @@ def escalate_incident(conn, incident_id: int, failure_id: int) -> bool:
     return first
 
 
+def add_incident_members(cur, incident_id: int, failure_ids: list[int]) -> tuple[int, float]:
+    """Join failures to an incident under the caller's lock and score new members."""
+    for fid in failure_ids:
+        cur.execute("""INSERT INTO incident_member (incident_id, failure_id, method)
+                       VALUES (%s,%s,'rule') ON CONFLICT DO NOTHING""", (incident_id, fid))
+    cur.execute("SELECT count(*) FROM incident_member WHERE incident_id = %s", (incident_id,))
+    size = cur.fetchone()[0]
+    confidence = round(1 - 1 / size, 3)
+    cur.execute("UPDATE incident SET confidence = %s WHERE incident_id = %s",
+                (confidence, incident_id))
+    cur.execute("""UPDATE incident_member SET confidence = %s
+                   WHERE incident_id = %s AND confidence IS NULL""", (confidence, incident_id))
+    return size, confidence
+
+
 def group_by_resource(conn, failure_id: int, as_of, window_s: int, by_job: bool = False) -> dict:
     """Group a failure with earlier ones of the same error type on the same resource.
 
@@ -1364,16 +1379,7 @@ def group_by_resource(conn, failure_id: int, as_of, window_s: int, by_job: bool 
                            VALUES (%s, %s, 'suspected', %s, %s) RETURNING incident_id""",
                         (code, key, earlier[0][1], earlier[0][1]))
             incident_id = cur.fetchone()[0]
-        for fid in [r[0] for r in earlier] + [failure_id]:
-            cur.execute("""INSERT INTO incident_member (incident_id, failure_id, method)
-                           VALUES (%s,%s,'rule') ON CONFLICT DO NOTHING""", (incident_id, fid))
-        cur.execute("SELECT count(*) FROM incident_member WHERE incident_id = %s", (incident_id,))
-        size = cur.fetchone()[0]
-        confidence = round(1 - 1 / size, 3)
-        cur.execute("UPDATE incident SET confidence = %s WHERE incident_id = %s",
-                    (confidence, incident_id))
-        cur.execute("""UPDATE incident_member SET confidence = %s
-                       WHERE incident_id = %s AND confidence IS NULL""", (confidence, incident_id))
+        size, confidence = add_incident_members(cur, incident_id, [r[0] for r in earlier] + [failure_id])
         out.update(incident_id=incident_id, members=size, confidence=confidence)
     conn.commit()
     return out

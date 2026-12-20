@@ -17,7 +17,7 @@ import collections
 import random
 import types
 
-from remediator import jev, llm_judge, model, shadow
+from remediator import jev, model, shadow
 from remediator.public_eval import evaluate
 
 

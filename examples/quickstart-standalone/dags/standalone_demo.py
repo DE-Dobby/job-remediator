@@ -101,8 +101,6 @@ with dag("demo_spark_standalone", ["spark"]):
 # ------------------------------------------------------------------ plain tasks
 
 with dag("demo_plain_tasks", ["plain"]):
-    import json
-    import urllib.request
 
     @task(**FAST)
     def dq_orders_check():
