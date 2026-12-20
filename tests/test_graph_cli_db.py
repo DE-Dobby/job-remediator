@@ -8,8 +8,8 @@ import pytest
 from remediator import cli, jev
 from remediator.graph import demo, export
 from tests.conftest import FakeJev
-from tests.test_flow_db import DSN, db  # noqa: F401  (the fixture)
-from tests.test_graph_db import _at, shaped, table
+from tests.graph_evidence import _at, shaped, table
+from tests.postgres import DSN
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")

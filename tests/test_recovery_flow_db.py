@@ -9,8 +9,7 @@ from remediator import config, core, ledger
 from remediator.dependency_recovery import Retry
 from remediator.recovery_example import example
 from remediator.recovery_flow import recover
-from tests.test_flow_db import db  # noqa: F401
-from tests.test_rerun_race_db import DAG, RUN, TASK, airflow  # noqa: F401
+from tests.fakeairflow import DAG, RUN, TASK
 
 
 @pytest.mark.skipif(not os.getenv("REMEDIATOR_TEST_DSN"), reason="needs Postgres")

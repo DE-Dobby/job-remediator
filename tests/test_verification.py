@@ -1,6 +1,5 @@
 """Exercise the wrapper, SQL ledger and policy with a local Iceberg table."""
 
-# ruff: noqa: F811
 import itertools
 import json
 import os
@@ -12,8 +11,7 @@ import pytest
 from remediator import config, core, ledger, spark_submit
 from remediator import verification as v
 from remediator.jobtypes import tasklog
-from tests.test_flow_db import db  # noqa: F401
-from tests.test_rerun_race_db import DAG, RUN, TASK, airflow  # noqa: F401
+from tests.fakeairflow import DAG, RUN, TASK
 
 needs_db = pytest.mark.skipif(not os.getenv("REMEDIATOR_TEST_DSN"), reason="needs Postgres")
 ROWS = [{"id": 1}, {"id": 2}]
@@ -265,7 +263,7 @@ def test_verified_prewrite_oom_keeps_adjustment(job, tmp_path, monkeypatch, dire
                 else []
             ),
         )
-    from tests.test_spark_submit import BROADCAST
+    from tests.fakespark import BROADCAST
 
     monkeypatch.setattr(config, "WRITE_EVIDENCE", "on")
     run, res = job[0]([], 1)

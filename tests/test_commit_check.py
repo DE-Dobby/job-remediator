@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from remediator import commit_check, config
+from remediator import config
 from remediator.commit_check import COMMITTED, NOT_COMMITTED, UNKNOWN, ask, ask_all
 
 FACTS = {"app_id": "spark-0123", "unit": "orders-ab12-t1", "job": "orders", "run_key": "r1",

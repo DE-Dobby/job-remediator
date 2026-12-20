@@ -8,7 +8,7 @@ import pytest
 
 from remediator.graph import exceptions
 from remediator.public_eval import components
-from tests.test_flow_db import DSN, db  # noqa: F401
+from tests.postgres import DSN
 
 HERE = os.path.join(os.path.dirname(components.__file__), "catalog_components.csv")
 

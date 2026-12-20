@@ -7,6 +7,13 @@ FAKE_SPARK_OUT the file whose text it prints.
 import pathlib
 import stat
 
+BROADCAST = ("26/01/01 10:00:09 ERROR TaskSetManager: Task failed\n"
+             "org.apache.spark.sql.errors.SparkOutOfMemoryError: Not enough memory to build "
+             "and broadcast the table to all worker nodes. As a workaround, you can either "
+             "disable broadcast by setting spark.sql.autoBroadcastJoinThreshold to -1 or "
+             "increase the spark driver memory by setting spark.driver.memory to a higher "
+             "value.\n")
+
 SCRIPT = '''#!{python}
 import json, os, pathlib, sys
 here = pathlib.Path(__file__).resolve().parent

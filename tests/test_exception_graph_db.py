@@ -7,8 +7,8 @@ import pytest
 
 from remediator import cli
 from remediator.graph import exceptions
-from tests.test_flow_db import DSN, db  # noqa: F401  (the fixture)
-from tests.test_graph_db import _at
+from tests.graph_evidence import _at
+from tests.postgres import DSN
 
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 

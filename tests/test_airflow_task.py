@@ -5,14 +5,12 @@ tests/fixtures/task_logs/plain/*.log are hand-written task logs in Airflow 3's
 JSON-lines form. Every host, path and name in them is made up; the exception texts are
 the ones Python, requests and the Airflow task SDK print.
 """
-import datetime
 import json
 import pathlib
-import shutil
 
 import pytest
 
-from remediator import cli, config, core, jobtypes, rules
+from remediator import config, core, jobtypes, rules
 from remediator.jobtypes import airflow_task, tasklog
 
 LOGS = pathlib.Path(__file__).parent / "fixtures" / "task_logs" / "plain"

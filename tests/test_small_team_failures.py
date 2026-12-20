@@ -2,7 +2,7 @@
 task log is classified, and the rule the seed gives the error type is checked."""
 import pytest
 
-from remediator import config, rules
+from remediator import config
 from remediator.jobtypes import airflow_task, tasklog
 from tests.small_team import samples
 
@@ -15,7 +15,7 @@ def classify(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "HANG_IDLE_S", 600)
 
     def run(name):
-        rel = f"dag_id=small_team/run_id=scheduled__2026-03-02T00:00:00+00:00/task_id=task/attempt=1.log"
+        rel = "dag_id=small_team/run_id=scheduled__2026-03-02T00:00:00+00:00/task_id=task/attempt=1.log"
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(samples.log(samples.SAMPLES[name]))

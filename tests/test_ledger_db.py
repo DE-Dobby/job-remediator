@@ -8,102 +8,21 @@ Skipped unless REMEDIATOR_TEST_DSN points at a database you can create schemas i
 Each test runs in its own throwaway schema, dropped afterwards.
 """
 import datetime
-import os
-import pathlib
-import uuid
 
 import pytest
 
 from remediator import ledger, rules
 from remediator.core import RunIdentity
 from remediator.jobtypes.spark import JOB_TYPE as SPARK
+from tests.postgres import DSN, MIGRATIONS, T0, decide, fail, q, run_of, run_sql
 
-DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
-SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
-MIGRATIONS = tuple(sorted(f.name for f in SQL.glob("*-ops-migrate-*.sql")))
-T0 = datetime.datetime(2026, 11, 20, 3, 0, tzinfo=datetime.timezone.utc)
-
-
-def _run(conn, *files):
-    with conn.cursor() as cur:
-        for f in files:
-            cur.execute((SQL / f).read_text())
-    conn.commit()
-
-
-@pytest.fixture
-def base():
-    """A connection to an empty schema holding only 01-ops-schema.sql."""
-    import psycopg2
-    conn = psycopg2.connect(DSN)
-    schema = f"t_{uuid.uuid4().hex[:12]}"
-    with conn.cursor() as cur:
-        cur.execute(f"CREATE SCHEMA {schema}")
-        cur.execute(f"SET search_path TO {schema}")
-    conn.commit()
-    _run(conn, "01-ops-schema.sql")
-    yield conn
-    conn.rollback()
-    with conn.cursor() as cur:
-        cur.execute(f"DROP SCHEMA {schema} CASCADE")
-    conn.commit()
-    conn.close()
-
-
-@pytest.fixture
-def conn(base):
-    _run(base, *MIGRATIONS, "02-ops-seed.sql")
-    return base
-
-
-def q(conn, sql, *params):
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-    conn.commit()
-    return rows
 
 
 def db_now(conn):
     """The clock rows are stamped by; this machine's can be behind or ahead of it."""
     return q(conn, "SELECT clock_timestamp()")[0][0]
-
-
-def run_of(job="partitions_8", key="r1", attempt=1, dag=None, **kw):
-    return RunIdentity(job, key, attempt, scheduler="airflow:test",
-                       workflow_id=dag or f"dag_{job}", task_id="run", **kw)
-
-
-def fail(conn, evidence, run, fixture="partitions_8", minutes=0.0, uid=None):
-    """Store one failed attempt of `run` as the collector would have seen it.
-
-    Returns:
-        (failure_id, ids, cls, sug)
-    """
-    ids = ledger.ensure_run(conn, run)
-    ev = evidence(fixture)
-    name = f"{run.job}-{run.run_key}-t{run.attempt}"
-    ev.update(app_name=name, run_id=name,
-              failed_at=(T0 + datetime.timedelta(minutes=minutes)).isoformat(),
-              unit={"cluster": "c1", "namespace": "spark", "uid": uid or f"uid-{name}"})
-    cls = SPARK.classify(ev)
-    sug = rules.suggest(conn, cls["error_code"], ev["config"], cls["failure_mode"],
-                        SPARK.current_value)
-    fid = ledger.store_failure(conn, ev, cls, sug, run, ids, SPARK.store_details,
-                               signals=SPARK.signals(ev, cls), classifier_ver="1")
-    return fid, ids, cls, sug
-
-
-def decide(conn, fid, cls, sug, action=None, **kw):
-    action = action or sug["action"]
-    d = {"action": action, "reason": f"test {action}", "error_code": cls["error_code"],
-         "failure_mode": cls["failure_mode"], "classifier_ver": "1", "observe_window_s": 3600,
-         "env": "reproduction", "delay_s": sug.get("delay_s"), **kw}
-    if action == "adjust" and "override" not in kw:
-        d["override"] = (sug["suggest_path"], sug["suggest_to"])
-    return ledger.decide(conn, fid, d)
 
 
 def settings(conn, ids):
@@ -117,7 +36,7 @@ def outcome(conn, decision_id):
 # ---------------------------------------------------------------- schema and seed
 
 def test_migrations_keep_old_rows_and_can_run_twice(base):
-    _run(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql")
+    run_sql(base, "03-ops-migrate-seams.sql", "04-ops-migrate-actions.sql")
     with base.cursor() as cur:
         cur.execute("""INSERT INTO job_overrides (job_name, target_path, value, succeeded_at)
                        VALUES ('worked', 'executor.memory', '1g', now())""")
@@ -128,7 +47,7 @@ def test_migrations_keep_old_rows_and_can_run_twice(base):
                        INSERT INTO failures (app_name, job_name, error_code, decision)
                        VALUES ('old-app', 'worked', 'old', 'adjust');
                        INSERT INTO runs (run_id, job_name) VALUES ('old-app', 'worked')""")
-    _run(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
+    run_sql(base, *MIGRATIONS, *MIGRATIONS, "02-ops-seed.sql", "02-ops-seed.sql")
     assert q(base, "SELECT count(*), count(*) FILTER (WHERE job_type = 'spark') "
                    "FROM error_types") == [(55 + 1, 40 + 1)]
     assert q(base, "SELECT count(*) FROM remediation_rules") == [(67 + 1,)]
@@ -218,7 +137,7 @@ def test_migration_10_converts_the_seeded_steps_and_leaves_changed_rules(conn):
         cur.execute("""UPDATE remediation_rules SET steps = '["1g","2g","4g"]'
                        WHERE error_code = 'heap'""")              # changed by hand
     conn.commit()
-    _run(conn, "10-ops-migrate-relative-steps.sql", "02-ops-seed.sql")
+    run_sql(conn, "10-ops-migrate-relative-steps.sql", "02-ops-seed.sql")
     now = {(r[0], r[1]): r[2:] for r in q(conn, """
         SELECT error_code, priority, steps, step_by, step_default FROM remediation_rules""")}
     assert now.pop(("heap", 1)) == (["1g", "2g", "4g"], None, None)

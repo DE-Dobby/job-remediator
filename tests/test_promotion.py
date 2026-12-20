@@ -3,13 +3,12 @@ the replay check and rollback run against a real Postgres in test_promotion_db.p
 
 The property that matters: in suggest a judge can only make a decision more careful, and in
 no mode can it get past the code's own checks (re-run safety, eligibility, caps)."""
-import urllib.request
 
 import pytest
 
 from remediator import config, notify, promotion
 from remediator.core import RunIdentity
-from tests.conftest import REAL_URLOPEN, FakeJev
+from tests.conftest import FakeJev
 
 ORDERS = "lake.sales.orders"
 ALT = "after waiting 120 seconds"

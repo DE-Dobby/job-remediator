@@ -2,7 +2,6 @@
 import csv
 import gzip
 import json
-import os
 
 from remediator.public_eval import ghalogs, loghub2
 

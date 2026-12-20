@@ -1,20 +1,15 @@
 """The policy store, the replay check, rollback and the notification ledger against a real
 Postgres (see test_ledger_db.py for how to point the tests at one)."""
 import json
-import os
-import pathlib
-import urllib.request
 
 import pytest
 
-from remediator import cli, config, core, dbinit, ledger, notify, promotion
+from remediator import cli, config, core, ledger, notify, promotion
 from remediator.core import RunIdentity
-from tests.conftest import REAL_URLOPEN, FakeJev
-from tests.test_flow_db import db  # noqa: F401  (the fixture: a migrated schema)
+from tests.conftest import FakeJev
+from tests.postgres import DSN, SQL
 
-DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
-SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 ALT = "after waiting 120 seconds"
 
 

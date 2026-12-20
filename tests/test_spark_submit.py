@@ -309,14 +309,6 @@ def test_a_history_server_that_fails_does_not_change_the_outcome(stub, monkeypat
 
 # ---------------------------------------------------------------- the whole loop
 
-BROADCAST = ("26/01/01 10:00:09 ERROR TaskSetManager: Task failed\n"
-             "org.apache.spark.sql.errors.SparkOutOfMemoryError: Not enough memory to build "
-             "and broadcast the table to all worker nodes. As a workaround, you can either "
-             "disable broadcast by setting spark.sql.autoBroadcastJoinThreshold to -1 or "
-             "increase the spark driver memory by setting spark.driver.memory to a higher "
-             "value.\n")
-
-
 @pytest.fixture
 def loop(world, stub, monkeypatch, tmp_path):
     """The real wrapper, ledger rules and spark job type on the in-memory ledger: one
@@ -325,7 +317,7 @@ def loop(world, stub, monkeypatch, tmp_path):
     monkeypatch.setattr(core, "record_attempt", REAL[1])
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "allow")
 
-    def attempt(n, output=BROADCAST, rc=1, args=("--master", "local[2]", "job.py")):
+    def attempt(n, output=fakespark.BROADCAST, rc=1, args=("--master", "local[2]", "job.py")):
         res = stub["go"](list(args), rc=rc, output=output, attempt=n)
         run = spark_submit.identity("orders", workflow_id="daily", task_id="load",
                                     run_key=RUN, attempt=n)

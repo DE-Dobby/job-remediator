@@ -6,71 +6,17 @@ test_ledger_db.py).
 """
 import dataclasses
 import json
-import os
 import pathlib
-import uuid
 
 import pytest
 
 from remediator import core, jobtypes, ledger
 from remediator.core import RunIdentity
 from tests.conftest import FakeJev, FixtureJobType
+from tests.postgres import DSN
 
-DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
-SQL = pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
-
-
-@pytest.fixture
-def db(monkeypatch, evidence):
-    """A migrated, seeded schema that core's own connections land in."""
-    import psycopg2
-    schema = f"t_{uuid.uuid4().hex[:12]}"
-    connect = lambda: psycopg2.connect(DSN, options=f"-c search_path={schema}")
-    admin = psycopg2.connect(DSN)
-    with admin.cursor() as cur:
-        cur.execute(f"CREATE SCHEMA {schema}")
-        cur.execute(f"SET search_path TO {schema}")
-        for f in ("01-ops-schema.sql", *sorted(x.name for x in SQL.glob("*-ops-migrate-*.sql")),
-                  "02-ops-seed.sql"):
-            cur.execute((SQL / f).read_text())
-    admin.commit()
-    opened = []
-    monkeypatch.setattr(ledger, "connect", lambda: opened.append(connect()) or opened[-1])
-    log = []
-
-    def play(job, run_key, script, jev=None, failed_at=None, mutate=None, **identity):
-        jt = FixtureJobType(evidence, script, failed_at=failed_at, mutate=mutate)
-        monkeypatch.setattr(jobtypes, "get", lambda name: jt)
-        submitted, decision = [], None
-        for attempt in sorted(script):
-            run = RunIdentity(job, run_key, attempt, **{"scheduler": "test", **identity})
-            settings = core.overrides_for(run, log=log.append)
-            jt.submit(run, settings)
-            submitted.append(settings)
-            ok = script[attempt] is None
-            core.record_attempt(run, settings, ok, log=log.append)
-            if ok:
-                return submitted, None
-            decision = core.judge(run, log=log.append, jev_client=jev)
-            if not decision.retry:
-                break
-        return submitted, decision
-
-    def q(sql, *params):
-        with admin.cursor() as cur:
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-        admin.commit()
-        return rows
-
-    yield {"play": play, "q": q, "log": log, "conn": admin, "opened": opened, "schema": schema}
-    admin.rollback()
-    with admin.cursor() as cur:
-        cur.execute(f"DROP SCHEMA {schema} CASCADE")
-    admin.commit()
-    admin.close()
 
 
 def test_adjust_then_success(db):

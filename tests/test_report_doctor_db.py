@@ -1,18 +1,16 @@
 """`remediator report` and `remediator doctor` against a real Postgres (see test_ledger_db.py
 for how to point the tests at one), with a fake Airflow API and History Server for doctor."""
 import json
-import os
 import threading
 import urllib.parse
 import urllib.request
 
 import pytest
 
-from remediator import cli, config, core, dbinit, doctor, governor, ledger, report
+from remediator import cli, config, core, dbinit, doctor, ledger, report
 from tests.conftest import REAL_URLOPEN
-from tests.test_flow_db import db  # noqa: F401  (the fixture: a migrated schema)
+from tests.postgres import DSN
 
-DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 
 

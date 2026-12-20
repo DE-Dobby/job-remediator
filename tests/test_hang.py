@@ -8,7 +8,6 @@ follow the field names of Spark's REST API, the log lines the cited sources' wor
 """
 import datetime
 import json
-import types
 
 import pytest
 

@@ -9,7 +9,6 @@ import urllib.request
 import pytest
 
 from remediator import advice, config, core
-from tests.test_flow_db import db  # noqa: F401 - the migrated schema fixture
 
 _URLOPEN = urllib.request.urlopen      # the real one; conftest blocks it in every test
 ANSWER = "The driver could not load a class its job needs. Add the jar to the image."

@@ -8,7 +8,6 @@ import pytest
 
 from remediator import core, sidejudge
 from remediator.jobtypes import airflow_api
-from tests.test_flow_db import db  # noqa: F401 - the migrated schema fixture
 
 ROW = {"queue_id": 7, "scheduler": "airflow:local", "workflow_id": "spark_orders",
        "task_id": "run", "job": "orders", "job_type": "spark", "run_key": "r1",

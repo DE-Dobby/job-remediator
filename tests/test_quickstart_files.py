@@ -3,7 +3,6 @@ here (docs/quickstart.md says how it was); these catch the drift that would brea
 import ast
 import pathlib
 
-import pytest
 import yaml
 
 from remediator import cli

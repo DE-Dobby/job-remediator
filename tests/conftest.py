@@ -1,4 +1,4 @@
-"""Fixtures shared by the tests. No cluster and no database are needed.
+"""Fixtures shared by the tests. Postgres fixtures require REMEDIATOR_TEST_DSN.
 
 tests/fixtures/<job>.json   collector output for one failed run of each
                             failure-reproduction job (JOBS), in the shape
@@ -28,8 +28,14 @@ tests/fixtures/rules.json   error_types.retryable and remediation_rules, a copy 
 import copy
 import json
 import pathlib
+import uuid
+from contextlib import closing
+from functools import partial
 
 import pytest
+
+from tests.fakeairflow import DAG, TASK, FakeAirflow
+from tests.postgres import DSN, MIGRATIONS, q, run_sql
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 JOBS = ("udf_oom_killed", "udf_pyspark_memory", "jdbc_single_partition",
@@ -745,3 +751,100 @@ def hook(monkeypatch):
     server = HookServer()
     yield server
     server.close()
+
+
+# ---------------------------------------------------------------- optional Postgres flows
+
+@pytest.fixture
+def pg_schema():
+    return f"t_{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture
+def base(pg_schema):
+    """A disposable schema with just the initial tables for migration tests."""
+    if not DSN:
+        pytest.skip("REMEDIATOR_TEST_DSN is not set")
+    import psycopg2
+
+    with closing(psycopg2.connect(DSN)) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute(f"CREATE SCHEMA {pg_schema}")
+            cur.execute(f"SET search_path TO {pg_schema}")
+        try:
+            run_sql(conn, "01-ops-schema.sql")
+            yield conn
+        finally:
+            conn.rollback()
+            with conn, conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA {pg_schema} CASCADE")
+
+
+@pytest.fixture
+def conn(base):
+    """A migrated and seeded ledger in the test's schema."""
+    run_sql(base, *MIGRATIONS, "02-ops-seed.sql")
+    return base
+
+
+@pytest.fixture
+def db(conn, pg_schema, monkeypatch, evidence):
+    """Run core and its independent connections against the same isolated ledger."""
+    import psycopg2
+
+    opened = []
+
+    def connect():
+        client = psycopg2.connect(DSN, options=f"-c search_path={pg_schema}")
+        opened.append(client)
+        return client
+
+    monkeypatch.setattr(ledger, "connect", connect)
+    log = []
+
+    def play(job, run_key, script, jev=None, failed_at=None, mutate=None, **identity):
+        jt = FixtureJobType(evidence, script, failed_at=failed_at, mutate=mutate)
+        monkeypatch.setattr(jobtypes, "get", lambda name: jt)
+        submitted, decision = [], None
+        for attempt in sorted(script):
+            run = core.RunIdentity(job, run_key, attempt, **{"scheduler": "test", **identity})
+            settings = core.overrides_for(run, log=log.append)
+            jt.submit(run, settings)
+            submitted.append(settings)
+            ok = script[attempt] is None
+            core.record_attempt(run, settings, ok, log=log.append)
+            if ok:
+                return submitted, None
+            decision = core.judge(run, log=log.append, jev_client=jev)
+            if not decision.retry:
+                break
+        return submitted, decision
+
+    try:
+        yield {"play": play, "q": partial(q, conn), "log": log, "conn": conn,
+               "opened": opened, "schema": pg_schema}
+    finally:
+        for client in opened:
+            if not client.closed:
+                client.close()
+
+
+@pytest.fixture
+def airflow(monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", REAL_URLOPEN)   # the guard is for Jev
+    fake = FakeAirflow()
+    monkeypatch.setattr(config, "AIRFLOW_API_URL", fake.url)
+    monkeypatch.setenv("REMEDIATOR_AIRFLOW_API_URL", fake.url)
+    monkeypatch.setenv("REMEDIATOR_AIRFLOW_API_TOKEN", "t")
+    from remediator.jobtypes import airflow_api
+    airflow_api._token.clear()
+    yield fake
+    fake.close()
+
+
+@pytest.fixture
+def reviewed(db, monkeypatch):
+    monkeypatch.setattr(config, "SCHEDULER", "airflow:test")
+    ledger.sync_outputs(db["conn"], [
+        dict(scheduler="airflow:test", workflow_id=DAG, task_id=TASK, external_writes="none",
+             outputs=[dict(kind="path", identifier="local/out", rerun_safe="yes")])])

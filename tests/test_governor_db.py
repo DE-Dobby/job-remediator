@@ -1,17 +1,14 @@
 """The kill switch and the budgets against a real Postgres (see test_ledger_db.py for how to
 point the tests at one): the pause table, what the counts read, expiry, the trip, and the
 commands."""
-import dataclasses
-import os
 
 import pytest
 
 from remediator import cli, config, core, governor, jobtypes, ledger
 from remediator.core import RunIdentity
 from tests.conftest import FixtureJobType
-from tests.test_flow_db import db  # noqa: F401  (the fixture: a migrated schema)
+from tests.postgres import DSN, run_sql
 
-DSN = os.environ.get("REMEDIATOR_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 
 
@@ -61,7 +58,6 @@ def test_a_pause_that_ran_out_ends_itself_and_can_be_set_again(db):
 
 def test_two_workers_pausing_at_once_make_one_pause(db):
     import concurrent.futures
-    import psycopg2
 
     def pause(_):
         c = ledger.connect()
@@ -151,10 +147,5 @@ def test_resume_ends_an_automatic_pause_too(db, capsys, monkeypatch):
 
 
 def test_the_migration_can_run_twice(db):
-    import pathlib
-    sql = (pathlib.Path(__file__).resolve().parent.parent / "infra" / "sql"
-           / "21-ops-migrate-pause-budget.sql").read_text()
     for _ in range(2):
-        with db["conn"].cursor() as cur:
-            cur.execute(sql)
-        db["conn"].commit()
+        run_sql(db["conn"], "21-ops-migrate-pause-budget.sql")

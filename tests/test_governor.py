@@ -2,7 +2,7 @@
 it says, who is told. The SQL behind it runs on a real Postgres in test_governor_db.py."""
 import pytest
 
-from remediator import cli, config, core, governor, notify
+from remediator import config, core, governor
 
 PARTITIONS = "conf.spark.sql.shuffle.partitions"
 

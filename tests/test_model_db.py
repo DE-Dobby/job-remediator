@@ -4,7 +4,7 @@ REMEDIATOR_TEST_DSN is set (see test_ledger_db.py)."""
 import pytest
 
 from remediator import ledger, model
-from tests.test_ledger_db import DSN, SQL, T0, base, conn, decide, fail, q, run_of  # noqa: F401
+from tests.postgres import DSN, SQL, T0, decide, fail, q, run_of
 
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 CAND = {"candidate_key": "retry|||", "kind": "retry", "rule_id": 18,

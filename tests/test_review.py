@@ -9,8 +9,7 @@ import pytest
 import yaml
 
 from remediator import cli, config, core, dispatch, ledger, notify, review
-from tests.test_flow_db import db  # noqa: F401
-from tests.test_rerun_race_db import DAG, RUN, TASK, airflow, reviewed  # noqa: F401
+from tests.fakeairflow import DAG, RUN, TASK
 
 
 def test_draft_keeps_conflicts_unknown_and_blocks_loading(tmp_path, capsys):

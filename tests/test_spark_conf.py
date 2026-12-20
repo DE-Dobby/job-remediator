@@ -13,7 +13,6 @@ import pytest
 
 from remediator import config, core, spark_conf, spark_submit
 from remediator.jobtypes import spark, tasklog
-from remediator.jobtypes.spark import airflow_log
 from tests.conftest import REAL_URLOPEN
 from tests.small_team import spark_logs as logs
 
