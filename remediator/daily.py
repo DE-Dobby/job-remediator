@@ -250,7 +250,7 @@ def run(
             targets = {name: ms.Target(sink, values) for name, sink in sinks.items()}
             batches[out.kind, out.partition] = batch, targets, out.through
             if apply and authorize and fenced() is True:
-                ms.reconcile(
+                ms._reconcile(
                     ledger,
                     batch,
                     targets,
@@ -259,11 +259,14 @@ def run(
                     fenced=fenced,
                     budget=budget,
                     observer=observe,
+                    daily_sweep=True,
                 )
 
         results = {}
         for key, (batch, targets, through) in batches.items():
-            result = ms.reconcile(ledger, batch, targets)
+            result = ms._reconcile(
+                ledger, batch, targets, False, None, None, 0, None, daily_sweep=True
+            )
             results[key] = result
             if not result.complete:
                 failed.add(through)

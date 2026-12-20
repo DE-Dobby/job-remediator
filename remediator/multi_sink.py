@@ -229,6 +229,8 @@ def _reconcile(
     check_source=None,
     evidence=None,
     project=None,
+    *,
+    daily_sweep=False,
 ):
     targets = dict(targets)
     if check_source is None:
@@ -317,13 +319,18 @@ def _reconcile(
                 raise Conflict("newer generation reserved")
             return (set(json.loads(row[1])), bool(row[2])) if row else (set(), False)
 
-        begin()
+        verified, receipt = begin()
+        if daily_sweep and apply and receipt:
+            # A daily close makes a separate physical verification pass under
+            # the same writer exclusion. A receipt only skips the write pass.
+            return Result(False, {}, manifest)
         if apply:
             db.execute(
                 "INSERT OR IGNORE INTO batches(id,stream,generation,manifest) VALUES(?,?,?,?)",
                 (batch.key, batch.stream, batch.generation, manifest),
             )
-        db.commit()
+        if apply or not daily_sweep:
+            db.commit()
         states = {}
 
         def inspect(name):
@@ -333,6 +340,13 @@ def _reconcile(
                 raise
             except Exception:  # noqa: BLE001 - isolate adapter failures
                 return "unknown", None
+
+        if daily_sweep and not apply:
+            # Inspect every live destination once, inside this ledger read
+            # transaction. There is no mutation here to check a second time.
+            states = {name: inspect(name)[0] for name in plan}
+            ok = receipt and all(s == "verified" for s in states.values())
+            return Result(ok, states, manifest)
 
         for name, wanted in plan.items():
             verified, _ = begin()

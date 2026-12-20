@@ -27,6 +27,7 @@ class View:
     receipt: src.Evidence | None
     producer: src.Evidence | None
     delivery: Shipment
+    witness: src.Evidence | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class Report:
     result: ms.Result | daily.Progress | None = None
     verified: src.Check | None = None
     outstanding: tuple[src.Scope, ...] = ()
+    witness_checks: list[src.Check] = field(default_factory=list)
 
     @property
     def partition_complete(self):
@@ -67,6 +69,10 @@ class Report:
 
 
 Stop = ms.RecoveryStop
+
+# cuts.intake was a boolean before witness support. Existing 0/1 rows retain
+# their meaning and require explicit revalidation to advance to a higher level.
+_LEVELS = {"producer": 0, "intake": 1, "witness": 2}
 
 
 class _Run:
@@ -177,6 +183,24 @@ def _usable(check):
     )
 
 
+def _read_view(run, load, scope):
+    def read_view():
+        view = load(scope)
+        d = view.delivery
+        return View(
+            view.receipt,
+            view.producer,
+            Shipment(d.scope, tuple((k, v) for k, v in d.rows), d.observed),
+            getattr(view, "witness", None),
+        )
+
+    view = run.read("load", read_view)
+    while view.delivery.observed is not True:
+        run.pause("incomplete_read")
+        view = run.read("load", read_view)
+    return view
+
+
 def _obtain(run, view, supply, full, journal, mode):
     scope = run.scope
     shipment = view.delivery
@@ -197,8 +221,27 @@ def _obtain(run, view, supply, full, journal, mode):
         final = audit.end_to_end
         checks = (audit.origin, audit.transit, final)
     run.report.audits.append(audit)
+    if mode == "witness":
+        # Keep audit.origin, transit and end_to_end relative to the receipt.
+        # The independent pre-intake close covers losses shared by all three.
+        evidence = view.witness
+        final = src.compare(scope, rows, evidence, observed=shipment.observed)
+        if final.missing is None:
+            before = src.Check(scope, final.reason)
+        elif audit.end_to_end.missing is None:
+            before = src.Check(scope, "receipt_" + audit.end_to_end.reason)
+        else:
+            before = src._compare_entries(
+                scope, view.receipt.entries, dict(evidence.entries)
+            )
+        run.report.witness_checks.append(before)
+        if not _usable(before):
+            raise Stop("witness_" + before.reason)
+        checks += (final,)
     if journal:
-        journal.bind(evidence, view.producer)
+        journal.bind(
+            evidence, view.producer, view.receipt if mode == "witness" else None
+        )
     for check in checks:
         if not _usable(check):
             raise Stop(check.reason)
@@ -233,7 +276,7 @@ def _obtain(run, view, supply, full, journal, mode):
     return combined, evidence
 
 
-def _reserve(db, run, mode):
+def _reserve(db, run, mode, *, commit=True):
     """Pin stronger evidence and keep a durable list of unfinished partitions."""
     scope = run.scope
     if run.apply:
@@ -241,6 +284,16 @@ def _reserve(db, run, mode):
         db.execute("CREATE TABLE IF NOT EXISTS strict_jobs(job PRIMARY KEY)")
         db.execute("""CREATE TABLE IF NOT EXISTS pending(
             job,day,version,revision,generation,PRIMARY KEY(job,day))""")
+    if (
+        mode != "witness"
+        and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='witness_jobs'"
+        ).fetchone()
+        and db.execute(
+            "SELECT 1 FROM witness_jobs WHERE job=?", (scope.job,)
+        ).fetchone()
+    ):
+        raise Stop("witness_required")
     if (
         mode == "producer"
         and db.execute("SELECT 1 FROM strict_jobs WHERE job=?", (scope.job,)).fetchone()
@@ -255,8 +308,11 @@ def _reserve(db, run, mode):
             ).fetchone()
         ):
             raise Stop("stale_delivery")
-        if mode == "intake":
+        if mode != "producer":
             db.execute("INSERT OR IGNORE INTO strict_jobs VALUES(?)", (scope.job,))
+        if mode == "witness":
+            db.execute("CREATE TABLE IF NOT EXISTS witness_jobs(job PRIMARY KEY)")
+            db.execute("INSERT OR IGNORE INTO witness_jobs VALUES(?)", (scope.job,))
         db.execute(
             """INSERT INTO pending VALUES(?,?,?,?,?)
             ON CONFLICT(job,day) DO UPDATE SET version=excluded.version,
@@ -271,7 +327,8 @@ def _reserve(db, run, mode):
             ),
         )
         run.guard()
-        db.commit()
+        if commit:
+            db.commit()
     run.report.outstanding = _pending(db, scope.job)
 
 
@@ -316,7 +373,38 @@ class _Journal:
             except sqlite3.IntegrityError:
                 raise Stop("version_reused") from None
 
-    def bind(self, evidence, producer):
+    def _bind_receipt(self, receipt):
+        # Earlier intake-only runs stored their receipt in cuts.seal. In
+        # witness mode that column binds the independent sender's close.
+        legacy = self.db.execute(
+            "SELECT seal FROM cuts WHERE stream=? AND generation=? AND intake=1",
+            self.key,
+        ).fetchone()
+        if legacy and legacy != (receipt.seal,):
+            raise Stop("receipt_conflict")
+        if self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='receipts'"
+        ).fetchone():
+            bound = self.db.execute(
+                "SELECT seal FROM receipts WHERE stream=? AND generation=?",
+                self.key,
+            ).fetchone()
+            if bound:
+                if bound != (receipt.seal,):
+                    raise Stop("receipt_conflict")
+                return
+        if self.run.apply:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS receipts(
+                stream,generation,seal,PRIMARY KEY(stream,generation))""")
+            self.db.execute(
+                "INSERT INTO receipts VALUES(?,?,?)", self.key + (receipt.seal,)
+            )
+            self.run.guard()
+            self.db.commit()
+
+    def bind(self, evidence, producer, receipt=None):
+        if receipt is not None:
+            self._bind_receipt(receipt)
         if src.compare(self.run.scope, (), producer).missing is not None:
             prior = self.db.execute(
                 "SELECT producer FROM cuts WHERE stream=? AND generation=?", self.key
@@ -378,28 +466,43 @@ class _Journal:
         return values
 
 
+def _mark_verified(db, journal, mode):
+    db.execute(
+        "UPDATE cuts SET intake=? WHERE stream=? AND generation=?",
+        (_LEVELS[mode],) + journal.key,
+    )
+
+
 def _prior(path, scope, mode, cache):
-    """Include pre-upgrade failures and closures lacking an independent intake."""
+    """Include pre-upgrade failures and closures lacking required evidence."""
     if not path.exists():
         return ()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         checks = src.history(db, scope.job)
+    if (
+        cache is not None
+        and not cache.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='cuts'"
+        ).fetchone()
+    ):
+        cache = None
     pending = []
     for check in checks:
         other = check.scope
         if other.day == scope.day:
             continue
         if not check.ok or (
-            mode == "intake"
+            mode != "producer"
             and (
                 cache is None
                 or not cache.execute(
-                    "SELECT 1 FROM cuts WHERE stream=? AND generation=? AND version=? AND revision=? AND intake=1",
+                    "SELECT 1 FROM cuts WHERE stream=? AND generation=? AND version=? AND revision=? AND intake>=?",
                     (
                         ms.digest([other.job, other.day]),
                         other.generation,
                         other.input_version,
                         other.revision,
+                        _LEVELS[mode],
                     ),
                 ).fetchone()
             )
@@ -452,11 +555,12 @@ def recover(
     """Run one scheduled partition. latest() must stay within one job and day.
 
     load(scope) returns View. supply(scope, key_hashes_or_None) returns Shipment.
-    mode="producer" skips intake explicitly. Intake apply pins the stronger mode.
+    mode="producer" skips intake. mode="witness" requires a pre-intake close.
+    Applying a stronger mode pins that requirement for the entire job.
     policy(scope), fenced(), authorize(name, snapshot) require literal True.
     With store, use daily SQL and aggregate publication instead of transform.
     """
-    if mode not in ("intake", "producer"):
+    if mode not in _LEVELS:
         raise ValueError("unknown evidence mode")
     if type(apply) is not bool or type(full) is not bool or not sinks:
         raise ValueError("invalid mode or destinations")
@@ -561,19 +665,7 @@ def recover(
             ]
             daily._collect(store, holds, lambda _: run.guard())
 
-        def read_view():
-            view = load(scope)
-            d = view.delivery
-            return View(
-                view.receipt,
-                view.producer,
-                Shipment(d.scope, tuple((k, v) for k, v in d.rows), d.observed),
-            )
-
-        view = run.read("load", read_view)
-        while view.delivery.observed is not True:
-            run.pause("incomplete_read")
-            view = run.read("load", read_view)
+        view = _read_view(run, load, scope)
         rows, evidence = _obtain(run, view, supply, full, journal, mode)
         report.verified = src.compare(scope, rows, evidence)
         if not report.verified.ok:
@@ -624,16 +716,14 @@ def recover(
             )
         if (
             apply
-            and mode == "intake"
+            and mode != "producer"
             and (
                 result.source_check.ok
                 if isinstance(result, ms.Result)
                 else all(c.ok for c in result.attempts)
             )
         ):
-            db_cache.execute(
-                "UPDATE cuts SET intake=1 WHERE stream=? AND generation=?", journal.key
-            )
+            _mark_verified(db_cache, journal, mode)
             run.guard()
             db_cache.commit()
         if apply:

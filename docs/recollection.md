@@ -89,6 +89,10 @@ report = recover(
   permissions and fencing atomically at the storage boundary and authorize
   read access independently, including inspection.
 
+Use [daily close](daily-close.md) for multiple corrections in one scheduled
+run. Select [witness mode](intake-witness.md) when the sender has a separate
+record of events before intake.
+
 ## State, limits and restart
 
 Keep the ledger, daily store and adjacent `.recovery` database together in

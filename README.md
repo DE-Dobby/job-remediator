@@ -31,6 +31,10 @@ intake, stored orders and delivery, then refill missing keys from an authorized
 archive and verify SQL, CSV, search and daily outputs. A producer-only mode
 covers transport loss when independent intake is unavailable.
 
+[Close a daily batch](docs/daily-close.md) with new and corrected dates in
+one scheduled call. An optional [independent sender record](docs/intake-witness.md)
+helps detect losses before intake. Try `python -m remediator.daily_close_example`.
+
 [Verify a closed producer snapshot](docs/source-completeness.md) before publishing
 received rows or computing daily totals. Run `python -m remediator.source_example`
 to see a missing order block SQL and CSV until retransmission.
