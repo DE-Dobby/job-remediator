@@ -2,8 +2,10 @@
 
 Use `remediator.batch.Batch` when a producer closes a complete set of rows
 once per business date and your existing Python job writes those rows. A
-delivery can lose some or all rows in transit. The sender and receiver need
-the same dedicated, persistent local directory. No separate service is required.
+delivery can lose some or all rows in transit. The sender and receiver can
+use [separate storage](#separate-storage) and exchange bytes over an existing
+application connection. A job with a shared local directory can keep using
+that directory without a service.
 
 Run `python -m examples.batch` from the checkout with the package installed.
 The [example](../examples/batch.py) uses temporary databases. It blocks a
@@ -68,6 +70,64 @@ write_orders(rows)
   still owns its transaction, retries, post-write checks and downstream
   scheduling. Make the writer idempotent. The library never marks a business
   write as complete or changes the source rows.
+
+## Separate storage
+
+Run `python -m examples.batch_exchange` from the checkout. This
+[loopback HTTP example](../examples/batch_exchange.py) sends only the normal
+delivery and a port to a new consumer process. It restores one missing order
+before committing to a business table. Each process owns its own directory.
+The example uses synthetic data and fixed permissions on one machine.
+
+**Producer.** Register the following function with an existing authenticated
+request handler for this job and date. The application chooses the producer,
+the date, the directory and the permissions. Keep the same producer state
+available for retries.
+
+```python
+from remediator.batch import Batch
+
+sender = Batch(sender_state, "orders", day, key="id")
+sender.seal(original_rows, retain=True)
+
+def handle_request(body: bytes) -> bytes:
+    return sender.respond(body, allowed=may_serve)
+```
+
+`may_serve()` must return exactly `True` for a caller authorized to read
+this close and its retained rows. Enforce access to the entire batch at the
+endpoint. A consumer with archive access can request any key in this batch.
+Handle `BatchBlocked` as a failed request without returning data.
+
+**Consumer.** Supply a synchronous `bytes -> bytes` function that calls that
+endpoint. Pass the response body through unchanged. Raise on a timeout or
+unsuccessful response. Include the normal application authentication and set
+transport timeouts and message size limits appropriate for this batch.
+
+```python
+from remediator.batch import Batch
+
+batch = Batch(receiver_state, "orders", day, key="id", exchange=call_producer)
+rows = batch.repair(delivered_rows, allowed=may_repair, fenced=still_owner)
+write_orders(rows)
+```
+
+* For verification alone, omit `retain=True` and use `batch.check(delivered_rows)`.
+  Both methods fetch a manifest containing a pair of fingerprints per row.
+  Its size grows with the batch and may exceed the size of short rows.
+  Verification performs no archive reads and writes no consumer state.
+* Recovery requests only the missing keys. A complete delivery needs one
+  exchange. A partial one normally needs two. A lost row reply can cause a
+  bounded retry. A failed manifest request stops the call. A disconnected
+  receiver never falls back to a local archive or silently accepts old staging.
+* The receiver keeps its staging database and journal. On recovery it also
+  records the immutable close checksum in `receipts.db`. Subsequent recovery
+  and check calls reject a conflicting close for that date. A check before
+  the first recovery relies on the trusted producer's current close.
+* Use a trusted channel that authenticates both sides, such as an existing
+  service connection. The library does not start a server or manage transport
+  authentication. The manifest, requested keys and row responses are sensitive.
+  The consumer's approved staging can contain a full copy of the business rows.
 
 ## Input and storage contract
 

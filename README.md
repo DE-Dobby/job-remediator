@@ -106,6 +106,12 @@ write_orders(rows)
 Use `batch.seal(original)` and `batch.check(delivery)` for verification alone.
 Recovery stores row data locally and requires both live permission checks.
 
+The two jobs can [use separate storage](docs/batch.md#separate-storage).
+Pass `exchange=call_producer` to the receiver and route its byte requests
+to `batch.respond(request, allowed=may_serve)` on the sender. The receiver
+fetches a manifest and requests rows only for missing keys. Try
+`python -m examples.batch_exchange` from the checkout for a local HTTP example.
+
 Run `python -m remediator.demo.integrity` after installation. The example collects
 CSV files into resumable SQLite storage, checks the publication against independent
 SQL rows and verifies a separately approved new file. For read-only checks use
