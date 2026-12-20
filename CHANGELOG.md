@@ -7,6 +7,11 @@ All notable changes are listed here. The format follows
 
 ### Added
 
+- [Input row counts](docs/classifier.md#measuring-the-input) can refine retry
+  scores when the effect of batch size holds up on later, verified examples.
+- [Bounded recovery](docs/partitioned.md) stages separately authorized
+  transformations of independent records and checks every chunk before release.
+
 - [Verify repairs](docs/classifier.md#record-a-repair) against the next retry
   of the failed run. The local classifier uses verified outcomes and matched
   human actions. Upgrade the ledger and retrain older models in shadow.

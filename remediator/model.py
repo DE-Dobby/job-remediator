@@ -31,12 +31,13 @@ import pathlib
 import re
 import tempfile
 
-from remediator import config
+from remediator import _workload, config
 
 FEATURE_VERSION = "1"
 SCHEMA_VERSION = 30                 # verified outcomes and action-specific reviews
 JUDGE = "model"
 FORMAT = 1
+WORKLOAD_FORMAT = 2                 # old readers must never ignore a learned size rule
 MIN_RUNS, MIN_JOBS = 10, 3          # per error type, with MIN_OUTCOMES (starting values)
 MIN_CELL = 5                        # outcomes a baseline cell needs to be used
 PRIOR = (1.0, 1.0)                  # Beta(a, b): a placeholder, not a measured value
@@ -64,6 +65,11 @@ def mib(value) -> float | None:
     return float(m.group(1)) * UNIT[m.group(2).lower()] if m else None
 
 
+def _has_unit(value):
+    match = SIZE.fullmatch(str(value))
+    return bool(match and match.group(2))
+
+
 def _counts(rec: dict | None) -> tuple[int, float]:
     """(outcomes, smoothed success rate) of one scope of ledger.precedents()."""
     rec = rec or {}
@@ -75,7 +81,7 @@ def _counts(rec: dict | None) -> tuple[int, float]:
 def features(*, run, cls: dict, signal_keys: list[str], candidate: dict, precedent: dict | None,
              group: dict | None, provenance: str | None, rerun_safe: str | None,
              max_tries: int, asis_retries: int = 0, ladder: dict | None = None,
-             env: str | None = None) -> dict:
+             env: str | None = None, input_rows: int | None = None) -> dict:
     """Build the features of one failure and one candidate, as of the judgment.
 
     Args:
@@ -90,11 +96,13 @@ def features(*, run, cls: dict, signal_keys: list[str], candidate: dict, precede
         rerun_safe: the job's declared re-run safety.
         asis_retries: earlier attempts of this run that were re-run unchanged.
         ladder: candidates.ladder() output, or None.
+        input_rows: trusted count from the frozen input before the retry, if available.
 
     Returns:
         {"version", "cat": {name: value}, "num": {name: number}, "signals": [keys]}.
         Every value is a category from a closed list, a count or a ratio.
     """
+    _workload.validate(input_rows)
     p = precedent or {}
     before, after = mib(candidate.get("from_value")), mib(candidate.get("to_value"))
     num = {"attempt": run.attempt, "attempts_left": max(0, max_tries - run.attempt),
@@ -104,6 +112,10 @@ def features(*, run, cls: dict, signal_keys: list[str], candidate: dict, precede
            "ladder_left": (ladder or {}).get("steps_left_after", 0),
            "asis_retries": asis_retries,
            "incident_members": (group or {}).get("members") or 0}
+    if (input_rows and candidate["kind"] == "adjust" and before and after
+            and 0 < before < after < math.inf
+            and all(_has_unit(candidate[k]) for k in ("from_value", "to_value"))):
+        num.update(input_rows=input_rows, from_mib=before, to_mib=after)
     for scope in SCOPES:
         num[f"{scope}.n"], num[f"{scope}.rate"] = _counts(p.get(scope))
     cat = {"error_code": cls["error_code"], "failure_mode": cls.get("failure_mode") or "none",
@@ -140,13 +152,20 @@ def fit_baseline(rows: list[dict]) -> dict:
             cell = cells.setdefault(k, [0, 0])
             cell[0] += r["label"]
             cell[1] += 1
-    return {"cells": cells, "total": total, "min_cell": MIN_CELL, "prior": list(PRIOR)}
+    base = {"cells": cells, "total": total, "min_cell": MIN_CELL, "prior": list(PRIOR)}
+    profiles = _workload.fit(rows, MIN_CELL, TEST_SHARE)
+    if profiles:
+        base["workload"] = profiles
+    return base
 
 
 def score_baseline(base: dict, f: dict) -> float:
     """The smoothed rate (successes + a) / (outcomes + a + b) of the narrowest cell with
     enough outcomes, else of all rows."""
     a, b = base.get("prior") or PRIOR
+    band = _workload.match(base, f)
+    if band:
+        return (band["succeeded"] + a) / (band["outcomes"] + a + b)
     for lv in _levels(f):
         s, n = base["cells"].get(json.dumps(lv), (0, 0))
         if n >= base.get("min_cell", MIN_CELL):
@@ -281,7 +300,10 @@ def load(directory: pathlib.Path | None = None) -> Model | None:
         data = json.loads(file.read_text())
     except (OSError, ValueError):
         return None
-    if (not isinstance(data, dict) or data.get("format") != FORMAT
+    if not isinstance(data, dict) or not isinstance(data.get("baseline", {}), dict):
+        return None
+    expected = WORKLOAD_FORMAT if data.get("baseline", {}).get("workload") else FORMAT
+    if (data.get("format") != expected
             or data.get("feature_version") != FEATURE_VERSION
             or data.get("schema_version") != SCHEMA_VERSION):
         return None
@@ -413,6 +435,9 @@ def compare(train: list[dict], test: list[dict], lg: dict | None) -> dict:
            "baseline": _metrics(y, [score_baseline(base, r["features"]) for r in test])}
     out["baseline"]["reliability"] = reliability(
         y, [score_baseline(base, r["features"]) for r in test])
+    if "workload" in base:
+        out["baseline"]["workload_matches"] = sum(
+            _workload.match(base, r["features"]) is not None for r in test)
     if lg:
         scores = [score_logistic(lg, r["features"]) for r in test]
         keep = [(label, s) for label, s in zip(y, scores) if s is not None]
@@ -494,12 +519,16 @@ def train(raw: list[dict], cut=None, env: str | None = "production",
                          "the counts were not beaten on the later block" if lg else
                          "scikit-learn is not installed")
     final = fit_logistic(rows, lg["c"]) if use == "logistic" else None
-    data = {"format": FORMAT, "feature_version": FEATURE_VERSION,
+    base = fit_baseline(rows)
+    if "workload" in base:
+        evaluation["workload_profiles"] = len(base["workload"])
+    data = {"format": WORKLOAD_FORMAT if "workload" in base else FORMAT,
+            "feature_version": FEATURE_VERSION,
             "schema_version": SCHEMA_VERSION, "use": use,
             "cut": cut.isoformat() if hasattr(cut, "isoformat") else cut,
             "trained_at": (now or datetime.datetime.now(datetime.timezone.utc)).isoformat(),
             "rows": len(rows), "types": gate, "env": env,
-            "baseline": fit_baseline(rows), "logistic": final,
+            "baseline": base, "logistic": final,
             "baseline_types": sorted({r["features"]["cat"]["error_code"] for r in rows}),
             "kinds": sorted({r["features"]["cat"]["kind"] for r in rows}),
             "evaluation": evaluation}
@@ -522,6 +551,8 @@ def explain(model: Model, top: int = 15) -> dict:
         out["weights"] = [{"feature": n, "weight": c} for n, c in w]
         out["intercept"] = lg["intercept"]
     base = model.data["baseline"]
+    if "workload" in base and model.use == "baseline":
+        out["workload"] = base["workload"]
     out["counts"] = sorted(({"cell": json.loads(k), "succeeded": v[0], "outcomes": v[1]}
                             for k, v in base["cells"].items() if json.loads(k)[0] != "cell"),
                            key=lambda c: c["cell"])

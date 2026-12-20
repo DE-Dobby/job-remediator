@@ -13,7 +13,7 @@ with [remediator policy](judges.md#promoting-a-judge-shadow-suggest-auto).
 | Part | State |
 |---|---|
 | `REMEDIATOR_MODEL` | `off` (default), `shadow`, `suggest` or `auto`; any other word is off. `shadow` and above score and store. `suggest` and `auto` are the highest mode the model's policy row may act in: the environment is a ceiling, the row (`remediator policy set <type> --judge model`) is the choice |
-| Features | `model.features()`: categories, counts and signal keys of section 3, stored in `judgment.features` (migration 13) at judgment time, **also when there is no model** (status `no_model`), so the training data accumulates from the day `shadow` is turned on. Never log text, messages, config values or names (a test checks that) |
+| Features | `model.features()` stores categories, counts and signal keys in `judgment.features` at judgment time, including in shadow mode with no model yet. [Input size](#measuring-the-input) is optional. |
 | Baseline | smoothed counts, `(succeeded + 1) / (outcomes + 2)` at the narrowest cell with at least 5 outcomes: (error type, mode, kind, setting, delay), then (error type, kind), then (kind), then all rows. No job-level cell yet; the job enters the logistic model through its counts |
 | Logistic regression | scikit-learn L2, penalty chosen on the tail of the training block; serving is plain Python from the JSON weights. Kept only if its Brier score beats the counts on the later block by more than 0.005, else the counts are the model (`evaluation.chosen`) |
 | Model file | `model.json` (and `model-<version>.json`) in `REMEDIATOR_MODEL_DIR`, JSON; the version is a hash of its content. Loading refuses another ledger schema or feature version: that is `no_model` |
@@ -27,6 +27,37 @@ Training is explicit. After a schema upgrade, retrain in shadow and check the
 new model's scores before promotion. The sections on calibration, drift,
 scheduled training, new model families and historical imports describe design
 options. Current policy checks are in [judges.md](judges.md#the-promotion-check).
+
+## Measuring the input
+
+Provide a count from a complete, immutable input snapshot **before** a retry.
+For example, pass `core.judge(run, input_rows=count)` or use
+`remediator judge orders run-42 1 --input-rows 86000`. Reuse trusted metadata
+when available. Counting a large table may cost an additional scan. Never
+substitute rows already delivered, processed or written. Omit the count if
+row widths, memory costs or processing logic differ materially across jobs.
+
+The counts model can pool comparable memory increases across known failure
+modes. It records the input count and both candidate sizes in MiB. It matches
+the environment, job type, error, setting, sizes, attempt number and signals.
+Only the rule's first choice on a batch safe to retry outside an incident
+qualifies. Other candidates follow the existing scoring path.
+
+For each group the earlier 70% of decisions supply two ranges. Only outcomes
+known before the later block count toward them. Each range needs at least
+five observations, two input sizes and two jobs. All successes must have
+smaller inputs than all failures. At least five later examples must confirm
+each range. The later examples cannot widen the ranges. Within a confirmed
+range the model uses its smoothed success rate. Missing counts, unfamiliar
+modes, conflicting observations and sizes in the gap or outside both ranges
+fall back to the previous scoring method.
+
+Collect the count in shadow mode, retrain and repeat the
+[policy check](judges.md#the-promotion-check). `model explain` lists learned
+ranges for the counts model. Model files containing ranges use format 2 so
+older readers decline them. No database migration is required for this feature.
+When an input is too large, [partitioned recovery](partitioned.md) requires
+separate authorization. A model score never grants that permission.
 
 ## 1. What it predicts
 

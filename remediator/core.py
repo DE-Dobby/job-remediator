@@ -41,7 +41,7 @@ import datetime
 import fnmatch
 from typing import Callable
 
-from remediator import (advice, atomic_batch, candidates, commit_check, config, governor, jev, jobtypes,
+from remediator import (_workload, advice, atomic_batch, candidates, commit_check, config, governor, jev, jobtypes,
                         ledger, llm_judge, model, notify, promotion, rules, shadow, verification)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
@@ -802,7 +802,7 @@ def _stored_decision(run: RunIdentity) -> Decision | None:
 
 def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
           llm_client="env",
-          signal: str | None = None) -> Decision:
+          signal: str | None = None, *, input_rows: int | None = None) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
     The rule's action is followed unless a stop condition turns it into 'escalate'. One
@@ -829,6 +829,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             REMEDIATOR_JUDGES has 'llm' and REMEDIATOR_LLM_MODEL names a model.
         record_only: store the decision with mode 'observe' and write no override, even
             for 'adjust'. See observe().
+        input_rows: optional pre-retry count of a complete, immutable batch. Supply
+            it only when record sizes are comparable across runs of this workload.
         signal: why the scheduler ended the attempt, when the job did not fail by
             itself: 'timeout' if its deadline passed. The job type then collects from
             the job as it is, possibly still running, and classifies a hang instead of
@@ -843,6 +845,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "no such job" nor "no failed executors". The adapter falls back to the
             scheduler's own retry behaviour, as for any error here.
     """
+    _workload.validate(input_rows)
     if not run.identified:
         raise NoRunIdentity(f"no run id for {run.job} attempt {run.attempt}: not judged")
     jt = jobtypes.get(run.job_type)
@@ -1031,7 +1034,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         group=group, provenance=ledger.error_provenance(conn, cls["error_code"]),
                         rerun_safe=safety, max_tries=config.MAX_TRIES, asis_retries=asis,
                         ladder=candidates.ladder(by_key.get(c["candidate_key"]) or c),
-                        env=config.ENV)
+                        env=config.ENV, input_rows=input_rows)
                 mpolicy = ledger.active_policy(conn, cls["error_code"], "model")
                 policies["model"] = mpolicy or {}
                 scores["model"] = {}

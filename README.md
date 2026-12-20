@@ -63,6 +63,7 @@ both permission checks and owns the final commit.
 | Separate sender and receiver storage | [Connect an authenticated request handler](docs/batch.md#separate-storage). Try the loopback demo with `python -m examples.batch_exchange` |
 | Corrections or gaps before the sender closed the batch | [Compare independent records](docs/intake-witness.md) and [recover by date](docs/daily-close.md) |
 | A partial write to several destinations | [Verify and resume each destination](docs/multi-sink.md) |
+| A large, row-independent transformation | [Stage and verify bounded chunks](docs/partitioned.md) before publishing once |
 | A job you want to test under interruption | [Run recovery tests with pytest](docs/recovery-testing.md) |
 
 `Batch` assumes an immutable snapshot per job and date that fits in memory.
@@ -98,6 +99,9 @@ unchanged, adjust a Spark setting or escalate. When an attempt may already
 have written data, the [write checks](docs/rerun-safety.md) can block a retry.
 [Attempt claims](docs/rerun-guarantee.md) limit duplicate dispatch.
 `remediator pause` stops automatic retries.
+
+For comparable batches, an [optional input count](docs/classifier.md#measuring-the-input)
+lets the local classifier check how similar retry sizes fared across jobs.
 
 [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)

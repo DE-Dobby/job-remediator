@@ -740,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("reclassify", help="re-classify stored raw (regression check)")
     p.add_argument("--apply", action="store_true", help="write the result back")
     p = sub.add_parser("judge", help="judge one failed attempt as a scheduler would")
+    p.add_argument("--input-rows", type=int, help="verified row count of the frozen input")
     p.add_argument("job")
     p.add_argument("run_key")
     p.add_argument("attempt", type=int)
@@ -983,10 +984,13 @@ def main(argv: list[str] | None = None) -> int:
                   f"{sum(r['alert'] for r in rows)} alert(s), "
                   f"{len({r['incident_id'] for r in rows if r['incident_id']})} incident(s)")
     elif args.cmd == "judge":
+        if args.input_rows is not None and not 0 <= args.input_rows < 2**63:
+            ap.error("--input-rows requires a nonnegative 64-bit count")
         run = core.RunIdentity(args.job, args.run_key, args.attempt, job_type=args.job_type,
                                scheduler=args.scheduler, workflow_id=args.workflow,
                                task_id=args.task, map_index=args.map_index)
-        print(json.dumps(dataclasses.asdict(core.judge(run)), ensure_ascii=False, indent=2))
+        opts = {} if args.input_rows is None else {"input_rows": args.input_rows}
+        print(json.dumps(dataclasses.asdict(core.judge(run, **opts)), ensure_ascii=False, indent=2))
     return 0
 
 
