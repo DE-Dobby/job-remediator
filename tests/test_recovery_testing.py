@@ -20,6 +20,7 @@ def test_safe(store):
 
 
 @pytest.mark.parametrize("store, defect, case, reason", [
+    ("csv", "rewrite", "repeat", "writes=2, expected=1"),
     ("csv", "append", "repeat", "duplicate keys=2"),
     ("sqlite", "split", "after_commit", "duplicate keys=2"),
     ("sqlite", "drop", "normal", "missing=1"),

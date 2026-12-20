@@ -8,10 +8,10 @@ import os
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,7 @@ class Adapter:
     read: Callable[[Path, Scope], Snapshot]
     expected: Snapshot
     invariant: Callable[[Snapshot], bool] | None = None
+    after_commit: Snapshot | None = None
 
 
 @dataclass
@@ -66,6 +67,7 @@ class Case:
     errors: list[str] = field(default_factory=list)
     interrupted: Snapshot | None = None
     actual: Snapshot | None = None
+    skipped: str | None = None
 
 
 @dataclass
@@ -79,7 +81,7 @@ class Report:
         return bool(self.cases) and not any(c.errors for c in self.cases)
 
     def as_dict(self):
-        return dict(asdict(self), passed=self.passed)
+        return dict(asdict(self), passed=self.passed, writes_observable=self.expected.writes is not None)
 
     def diagnostics(self):
         return "\n".join(f"{c.name}: {e}" for c in self.cases for e in c.errors)
@@ -125,7 +127,7 @@ def _child(adapter, root, phase, output, barrier):
             if phase == "lost_response":
                 crash(phase)
         output.write_text(json.dumps(data))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - report adapter failures
         output.write_text(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
 
 
@@ -187,21 +189,24 @@ def check_recovery(adapter: Adapter, *, timeout: float = 10) -> Report:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Expected a finite positive timeout")
     expected = adapter.expected
-    if not isinstance(expected, Snapshot) or not expected.rows or expected.duplicates:
-        raise ValueError("Independent nonempty expected rows with unique keys required")
+    if not isinstance(expected, Snapshot) or (not expected.rows and not expected.writes) or expected.duplicates:
+        raise ValueError("Independent unique rows or evidence of empty publication required")
     if expected.writes == 0:
         raise ValueError("Expected a positive publication count or None")
-    if not isinstance(adapter.inputs, tuple) or len(adapter.inputs) < 2:
-        raise ValueError("Provide at least two synthetic input rows")
+    if not isinstance(adapter.inputs, tuple):
+        raise TypeError("Provide a tuple of synthetic input rows")
     report = Report(adapter.scope, expected)
     for name in ("normal", "repeat", *_POINTS, "concurrent", "missing_row"):
         case = Case(name)
         report.cases.append(case)
+        if name == "missing_row" and not adapter.inputs:
+            case.skipped = "empty input has no row to omit"
+            continue
         with tempfile.TemporaryDirectory(prefix="recovery-") as directory:
             root = Path(directory).resolve() / "target"
             root.mkdir()
 
-            def invoke(phase):
+            def invoke(phase, root=root):
                 return _phase(adapter, root, phase, timeout)
 
             try:
@@ -213,7 +218,10 @@ def check_recovery(adapter: Adapter, *, timeout: float = 10) -> Report:
                 if name not in ("normal", "concurrent"):
                     case.interrupted = invoke("read")
                     before = name in ("collecting", "before_commit", "missing_row")
-                    problems = _compare(case.interrupted, empty if before else expected)
+                    intermediate = empty if before else expected
+                    if name == "after_commit" and adapter.after_commit is not None:
+                        intermediate = adapter.after_commit
+                    problems = _compare(case.interrupted, intermediate)
                     case.errors.extend("before retry: " + p for p in problems)
                     invoke("restart")
                 case.actual, valid = invoke("verify")
@@ -226,6 +234,6 @@ def check_recovery(adapter: Adapter, *, timeout: float = 10) -> Report:
                         case.errors.append("no valid normal baseline")
                     elif _compare(case.actual, baseline):
                         case.errors.append("different from normal run")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - report adapter failures
                 case.errors.append(str(exc))
     return report

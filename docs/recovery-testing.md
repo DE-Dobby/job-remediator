@@ -50,13 +50,13 @@ if __name__ == "__main__":
 
 ## Supply an Adapter
 
-See [the SQLite and CSV implementations](../examples/recovery_testing.py).
+See [the SQLite and CSV implementations](../remediator/recovery_fixture.py).
 Pass pickleable data and module-level functions. Use small synthetic fixtures.
 
 * `Scope(job, partition, input_version, revision)` identifies the job, ISO
   YYYY-MM-DD date, immutable input and code/rule version. Reuse this identity
   on restart. The runner writes it to `scope.json` under the temporary root.
-* `inputs` is a complete tuple of at least two rows. Keep an independent
+* `inputs` is a complete tuple of synthetic rows. Keep an independent
   manifest to validate completeness. The omission probe removes the last row.
 * `initialize(root, scope)` creates an empty dedicated target.
 * `run(root, scope, rows, observer)` consumes the supplied tuple and calls
@@ -70,12 +70,23 @@ Pass pickleable data and module-level functions. Use small synthetic fixtures.
   duplicates, and returns `Snapshot(rows, writes)`. Encode each row as a pair
   of strings with a nonempty key and a canonical value including version.
   Use an empty tuple for confirmed absence. Raise on uncertain state.
-* `expected` is an independent nonempty Snapshot with unique keys, derived from
+* `expected` is an independent Snapshot with unique keys, derived from
   the fixture specification. Include the expected number of durable publications
-  when measurable. Supply `None` on both sides if unavailable, as for the CSV
-  example. Then identical rewrites cannot be detected. The SQL example counts
+  when measurable. Supply `None` on both sides if unavailable. The report sets
+  `writes_observable` to false. Identical rewrites then go undetected.
+  The SQL example counts
   publication records, not physical I/O. An optional `invariant(snapshot)`
   must return True for every final consumer snapshot.
+
+For an empty expected result require a positive count. When inputs are empty,
+the missing_row case has a skipped reason and no actual observation. A pass
+covers only executed cases. Pytest records omissions and unobservable counts
+in user properties. Both CSV fixtures create temporary evidence files after
+successful publication and before the crash hook. Failed attempts create none.
+This test-only evidence cannot cover a real crash between publication and
+recording. For a partial commit supply Adapter.after_commit with the exact
+visible target-qualified rows and count. The final oracle still applies after
+restart. See the [installed integration example](daily.md).
 
 ## What a pass establishes
 
@@ -88,7 +99,7 @@ configuration raises before execution.
 | --- | --- |
 | repeat | One complete publication |
 | collecting, before_commit | Abrupt exit at the specified hook and empty target |
-| after_commit | Abrupt exit at the hook and complete target |
+| after_commit | Abrupt exit at the hook and declared intermediate state (default complete) |
 | lost_response | Exit after the adapter returns, before returning success to the parent, with complete target |
 | missing_row | Truncated input leaves the target empty |
 | concurrent | Two processes start together at a barrier and both finish. No retry. |

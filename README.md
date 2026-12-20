@@ -25,6 +25,12 @@ partitions, trace blocked jobs and publish verified replacements with Python
 and SQLite. Run `python -m remediator.recovery_example` for an offline example.
 The recovery API defaults to read-only inspection.
 
+[Resume a daily Python batch](docs/daily.md) with `remediator.daily.run`.
+It checks missing dates, repairs approved SQLite detail and totals, and resumes
+conditional publication to SQL, CSV and a search index. Run
+`python -m remediator.daily_example` after installation. Try the
+[opt-in pytest checks](docs/recovery-testing.md) in isolated synthetic stores.
+
 [Review a failure](docs/review.md) explains how to draft output declarations from Spark
 logs, declare effects outside Spark, and optionally enable Slack or webhook approvals
 and feedback. Run `remediator db-init` and review `external_writes` before upgrading
