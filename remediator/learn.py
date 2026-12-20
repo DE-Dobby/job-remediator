@@ -4,7 +4,8 @@
                     to, a candidate Exception in the new-error inbox
     new_errors      `remediator errors new [--since]`: the inbox
     resolve         `remediator resolve <failure_id> --action ...`: what a person did
-    observe_next    fills in whether the next run of the job succeeded
+    observe_next    refresh outcomes for the first retry of the failed run
+    confirm         attest that the action and output were checked on that input
     promote         `remediator errors promote`: a resolved candidate becomes a catalog entry
                     with provenance 'learned-from-resolution', approval pending
     export_training `remediator export training`: JSONL of allow-listed context, the
@@ -87,6 +88,23 @@ def record_new(conn, failure_id: int, as_of) -> int | None:
         if not ident:
             conn.commit()
             return None
+        # Promotion changes the project, so the original inbox upsert no longer
+        # finds this template. Link a recurrence without changing its approval.
+        cur.execute("""SELECT exception_id, status FROM exception_ref
+                       WHERE project IN (%s, %s) AND version = '-' AND identifier = %s
+                       ORDER BY (status = 'promoted') DESC LIMIT 1 FOR UPDATE""",
+                    (CANDIDATE_PROJECT, LEARNED_PROJECT, ident))
+        learned = cur.fetchone()
+        if learned and learned[1] == "promoted":
+            eid = learned[0]
+            cur.execute("""INSERT INTO failure_exception (failure_id, exception_id, observed_at)
+                           VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""", (failure_id, eid, as_of))
+            if cur.rowcount:
+                cur.execute("""UPDATE exception_ref SET seen_count = seen_count + 1,
+                                   last_seen = GREATEST(last_seen, %s)
+                               WHERE exception_id = %s""", (as_of, eid))
+            conn.commit()
+            return eid
         cur.execute("""
             INSERT INTO exception_ref (project, version, identifier, error_code, rerun, review,
                                        provenance, confidence, status, first_seen, last_seen,
@@ -181,40 +199,59 @@ def resolve(conn, failure_id: int, action: str, note: str = "", link: str = "",
         eid = row[0] if row else None
         cur.execute("""
             INSERT INTO resolution (failure_id, exception_id, action_kind, config_key, old_value,
-                                    new_value, note, link, resolved_by)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING resolution_id""",
+                                    new_value, note, link, resolved_by, resolved_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()) RETURNING resolution_id""",
                     (failure_id, eid, action, redact(key, 200) or None,
                      redact(old, 200) or None, redact(new, 200) or None,
                      redact(note, 2000, hosts=True) or None, redact(link, 500) or None,
                      redact(by, 100, hosts=False) or "unknown"))
         rid = cur.fetchone()[0]
     conn.commit()
-    observe_next(conn)
     return rid
 
 
 def observe_next(conn) -> int:
-    """Fill in `next_run_succeeded` for resolutions whose job ran again after the resolution:
-    true when a later attempt of the job completed, false when later attempts only failed."""
+    """Recompute cached retry results after a backfill. Live attempts refresh on write."""
     with conn.cursor() as cur:
-        cur.execute("""
-            UPDATE resolution x SET next_run_succeeded = s.ok
-            FROM (
-              SELECT x2.resolution_id,
-                     bool_or(a2.state = 'COMPLETED') AS ok
-              FROM resolution x2
-              JOIN failures f ON f.failure_id = x2.failure_id
-              JOIN attempt a1 ON a1.attempt_id = f.attempt_id
-              JOIN job_run r1 ON r1.job_run_id = a1.job_run_id
-              JOIN job_run r2 ON r2.job_id = r1.job_id
-              JOIN attempt a2 ON a2.job_run_id = r2.job_run_id
-                             AND a2.submitted_at > x2.resolved_at AND a2.ended_at IS NOT NULL
-              WHERE x2.next_run_succeeded IS NULL
-              GROUP BY x2.resolution_id) s
-            WHERE x.resolution_id = s.resolution_id""")
-        n = cur.rowcount
+        cur.execute("SELECT refresh_resolution_outcomes(NULL)")
+        n = cur.fetchone()[0]
     conn.commit()
     return n
+
+
+def confirm(conn, resolution_id: int, attempt_id: int, *, verified: bool,
+            reviewed_by: str) -> None:
+    """Attest the action ran on the failed input and record its business result.
+
+    The caller checks input identity and the resulting data. False means the
+    checked repair failed, not that the reviewer lacks evidence. An identical
+    repeat is harmless. A different review cannot silently overwrite one.
+    """
+    reviewer = redact(reviewed_by, 100, hosts=True).strip()
+    if type(verified) is not bool or not reviewer or reviewer.lower() == "unknown":
+        raise ValueError("an explicit verdict and a named reviewer are required")
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE resolution x
+               SET verified = %s, reviewed_by = %s,
+                   reviewed_at = COALESCE(x.reviewed_at, clock_timestamp())
+              FROM resolution_observation o
+             WHERE x.resolution_id = %s AND x.resolution_id = o.resolution_id
+               AND x.observed_attempt_id = %s AND x.observed_attempt_id = o.observed_attempt_id
+               AND x.next_run_succeeded = o.next_run_succeeded
+               AND o.action_matches AND o.ended_at <= clock_timestamp()
+               AND (NOT %s OR o.next_run_succeeded)
+               AND (x.verified IS NULL OR (x.verified = %s AND x.reviewed_by = %s))
+               AND NOT EXISTS (SELECT 1 FROM resolution rival
+                               WHERE rival.failure_id = x.failure_id
+                                 AND rival.resolution_id <> x.resolution_id)
+            RETURNING x.resolution_id""",
+                    (verified, reviewer, resolution_id, attempt_id, verified, verified, reviewer))
+        found = cur.fetchone()
+    conn.commit()
+    if not found:
+        raise ValueError("a matching retry, a single applied action and a consistent review "
+                         "are required")
 
 
 def _direction(old: str | None, new: str | None) -> str | None:
@@ -248,7 +285,8 @@ def promote(conn, exception_id: int | None = None) -> list[dict]:
     resolutions: the settings change a person made (an adjust of that key, retryable
     'depends'), or an escalate. Nothing here says a re-run is safe or turns one on: the
     fix is retryable 'depends' (or 'no'), rerun_safety 'unsafe', and the entry waits for
-    approval (`approve`). Confidence is 'medium' when two resolutions agree, else 'low'.
+    approval (`approve`). Confidence needs two matching, verified resolutions to reach
+    'medium'. Conflicting actions require manual review.
 
     Returns:
         what was promoted: [{exception_id, identifier, action, knob, confidence}].
@@ -258,21 +296,28 @@ def promote(conn, exception_id: int | None = None) -> list[dict]:
         cur.execute("""SELECT r.exception_id, r.identifier FROM exception_ref r
                        WHERE r.status = 'candidate' AND (%s::bigint IS NULL OR r.exception_id = %s)
                          AND EXISTS (SELECT 1 FROM resolution x WHERE x.exception_id = r.exception_id)
-                       ORDER BY r.exception_id""", (exception_id, exception_id))
+                         AND NOT EXISTS (SELECT 1 FROM exception_ref other
+                                         WHERE other.project = %s AND other.version = r.version
+                                           AND other.identifier = r.identifier)
+                       ORDER BY r.exception_id FOR UPDATE""",
+                    (exception_id, exception_id, LEARNED_PROJECT))
         for eid, ident in cur.fetchall():
-            cur.execute("""SELECT action_kind, config_key, old_value, new_value, link
-                           FROM resolution WHERE exception_id = %s ORDER BY resolution_id""", (eid,))
+            cur.execute("""SELECT x.action_kind, x.config_key, x.old_value, x.new_value, x.link,
+                                  fb.verified
+                           FROM resolution x LEFT JOIN resolution_feedback fb USING (resolution_id)
+                           WHERE x.exception_id = %s ORDER BY x.resolution_id""", (eid,))
             res = cur.fetchall()
-            cfg = [r for r in res if r[0] == "config_change"]
-            same = len({(r[0], r[1]) for r in res}) == 1 and len(res) >= 2
-            if cfg:
-                action, knob = "adjust", cfg[0][1]
-                direction = _direction(cfg[0][2], cfg[0][3])
+            kind, key, old, new = res[0][:4]
+            same = len({r[:4] for r in res}) == 1
+            if (same and kind == "config_change" and key and old and new and old != new
+                    and all(r[5] is not False for r in res)):
+                action, knob = "adjust", key
+                direction = _direction(old, new)
                 retryable, safety = "depends", "unsafe"
             else:
                 action, knob, direction = "escalate", "", None
                 retryable, safety = "no", "n/a"
-            conf = "medium" if same else "low"
+            conf = "medium" if same and len(res) >= 2 and all(r[5] for r in res) else "low"
             cur.execute("""UPDATE exception_ref SET project = %s, status = 'promoted',
                                   provenance = 'learned-from-resolution', confidence = %s,
                                   approval = 'pending', review = NULL, rerun = %s
@@ -313,16 +358,19 @@ def export_training(conn, since: str | None = None) -> list[dict]:
     with conn.cursor() as cur:
         cur.execute("""
             SELECT x.resolution_id, x.failure_id, x.exception_id, x.action_kind, x.config_key,
-                   x.old_value, x.new_value, x.note, x.link, x.resolved_at, x.next_run_succeeded,
+                   x.old_value, x.new_value, x.note, x.link, x.resolved_at, obs.next_run_succeeded,
+                   feedback.verified,
                    f.error_code, f.failure_mode, f.error_class, f.error_text,
                    r.project, r.version, r.identifier, r.status, r.provenance, r.approval
             FROM resolution x JOIN failures f USING (failure_id)
+            JOIN resolution_observation obs ON obs.resolution_id = x.resolution_id
+            LEFT JOIN resolution_feedback feedback ON feedback.resolution_id = x.resolution_id
             LEFT JOIN exception_ref r ON r.exception_id = x.exception_id
             WHERE (%s::timestamptz IS NULL OR x.resolved_at >= %s)
             ORDER BY x.resolution_id""", (t, t))
         rows = cur.fetchall()
         out = []
-        for (rid, fid, eid, kind, key, old, new, note, link, at, ok, code, mode, cls, text,
+        for (rid, fid, eid, kind, key, old, new, note, link, at, ok, verified, code, mode, cls, text,
              proj, ver, ident, status, prov, appr) in rows:
             fixes = []
             if eid:
@@ -344,7 +392,8 @@ def export_training(conn, since: str | None = None) -> list[dict]:
                                "old": redact(old, 200) or None, "new": redact(new, 200) or None,
                                "note": redact(note, 2000, hosts=True) or None,
                                "link": redact(link, 500) or None},
-                "outcome": {"next_run_succeeded": ok, "resolved_at": at.isoformat()},
+                "outcome": {"next_run_succeeded": ok, "verified": verified,
+                            "resolved_at": at.isoformat()},
             })
     conn.commit()
     return out

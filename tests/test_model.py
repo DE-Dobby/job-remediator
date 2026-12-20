@@ -46,6 +46,7 @@ def make_rows(n_jobs=4, runs=14, seed=1, success=lambda code, i: i % 4 != 0,
                     "incident_id": None, "decided_at": T0 + datetime.timedelta(hours=i, minutes=j),
                     "observed_at": T0 + datetime.timedelta(hours=i + 6), "error_code": code,
                     "status": "succeeded" if ok else "failed_same", "env": env,
+                    "output_check": "passed",
                     "features": feat(code=code, attempt=1 + (i % 2), delay=240 + 60 * (i % 2)),
                     "jev_score": None})
     return rows
@@ -91,6 +92,23 @@ def test_sizes_are_read_in_mib(text, value):
 
 
 # ---------------------------------------------------------------- the data
+
+@pytest.mark.parametrize("fields, expected", [
+    ({}, None),
+    ({"appropriate": "yes", "output_check": "none"}, None),
+    ({"output_check": "passed"}, 1),
+    ({"verified": True}, 1),
+    ({"output_check": "passed", "appropriate": "no"}, 0),
+    ({"output_check": "passed", "safety_violation": "duplicate"}, 0),
+    ({"output_check": "failed", "verified": True}, 0),
+    ({"output_check": "passed", "verified": False}, 0),
+    ({"output_check": "passed", "has_resolution": True}, None),
+    ({"status": "pending", "verified": True}, None),
+    ({"status": "failed_other", "verified": True}, 0),
+])
+def test_verified_training_labels(fields, expected):
+    assert model.training_label({"status": "succeeded", **fields}) == expected
+
 
 def test_a_run_and_an_incident_count_once():
     rows = make_rows(1, 3, codes=("commit_conflict",))

@@ -12,7 +12,7 @@ of the judgment's time.
 from __future__ import annotations
 
 from remediator import config, rules
-from remediator import learn
+from remediator import learn, ledger
 from remediator.graph import exceptions, lineage, queries
 from remediator.ledger import RESULTS
 
@@ -76,6 +76,8 @@ def judgment_context(conn, *, run, ids, ev: dict, failure_id: int, cls: dict, as
     ctx["exceptions"] = step("exceptions", lambda: exceptions.link_failure(
         conn, failure_id, as_of, getattr(run, "job_type", "spark")))
     ctx["new_error"] = step("new error", lambda: learn.record_new(conn, failure_id, as_of))
+    ctx["reviewed_fix"] = step("reviewed fix", lambda: ledger.reviewed_fix(
+        conn, failure_id, as_of, env))
     ctx["q4"] = step("q4", lambda: queries.q4_track_record(conn, failure_id, as_of, env))
     ctx["q5"] = step("q5", lambda: queries.q5_incidents(conn, failure_id))
     ctx["q6"] = step("q6", lambda: queries.q6_similar(conn, failure_id, as_of))

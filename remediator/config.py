@@ -132,9 +132,8 @@ for a package installed with pip it is the working directory.
                               (the log channel is always on). URLs and the signing secret are
                               read from the process environment only (remediator/notify.py,
                               docs/notify.md)
-    REMEDIATOR_PROMOTE_MIN_N / _MAX_UNSAFE   what `remediator policy set ... --mode auto`
-                              needs from the replay: decisions (default 50) and unsafe
-                              allows at most (default 0)
+    REMEDIATOR_PROMOTE_MIN_N  minimum decisions for auto replay (default 50).
+                              Zero unsafe allows required. _MAX_UNSAFE is obsolete.
     REMEDIATOR_MODEL_DIR / _MIN_OUTCOMES   where its file is kept; data needed per type
     REMEDIATOR_JEV_MODEL / _ENDPOINT / _TIMEOUT_S   the Jev judge (shadow scoring)
     REMEDIATOR_JUDGES         shadow judges, comma list from: jev, llm (default: jev)

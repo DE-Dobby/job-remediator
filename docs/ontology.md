@@ -665,25 +665,19 @@ Per candidate:
 | in between | ambiguous |
 | timeout, error, or not a number in [0, 1] | unresolved |
 
-Among accepted candidates the **first in a fixed order** wins, not the highest score:
-the generation order (the rule's answer first), unless the policy names another order
-that was checked offline. Scores close to each other say little about which is better.
-Ambiguous and unresolved both count as not accepted.
+The active gate considers the rule's first, eligible candidate. A score
+for a different delay carries no evidence about what would have happened on that
+attempt, so it cannot select a different delay. When a judge has no answer for the
+rule's candidate, the rule and its safety checks still apply.
 
-Per failure, by mode:
-
-| Situation | `shadow` | `suggest` | `auto` |
+| Rule's candidate | `shadow` | `suggest` | Approved `auto` |
 |---|---|---|---|
-| some candidate accepted | rule decides | rule decides; the first accepted is stored as the suggestion | the first accepted is decided, if the code checks pass; otherwise `escalate` |
-| nothing accepted, some ambiguous | rule decides | rule decides | `escalate`: a human decides, with the scores attached |
-| the rule's own candidate rejected | rule decides | **`escalate`** (the one thing `suggest` does); the judge, the score and the threshold are in the reason | `escalate` |
-| all rejected | rule decides | `escalate` (the rule's own is one of them) | `escalate` |
-| Jev unresolved (timeout, error, malformed) for all | rule decides | rule decides | rule decides, as if Jev did not exist |
-| no eligible candidate | rule decides | rule decides | rule decides |
-| job not re-run safe, or unknown | rule decides | rule decides | `escalate` with the suggestion, unless the rule itself escalates |
+| accepted | rule decides | rule decides | rule decides |
+| ambiguous | rule decides | rule decides | escalate |
+| rejected | rule decides | escalate | escalate |
+| unresolved | rule decides | rule decides | rule decides |
 
-"Rule decides" always means today's path, stop conditions included. The stop conditions
-also run on whatever `auto` selects: a model cannot add attempts or pass a ceiling.
+A failure that the safety checks already held stays held in every mode.
 
 Thresholds have no starting value worth writing down. They are chosen from stored
 judgments with known outcomes, not by reading the score as a real probability.
@@ -702,15 +696,12 @@ judgments with known outcomes, not by reading the score as a real probability.
   time. Each needs the evidence in section 7.
 
   **As built** (`remediator/promotion.py`, [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)):
-  `remediator policy show|set|check|history|rollback` keep the mode and thresholds per error
-  type and judge, with a history and rollback; `suggest` is the one-way gate of the table
-  above (only the rule's own candidate is looked at, and the only thing it can do is
-  escalate); `auto` is refused unless `policy check` replays at least
-  `REMEDIATOR_PROMOTE_MIN_N` (50) decisions with at most `REMEDIATOR_PROMOTE_MAX_UNSAFE` (0)
-  unsafe allows, or `--force` is given and recorded. The gate runs after the stop conditions
-  and the re-run safety hold and is not asked for a failure they escalated. "Ambiguous" is
-  `t_reject < score < t_accept`; unresolved answers count as not accepted but, when no
-  candidate has an answer at all, the rule decides.
+  `remediator policy show|set|check|history|rollback` keeps the thresholds and
+  history per error type and judge. To activate `auto`, a fresh replay of the rule's
+  decisions must pass for the current environment, scorer and prompt versions.
+  It requires enough reviewed, output-verified recoveries, no unsafe approvals or
+  invalid outputs among accepted retries, and a net improvement over the rule.
+  `--force` cannot waive these checks. See [judges.md](judges.md) for the criteria.
 
 ## 7. Write-back and evaluation
 
@@ -986,19 +977,35 @@ so that a person's fix is not lost:
   [--key K --old A --new B] [--note T] [--link PR-or-ticket] [--by NAME]` records what a
   person did (`resolution`: the action with key, old and new value for a config change,
   a note, a link, who and when) and links it to the failure and its candidate Exception.
-  `next_run_succeeded` is filled in once a later attempt of the job ended: true if one
-  completed, false if only failures followed. An Airflow `on_failure_callback` or a
-  runbook step can call the same command; there is no other hook.
+  Record the intervention before retrying. Migration 29 refreshes
+  `next_run_succeeded` when the very next try of the same run, mapped task and
+  generation ends. A later date, a skipped try or a retry submitted before the
+  intervention earns no credit. A known failed output check counts as failure.
+  Upgrading recomputes old flags and leaves uncertain cases unset.
+- **Review.** Verify that the action was applied on the original input, then
+  check the actual output. Run
+  `remediator confirm-resolution ID --attempt ATTEMPT_ID --verified yes --by NAME`
+  with the retry's ledger ID (`resolution.observed_attempt_id`). Use `no` for a
+  checked failure. Leave an unknown result unreviewed. The reviewer attests to
+  the input and output. Completion alone cannot establish either. A configuration
+  change requires the previous value, an exact new value in the submitted overrides
+  and no other changes. An unchanged retry requires identical recorded settings.
+  Ambiguous interventions, ignored errors and contradictory reviews cannot
+  establish a verified fix. Only a matching eligible candidate with pre-retry
+  features can contribute a human example to classifier training.
 - **Promotion.** `remediator errors promote [--exception N]` turns a candidate that has a
   resolution into a catalog entry: project `learned`, provenance `learned-from-resolution`,
   approval `pending`. Its one fix is the settings change a person made (an `adjust` of that
   key, retryable `depends`, re-run safety `unsafe`) or an `escalate`; `rerun_as_is` and
-  `ignore` do not become a fix. Confidence is `medium` when two resolutions agree, else
-  `low`. A person approves with `errors promote --approve N` (or `--reject N`). Nothing
-  here turns on a re-run: the guardrail in 6.6 holds, a promoted entry is context.
+  `ignore` do not become a fix. Conflicting changes require review.
+  Confidence reaches `medium` only for at least two matching verified resolutions.
+  A person approves with `errors promote --approve N` or rejects with `--reject N`.
+  A recurring template links to the same catalog entry. Only approved learned
+  entries appear in `graph ask fixes`. Approval grants no retry permission.
 - **Training export.** `remediator export training [--since 7d] [--out f.jsonl]` writes one
   line per resolution: the allow-listed error context (type, mode, class, text), the
-  exception, its candidate fixes, the chosen fix and the outcome. No job, run, pod or
+  exception, its candidate fixes, the chosen fix, retry outcome and separate
+  `verified` verdict. No job, run, pod or
   user name, no configuration, no raw log.
 - **Redaction.** Everything stored for this purpose and everything exported passes through
   `remediator/redact.py`: credentials in URLs and connection strings, `password=`-style

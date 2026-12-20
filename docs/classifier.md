@@ -1,23 +1,14 @@
 # A small classifier trained on the ledger
 
-**Design, and a first version of it** ([section 8](#8-where-it-lives); what was built is
-listed in [What is built](#what-is-built)). It adds a third judge to the chain of
-[ontology.md](ontology.md#6-how-jev-uses-the-graph): a small model that learns from the
-remediator's own history. It is not an LLM and not a local chat model. It fits inside the
-existing guardrails (6.6) and replaces nothing.
-
-```text
-rules  ->  (small model + Jev)  ->  human
-```
-
-Rules still produce every candidate and every decision today. The model adds a score
-next to Jev's, stored the same way, read by nothing until a mode is opened.
+The local classifier learns which rule-selected retries recover a job with correct
+output. It uses structured observations in the PostgreSQL ledger. In shadow mode
+it records a score alongside the decision. A promoted policy can send the
+rule's choice to a person for review.
 
 ## What is built
 
-Section 8's first version. It scores in shadow; whether its score is ever read is a policy
-row (`remediator policy`, [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto)), capped
-by `REMEDIATOR_MODEL`. Everything not listed here is still design.
+Set the maximum mode with `REMEDIATOR_MODEL` and choose a policy per error type
+with [remediator policy](judges.md#promoting-a-judge-shadow-suggest-auto).
 
 | Part | State |
 |---|---|
@@ -32,19 +23,10 @@ by `REMEDIATOR_MODEL`. Everything not listed here is still design.
 | `remediator label <decision> [--appropriate yes\|no] [--safety-violation TEXT]` | writes `outcome.appropriate` / `safety_violation` |
 | Optional extra | `pip install 'job-remediator[model]'` (scikit-learn); without it `train` builds the counts and says the logistic model was not tried |
 
-Built since: thresholds, modes and their promotion path are the generic one of
-[judges.md](judges.md#promoting-a-judge-shadow-suggest-auto): per error type and judge,
-`suggest` as a one-way gate that can only escalate, `auto` only after a replay passes. Each
-judge is gated on its own policy; with several in a non-shadow mode each can only add
-escalations to the others. The combination "by agreement" below is **not** built.
-
-Not built: the cascade with Jev (agreement of the two), calibration (the
-reliability table is only reported), held-out jobs, the drift check, the retrain cadence,
-the `model_version` check on the judge, the Airflow-history bootstrap, the unknown-type
-head and gradient-boosted trees. Nothing reads the score unless a `model` policy is in
-`suggest` or `auto` and `REMEDIATOR_MODEL` allows it: `REMEDIATOR_MODEL=shadow` changes no
-decision. It has run on synthetic ledger rows and a real Postgres in tests only; no real
-ledger has trained it, so there are no accuracy numbers.
+Training is explicit. After a schema upgrade, retrain in shadow and check the
+new model's scores before promotion. The sections on calibration, drift,
+scheduled training, new model families and historical imports describe design
+options. Current policy checks are in [judges.md](judges.md#the-promotion-check).
 
 ## 1. What it predicts
 
@@ -70,21 +52,8 @@ the classifier's output stored as a proposal for a person to confirm.
 | Weak where | track record is the main thing it separates on ([jev.md](jev.md#how-well-it-scores)) | cells with few outcomes |
 | Fails as | timeout, error, malformed (`unresolved`) | `no_model` (below the data minimum) |
 
-Both score the same candidate, both are stored in `judgment` (`judge='model'`, with the
-model version), and **neither runs before the other**: the model is cheap enough to
-always run, and Jev is called regardless in shadow. In `suggest` and `auto` the
-combination is by agreement, never by an average of two uncalibrated numbers:
-
-- both accept: accepted;
-- both reject: rejected;
-- anything else (one ambiguous, unresolved, or they disagree): ambiguous, which is the
-  rule's answer in `suggest` and a human in `auto`.
-
-This makes a disagreement cost a review, which is the right way round. When Jev is
-unavailable the model alone may reject but not accept; when the model has no data, Jev
-alone is as today. A later step may skip the Jev call when the model is already far
-inside a band, which saves calls but only after replay shows no accepted candidate would
-change.
+Judges can score the same candidate independently. Each active policy can
+escalate the rule's choice. Combining scores by agreement is still a proposal.
 
 ## 2. Hard guardrails
 
@@ -96,32 +65,20 @@ These are code, not model settings, and apply to any judge ([6.6](ontology.md#66
   escalates (`commit_state_unknown`, hangs that may have committed). Those have no
   eligible candidate, so there is nothing to score. Eligibility is checked before the
   score and again on the selected candidate.
-- **More conservative only, until promoted.** In `suggest` the model can turn the rule's
-  answer into `escalate` (reject) but cannot select a candidate the rule did not
-  choose. Selecting a different candidate, and anything that makes a re-run happen that
-  the rule would not make, is a promotion with its own evidence.
+- **Only the rule's choice.** A judge can request review of the first eligible
+  candidate. Alternative delays remain observations for analysis.
+
 - **Stop conditions and caps** (attempts, as-is cap, ceilings, budgets) run on whatever
   is selected. The model cannot add an attempt.
 - **Unknown input is not safe input.** A feature that cannot be known is `unknown`, a
   value of its own. A failure with an out-of-vocabulary signal or an unseen error type
   gets no model score (`no_model`), not a guess.
 
-**Modes, per error type, in order.** A step needs an explicit owner decision recorded
-in the ledger, and any trigger below drops the type back to `shadow`.
-
-| Step | What the model may do | Evidence to enter |
-|---|---|---|
-| `shadow` | score and store; nothing reads it | at least the minimum data of section 6 for that type |
-| `suggest` | show its score on an escalation; may only tighten (rule answer to `escalate`) | calibrated on a later time block; no wrongly allowed re-run in the replay; a person has reviewed a sample of its rejects without seeing the score |
-| `auto` | choose among eligible candidates; a rejection escalates | `suggest` ran long enough to be measured on real outcomes; zero safety violations; the reviewed sample agrees; cost and review load are within the cap |
-| rollback | to `shadow` | any `safety_violation`, a drift alarm (section 6), or a rule or schema version change that the model was not retrained for |
-
-`auto` is built as the generic gate of [judges.md](judges.md#promoting-a-judge-shadow-suggest-auto):
-it is refused unless the replay (`remediator policy check`) has enough decisions and no
-unsafe allow, and `--force` is recorded. The other evidence in the table (a calibrated later
-block, a person's review of the rejects, a drift alarm that drops the type back to `shadow`)
-is for the owner to look at; the code does not check it, and nothing drops a type back to
-`shadow` by itself: `remediator policy rollback` does.
+**Modes.** `shadow` records observations. `suggest` escalates scores below
+`t_reject`. A valid `auto` approval escalates scores below `t_accept`. It is
+tied to the error type, environment, judge version, prompt and thresholds.
+The rule remains in charge when approval is missing or stale. Neither
+`--force` nor rollback can bypass the [replay](judges.md#the-promotion-check).
 
 ## 3. Features
 
@@ -159,40 +116,42 @@ its own outcome.
 
 ## 4. Labels
 
-Target: the run-success status of [6.2](ontology.md#62-what-jev-is-asked-to-predict) on
-the outcome row of the decision that was taken.
+The model uses the features recorded at judgment time and one example per
+run and incident. A retry needs a final outcome. If a person intervened, a
+single reviewed action must also match the candidate and the next attempt
+of the same run and generation. Conflicting or unconfirmed actions are excluded.
 
-| Outcome status | Label |
+| Evidence for that candidate | Label |
 |---|---|
-| `succeeded` | 1 |
-| `failed_same`, `failed_other` | 0 |
-| `pending`, `unobserved`, `cancelled`, `not_run` | not used. `unobserved` and `cancelled` are missing, not failures. |
+| Retry failed, output failed verification, reviewer rejected the action or reported a safety violation | 0, even if the process reported success |
+| Success with a passed output check or an affirmative same-input verification and no negative evidence | 1 |
+| Success without output evidence, missing outcome or unresolved intervention | Excluded |
 
-Further rules:
+### Record a repair
 
-- **Delay.** A label exists only after the observation window (`REMEDIATOR_OBSERVE_WINDOW_S`,
-  6h as a placeholder) plus the run time. Training uses rows whose outcome is final at
-  the training cut; later rows are simply absent. A `retry_after` of 900s still waits
-  for its window, so the newest hours of data are never in a training set.
-- **One observation per run and per incident**, as in the counts, so an outage of fifty
-  jobs is one example.
-- **Only the chosen candidate has a label.** The rule picked it, so the sample is biased
-  towards what the rules already do. The model therefore learns "given the rule's
-  action, does it work", and has no evidence about unchosen candidates. That is why
-  promotion past `suggest` needs the people-labelled sample and, for the as-is delays,
-  reproduction-job runs (kept as `env=reproduction`).
-- **Human labels.** `reclassify` fixes the stored error type, and a reclassified
-  failure is retrained under its new type. The `outcome.appropriate` and
-  `safety_violation` columns exist, but no command enters them yet; a small
-  `remediator label` command is part of the first version. They are evaluation data
-  (is the model right where success is not the whole story) and the veto, not the main
-  training target.
-- **Imbalance.** Most as-is retries of transient types succeed and most escalations have
-  no label at all. Use class weights or per-type calibration, not resampling; report
-  metrics per error type, since a pooled AUC is dominated by the easy types. A type with
-  only one class observed gets no model, and its counts are the answer.
-- **Environment.** `reproduction` rows train only with an `env` feature and are never
-  mixed into production metrics.
+Record what changed **before** submitting the retry. For example, failure 42
+led to resolution 17. After checking the original input and the output of
+attempt 83, the reviewer also rated the decision (51) separately.
+
+```bash
+remediator resolve 42 --action config_change --key executor.memory --old 1g --new 2g --by operator
+# Submit the retry through the existing scheduler, then verify its data.
+remediator confirm-resolution 17 --attempt 83 --verified yes --by reviewer
+remediator label 51 --appropriate yes
+```
+
+Use `--verified no` for a known wrong result. Leave the review open when
+unsure. An appropriate decision alone cannot establish data correctness.
+A different day's success cannot confirm the repair. Input identity beyond
+the ledger's run and settings must be checked by the reviewer.
+
+The classifier can learn from an exact setting change or unchanged retry
+when it has the corresponding candidate and features. Repeated verified
+manual fixes can inform escalation through the graph. Free text stays out
+of the model. Run `remediator model train` explicitly. With `--cut`, an
+observation or review recorded after the cut is excluded, including edited
+feedback whose earlier value is unknown. Evaluate production and
+reproduction environments separately.
 
 ## 5. Model choice
 

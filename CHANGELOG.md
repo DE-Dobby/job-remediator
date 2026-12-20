@@ -7,6 +7,13 @@ All notable changes are listed here. The format follows
 
 ### Added
 
+- [Verify repairs](docs/classifier.md#record-a-repair) against the next retry
+  of the failed run. The local classifier uses verified outcomes and matched
+  human actions. Upgrade the ledger and retrain older models in shadow.
+- [Automatic policy checks](docs/judges.md#the-promotion-check) require
+  reviewed successes and an improvement over the rule. Approval applies to
+  the evaluated environment, versions and thresholds.
+
 - [Python batch checks](docs/batch.md) can stop a partial delivery before
   the application writes it or recover missing rows from a retained snapshot.
   The sender and receiver can use separate storage.

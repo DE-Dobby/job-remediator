@@ -460,13 +460,14 @@ def fixes_for(conn, *, failure_id: int | None = None, exception: str | None = No
         if failure_id is not None:
             cur.execute("""SELECT r.exception_id FROM failure_exception l
                            JOIN exception_ref r USING (exception_id)
-                           WHERE l.failure_id = %s AND r.status <> 'candidate'
+                           WHERE l.failure_id = %s AND (r.status = 'catalog'
+                                 OR (r.status = 'promoted' AND r.approval = 'approved'))
                            ORDER BY r.project, r.identifier""",
                         (failure_id,))
         else:
             cur.execute("""SELECT exception_id FROM exception_ref
                            WHERE identifier = %s AND (%s::text IS NULL OR project = %s)
-                             AND status <> 'candidate'
+                             AND (status = 'catalog' OR (status = 'promoted' AND approval = 'approved'))
                            ORDER BY project, version""", (exception, project, project))
         eids = [e for (e,) in cur.fetchall()]
         if not eids:

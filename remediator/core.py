@@ -974,6 +974,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         stored: list[dict] = []
         scores: dict[str, dict] = {}
         policies: dict[str, dict] = {}
+        versions: dict[str, tuple[str, str]] = {}
         try:
             policy = ledger.active_policy(conn, cls["error_code"])
             policies["jev"] = policy
@@ -997,9 +998,12 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
                                                     cls["error_code"], c, as_of, env=config.ENV))
                 scores["jev"] = {}
+                prompt = jev.GRAPH_PROMPT_VERSION if gctx else jev.PROMPT_VERSION
+                if client is not None:
+                    versions["jev"] = (client.model, prompt)
                 suggestion = shadow.score(
                     conn, ledger, client, stored, context_for, policy, as_of, log,
-                    prompt_version=jev.GRAPH_PROMPT_VERSION if gctx else jev.PROMPT_VERSION,
+                    prompt_version=prompt,
                     scores=scores["jev"])
                 if lclient is not None:
                     # A local model, same question, same state; its scores are stored apart
@@ -1008,21 +1012,22 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                     lpolicy = ledger.active_policy(conn, cls["error_code"], "llm")
                     policies["llm"] = lpolicy or {}
                     scores["llm"] = {}
+                    versions["llm"] = (lclient.model, lclient.prompt_version(bool(gctx)))
                     shadow.score(
                         conn, ledger, lclient, stored, context_for, lpolicy or policy, as_of,
-                        log, prompt_version=lclient.prompt_version(bool(gctx)),
+                        log, prompt_version=versions["llm"][1],
                         judge=llm_judge.JUDGE, budget_s=lclient.time_budget_s,
                         scores=scores["llm"])
             if config.MODEL in promotion.MODES and stored:
-                # The small classifier, in shadow: its score and the features it was given
-                # are stored, nothing reads them (model.py)
+                # Bind replay approval to the exact model that produced these scores.
                 by_key = {c["candidate_key"]: c for c in cands}
 
                 def model_features(c: dict) -> dict:
                     return model.features(
                         run=run, cls=cls, signal_keys=[s[0] for s in signals], candidate=c,
                         precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
-                                                    cls["error_code"], c, as_of, env=config.ENV),
+                                                    cls["error_code"], c, as_of, env=config.ENV,
+                                                    verified_only=True),
                         group=group, provenance=ledger.error_provenance(conn, cls["error_code"]),
                         rerun_safe=safety, max_tries=config.MAX_TRIES, asis_retries=asis,
                         ladder=candidates.ladder(by_key.get(c["candidate_key"]) or c),
@@ -1030,8 +1035,10 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 mpolicy = ledger.active_policy(conn, cls["error_code"], "model")
                 policies["model"] = mpolicy or {}
                 scores["model"] = {}
-                model.score_shadow(conn, ledger, stored, model_features, as_of,
-                                   mpolicy or policy, log, scores=scores["model"])
+                version = model.score_shadow(conn, ledger, stored, model_features, as_of,
+                                             mpolicy or policy, log, scores=scores["model"])
+                if version:
+                    versions["model"] = (version, model.FEATURE_VERSION)
         except Exception as exc:           # noqa: BLE001 - shadow never changes the outcome
             log(f"shadow scoring skipped, the rule's answer stands - {type(exc).__name__}: {exc}")
             try:
@@ -1042,29 +1049,21 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         # The promotion gate (docs/judges.md): in suggest a judge's rejection of the rule's
         # re-run escalates it; in auto a candidate must also be accepted. The code's own
         # checks and the rerun-safety hold have run: `stop` is already set where they
-        # refused, and the gate is not asked then. It can only escalate, or in auto pick
-        # another candidate the code declared eligible.
+        # refused, and the gate is not asked then. It can only escalate.
         gate = promotion.Gate()
         if (not stop and not record_only and not stepdown and stored
                 and sug.get("action") != rules.ESCALATE):
             try:
-                gate = promotion.gate({j: p for j, p in policies.items() if p}, scores, stored)
+                gate = promotion.gate({j: p for j, p in policies.items() if p}, scores, stored,
+                                      versions, cls["error_code"])
             except Exception as exc:       # noqa: BLE001 - a gate that fails leaves the rule
                 log(f"promotion gate skipped, the rule's answer stands - "
                     f"{type(exc).__name__}: {exc}")
             if gate.stop:
                 stop = gate.stop
-            elif gate.chosen is not None:
-                alt = next(c for c in stored if c["candidate_id"] == gate.chosen)
-                if alt["kind"] == rules.RETRY_AFTER and sug["action"] == stored[0]["kind"]:
-                    sug = {**sug, "action": rules.RETRY_AFTER, "delay_s": alt["delay_s"]}
-                    chosen = alt["candidate_id"]
-                    note = (f"{note}; " if note else "") + (
-                        f"{gate.judge} (auto) chose to wait {alt['delay_s']}s: the rule's own "
-                        f"delay was not accepted")
-                else:
-                    gate = promotion.Gate()    # nothing to switch to the rule would not do
-        gated = bool(gate.stop or gate.chosen)
+        gated = bool(gate.stop)
+        if gated:
+            policy = policies[gate.judge]
 
         action = rules.ESCALATE if stop else sug["action"]
         applied = delay_s = override = None
@@ -1102,6 +1101,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         # For whoever looks at it next; a suggestion that nothing here reads.
         advised = (advice.advise(jt.name, ev, cls, reason, log)
                    if stop or cls["error_code"] == "unknown" else None)
+        # This local history stays out of model prompts and cannot change the decision.
+        if stop and (gctx or {}).get("reviewed_fix"):
+            reason += f" ({gctx['reviewed_fix']})"
 
         row, made = ledger.decide(conn, fid, {
             "action": action, "reason": reason,

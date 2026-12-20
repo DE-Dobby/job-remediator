@@ -26,7 +26,12 @@ integrations. The [Batch API](batch.md) uses separate local SQLite files.
 5. Review [external writes](review.md) and [verified loads](verification.md).
    Earlier declarations default to unknown external effects. Named Spark
    submissions require a reachable ledger.
-6. Restart anything long-lived that imports `remediator` (the side judge worker). The
+6. Recheck old resolutions. The ledger recomputes retry links using only
+   the same run and generation. A reviewer must [confirm each repair](classifier.md#record-a-repair)
+   before it supplies a verified example. Retrain older classifier files in
+   shadow and [replay the policy](judges.md#the-promotion-check) with fresh
+   scores. A stale approval leaves the rule in charge.
+7. Restart anything long-lived that imports `remediator` (the side judge worker). The
    Airflow policy and adapters read the ledger on each decision, but a restarted
    scheduler is the simple way to pick up new code.
 
@@ -64,6 +69,8 @@ keep a backup for rollback.
 | 26 `migrate-review` | external write declarations, review actions and dispatch audit |
 | 27 `migrate-verification` | attempt evidence and one initial reservation per verified table UUID |
 | 28 `migrate-atomic-batch` | optional PostgreSQL batch table with unique business and request keys |
+| 29 `migrate-resolution` | link a resolution to a specific retry and record its independent review |
+| 30 `migrate-feedback` | match reviewed actions to candidates and date outcome feedback |
 
 File 25 is unused. Earlier branches used 19 for notifications and 20 for result size.
 Run `remediator db-init` even on those databases. It replays migrations by full

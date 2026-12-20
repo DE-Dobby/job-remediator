@@ -385,7 +385,7 @@ class FakeLedger:
         return out
 
     def precedents(self, conn, job_id, job_run_id, error_code, candidate, as_of, days=30,
-                   env=None):
+                   env=None, *, verified_only=False):
         rows = []
         for d in self.decisions:
             status = self.outcomes[d["decision_id"]]

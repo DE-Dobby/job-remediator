@@ -1,9 +1,7 @@
-"""A small classifier trained on the ledger: first version, shadow only (docs/classifier.md).
+"""Score an eligible retry using reviewed and output-verified ledger outcomes.
 
-For each eligible candidate it scores the probability that the run completes inside its
-observation window, as Jev does, and stores the score as a `judgment` (judge 'model').
-Nothing reads the score: the rule decides exactly as it does without it. It is off
-unless REMEDIATOR_MODEL=shadow.
+The local model is off by default. Policy can only tighten a rule after its
+own checks. See docs/classifier.md and docs/judges.md.
 
     features(...)       the allow-listed facts about one failure and one candidate, as
                         they are at judgment time; stored in judgment.features
@@ -36,14 +34,14 @@ import tempfile
 from remediator import config
 
 FEATURE_VERSION = "1"
-SCHEMA_VERSION = 13                 # the ledger migration that adds judgment.features
+SCHEMA_VERSION = 30                 # verified outcomes and action-specific reviews
 JUDGE = "model"
 FORMAT = 1
 MIN_RUNS, MIN_JOBS = 10, 3          # per error type, with MIN_OUTCOMES (starting values)
 MIN_CELL = 5                        # outcomes a baseline cell needs to be used
 PRIOR = (1.0, 1.0)                  # Beta(a, b): a placeholder, not a measured value
 TEST_SHARE = 0.3                    # the later part of each job's judgments is the test
-LABELS = {"succeeded": 1, "failed_same": 0, "failed_other": 0}
+FINAL = ("succeeded", "failed_same", "failed_other")
 SCOPES = ("job_error_action", "job_action", "job_value", "others_error_action",
           "others_error_value", "run_value")
 CATEGORIES = ("error_code", "failure_mode", "provenance", "job_type", "job_kind", "kind",
@@ -295,6 +293,25 @@ def load(directory: pathlib.Path | None = None) -> Model | None:
 
 # ---------------------------------------------------------------- data, split, metrics
 
+def training_label(row: dict) -> int | None:
+    """A successful process alone does not establish a successful recovery.
+
+    A different or unconfirmed human intervention confounds the original action.
+    Negative evidence takes precedence over a green run or a positive review.
+    """
+    if row["status"] not in FINAL:
+        return None
+    if row.get("has_resolution") and row.get("verified") is None:
+        return None
+    if (row["status"] != "succeeded" or row.get("appropriate") == "no"
+            or row.get("safety_violation") or row.get("output_check") == "failed"
+            or row.get("verified") is False):
+        return 0
+    if row.get("output_check") == "passed" or row.get("verified") is True:
+        return 1
+    return None
+
+
 def dataset(raw: list[dict], env: str | None = None) -> list[dict]:
     """Turn ledger rows (ledger.model_rows) into labelled rows, one per run and one per
     incident (the first), so that an outage of fifty jobs is one example.
@@ -306,7 +323,8 @@ def dataset(raw: list[dict], env: str | None = None) -> list[dict]:
     for r in raw:
         if env and r["env"] != env:
             continue
-        if r["status"] not in LABELS or not isinstance(r["features"], dict):
+        label = training_label(r)
+        if label is None or not isinstance(r["features"], dict):
             continue
         if r["features"].get("version") != FEATURE_VERSION:
             continue
@@ -316,7 +334,7 @@ def dataset(raw: list[dict], env: str | None = None) -> list[dict]:
         seen_runs.add(run_key)
         if r.get("incident_id"):
             seen_inc.add(r["incident_id"])
-        out.append({**r, "label": LABELS[r["status"]]})
+        out.append({**r, "label": label})
     return out
 
 
@@ -467,6 +485,9 @@ def train(raw: list[dict], cut=None, env: str | None = "production",
         if lr is not None and bb is not None and lr < bb - 0.005:
             use = "logistic"
     evaluation["chosen"] = use
+    evaluation["reviewed_actions"] = sum(r.get("verified") is not None for r in rows)
+    evaluation["unverified_or_confounded"] = sum(
+        (not env or r["env"] == env) and training_label(r) is None for r in raw)
     evaluation["why"] = (reason if lg is None and reason else
                          "the logistic model beat the counts on the later block"
                          if use == "logistic" else
@@ -523,10 +544,10 @@ def contributions(model: Model, f: dict, top: int = 10) -> list[dict]:
 # ---------------------------------------------------------------- in the judgment
 
 def score_shadow(conn, ledger, stored: list[dict], features_for, as_of, policy: dict | None,
-                 log=print, mdl: Model | None = None, scores: dict | None = None) -> None:
+                 log=print, mdl: Model | None = None, scores: dict | None = None) -> str | None:
     """Store the model's judgment of every eligible candidate, with its features. Never
     raises. Without a model, or where it has none to give, the row says `no_model`: the
-    features are kept all the same.
+    features are kept all the same. Return the version actually used by this call.
 
     Args:
         stored: the stored candidates, with candidate_id, in position order.
@@ -559,6 +580,7 @@ def score_shadow(conn, ledger, stored: list[dict], features_for, as_of, policy: 
                 scores[c["candidate_id"]] = round(s, 4) if s is not None else None
             log(f"model (shadow): candidate {c['position']} {c['kind']} -> "
                 f"{round(s, 3) if s is not None else 'no_model'}")
+        return version if mdl else None
     except Exception as exc:               # noqa: BLE001 - a judge never breaks a judgment
         log(f"model (shadow): skipped, the rule's answer stands - {type(exc).__name__}")
         try:

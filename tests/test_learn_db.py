@@ -3,10 +3,10 @@ import json
 
 import pytest
 
-from remediator import cli, learn
+from remediator import cli, learn, ledger
 from remediator.graph import exceptions
 from tests.graph_evidence import _at
-from tests.postgres import DSN
+from tests.postgres import DSN, MIGRATIONS, fail, q, run_of, run_sql
 
 pytestmark = pytest.mark.skipif(not DSN, reason="REMEDIATOR_TEST_DSN is not set")
 
@@ -147,3 +147,155 @@ def test_the_judgment_puts_an_uncatalogued_failure_in_the_inbox_and_not_a_catalo
     exceptions.load_all(db["conn"])
     _, d2 = db["play"]("writer", "r2", {1: "commit_conflict"}, failed_at=_at(2))
     assert d2.failure_id not in [x for r in learn.new_errors(db["conn"]) for x in r["example_failure_ids"]]
+
+
+def _failed(conn, evidence, settings=None):
+    run = run_of("orders", "day-1")
+    ids = ledger.ensure_run(conn, run)
+    ledger.begin_attempt(conn, ids, run, settings or {})
+    ledger.finish_attempt(conn, ids, run, None, "FAILED")
+    return fail(conn, evidence, run)[0]
+
+
+def _retry(conn, *, number=2, day="day-1", generation=0, state="COMPLETED", settings=None):
+    run = run_of("orders", day, number, generation=generation)
+    ids = ledger.ensure_run(conn, run)
+    ledger.begin_attempt(conn, ids, run, settings or {})
+    if state:
+        ledger.finish_attempt(conn, ids, run, None, state)
+    return q(conn, """SELECT attempt_id FROM attempt WHERE job_run_id = %s
+                      AND try_number = %s AND generation = %s""",
+             ids.job_run_id, number, generation)[0][0]
+
+
+def test_resolution_follows_first_retry_even_when_later_attempts_succeed(conn, evidence):
+    fid = _failed(conn, evidence)
+    rid = learn.resolve(conn, fid, "rerun_as_is")
+    other = _retry(conn, day="day-2")
+    _retry(conn, generation=1)
+    _retry(conn, number=3)
+    assert learn.export_training(conn)[0]["outcome"]["next_run_succeeded"] is None
+    retry = _retry(conn, state=None)
+    assert learn.export_training(conn)[0]["outcome"]["next_run_succeeded"] is None
+    with pytest.raises(ValueError):
+        learn.confirm(conn, rid, other, verified=True, reviewed_by="tester")
+    _retry(conn, state="FAILED")
+    assert q(conn, "SELECT observed_attempt_id, next_run_succeeded FROM resolution") == [
+        (retry, False)]
+    _retry(conn, number=4)
+    assert learn.observe_next(conn) == 0
+    assert learn.export_training(conn)[0]["outcome"]["next_run_succeeded"] is False
+    with pytest.raises(ValueError):
+        learn.confirm(conn, rid, retry, verified=True, reviewed_by="tester")
+    learn.confirm(conn, rid, retry, verified=False, reviewed_by="tester")
+    assert q(conn, "SELECT verified FROM resolution_feedback") == [(False,)]
+
+
+def test_preexisting_retry_is_not_credit_for_a_new_fix(conn, evidence):
+    fid = _failed(conn, evidence)
+    _retry(conn, state=None)
+    learn.resolve(conn, fid, "code_fix")
+    _retry(conn)
+    _retry(conn, number=3)
+    assert learn.export_training(conn)[0]["outcome"]["next_run_succeeded"] is None
+
+
+def test_upgrade_clears_a_legacy_success_from_another_job_run(base, evidence):
+    migration = "29-ops-migrate-resolution.sql"
+    run_sql(base, *(f for f in MIGRATIONS if f < migration), "02-ops-seed.sql")
+    fid = _failed(base, evidence)
+    rid = learn.resolve(base, fid, "rerun_as_is")
+    _retry(base, day="day-2")
+    q(base, "UPDATE resolution SET next_run_succeeded = true RETURNING 1")
+    run_sql(base, migration)
+    assert q(base, "SELECT next_run_succeeded FROM resolution") == [(None,)]
+    retry = _retry(base)
+    learn.confirm(base, rid, retry, verified=True, reviewed_by="tester")
+    run_sql(base, migration)
+    assert q(base, "SELECT observed_attempt_id, verified FROM resolution_feedback") == [
+        (retry, True)]
+
+
+def test_matching_config_needs_an_explicit_idempotent_review(conn, evidence):
+    fid = _failed(conn, evidence, {"executor.memory": "2g"})
+    rid = learn.resolve(conn, fid, "config_change", key="executor.memory", old="2g", new="4g")
+    retry = _retry(conn, settings={"executor.memory": "4g"})
+    assert q(conn, "SELECT next_run_succeeded, verified FROM resolution") == [(True, None)]
+    assert q(conn, "SELECT count(*) FROM resolution_feedback") == [(0,)]
+    learn.confirm(conn, rid, retry, verified=True, reviewed_by="reviewer")
+    first = q(conn, "SELECT reviewed_at FROM resolution_feedback")[0][0]
+    learn.confirm(conn, rid, retry, verified=True, reviewed_by="reviewer")
+    assert q(conn, "SELECT reviewed_at FROM resolution_feedback") == [(first,)]
+    with pytest.raises(ValueError):
+        learn.confirm(conn, rid, retry, verified=False, reviewed_by="reviewer")
+    exported = learn.export_training(conn)
+    assert exported[0]["outcome"]["verified"] is True
+    assert "reviewer" not in learn.to_jsonl(exported)
+    q(conn, """UPDATE attempt SET verification = '{"result":"incomplete"}'
+               WHERE attempt_id = %s RETURNING 1""", retry)
+    assert q(conn, "SELECT next_run_succeeded, verified FROM resolution") == [(False, None)]
+    assert q(conn, "SELECT count(*) FROM resolution_feedback") == [(0,)]
+    with pytest.raises(ValueError):
+        learn.confirm(conn, rid, retry, verified=True, reviewed_by="reviewer")
+
+
+@pytest.mark.parametrize("action, old, new, applied", [
+    ("config_change", "1g", "4g", {"x": "4g"}),
+    ("config_change", "2g", "4g", {"x": "8g"}),
+    ("config_change", "2g", "2g", {"x": "2g"}),
+    ("config_change", "2g", "", {}),
+    ("config_change", "2g", "4g", {"x": "4g", "y": "4"}),
+    ("rerun_as_is", "", "", {}),
+    ("ignore", "", "", {"x": "2g"}),
+])
+def test_unmatched_actions_do_not_teach_even_a_negative(conn, evidence, action, old, new, applied):
+    fid = _failed(conn, evidence, {"x": "2g"})
+    rid = learn.resolve(conn, fid, action, key="x", old=old, new=new)
+    retry = _retry(conn, settings=applied)
+    for verified in (True, False):
+        with pytest.raises(ValueError):
+            learn.confirm(conn, rid, retry, verified=verified, reviewed_by="tester")
+    assert q(conn, "SELECT count(*) FROM resolution_feedback") == [(0,)]
+
+
+def test_ambiguous_resolution_withdraws_credit(conn, evidence):
+    fid = _failed(conn, evidence)
+    rid = learn.resolve(conn, fid, "data_fix")
+    retry = _retry(conn)
+    with pytest.raises(ValueError):
+        learn.confirm(conn, rid, retry, verified=True, reviewed_by=" ")
+    learn.confirm(conn, rid, retry, verified=True, reviewed_by="tester")
+    assert q(conn, "SELECT action_kind FROM resolution_feedback") == [("data_fix",)]
+    learn.resolve(conn, fid, "code_fix")
+    assert q(conn, "SELECT count(*) FROM resolution_feedback") == [(0,)]
+    assert learn.export_training(conn)[0]["outcome"]["verified"] is None
+
+
+def test_conflicting_changes_require_review_and_recurring_templates_keep_approval(db):
+    conn = db["conn"]
+    for app, old, new in (("a", "2g", "4g"), ("b", "4g", "2g")):
+        fid = failure(db, app)
+        eid = learn.record_new(conn, fid, _at(3))
+        learn.resolve(conn, fid, "config_change", key="executor.memory", old=old, new=new)
+    [proposal] = learn.promote(conn)
+    assert (proposal["action"], proposal["confidence"]) == ("escalate", "low")
+    again = failure(db, "again")
+    assert learn.record_new(conn, again, _at(2)) == eid
+    assert exceptions.fixes_for(conn, failure_id=again) == []
+    assert learn.approve(conn, eid)
+    assert exceptions.fixes_for(conn, failure_id=again)[0]["exception_id"] == eid
+    assert learn.approve(conn, eid, reject=True)
+    assert exceptions.fixes_for(conn, failure_id=again) == []
+    assert exceptions.fixes_for(conn, exception=proposal["identifier"]) == []
+    assert learn.new_errors(conn) == [] and learn.promote(conn) == []
+
+
+def test_confirmation_cli_marks_a_checked_business_failure(db, evidence):
+    conn = db["conn"]
+    fid = _failed(conn, evidence)
+    rid = learn.resolve(conn, fid, "rerun_as_is")
+    retry = _retry(conn)
+    assert cli.main(["confirm-resolution", str(rid), "--attempt", str(retry),
+                     "--verified", "no", "--by", "checker"]) == 0
+    result = learn.export_training(conn)[0]["outcome"]
+    assert result["next_run_succeeded"] is True and result["verified"] is False

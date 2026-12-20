@@ -165,7 +165,7 @@ def _observe(cur, decision_id: int | None, status_sql: str, params: tuple = ()) 
                 SELECT CASE WHEN to_jsonb(a)->'verification'->>'result' = 'complete'
                             THEN 'passed' ELSE 'failed' END
                 FROM attempt a WHERE a.decision_id=o.decision_id
-                AND to_jsonb(a)->'verification' IS NOT NULL LIMIT 1), 'none')
+                AND to_jsonb(a)->>'verification' IS NOT NULL LIMIT 1), 'none')
         FROM decision d
         WHERE d.decision_id = o.decision_id AND o.decision_id = %s AND o.status = 'pending'""",
                 (*params, decision_id))
@@ -740,14 +740,52 @@ def store_judgment(conn, candidate_id: int, j: dict) -> None:
     conn.commit()
 
 
+def reviewed_fix(conn, failure_id: int, as_of, env: str) -> str | None:
+    """Summarize repeated manual fixes for a person, never for an executor.
+
+    Code, data and infrastructure repairs have no retry candidate. Match a
+    catalogued exception within this job and environment. Never export notes,
+    identities, paths or values into a decision or model prompt.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT min(x.action_kind), count(DISTINCT past.job_run_id), max(x.resolution_id)
+            FROM failures current_failure
+            JOIN failure_exception fe ON fe.failure_id = current_failure.failure_id
+            JOIN exception_ref e ON e.exception_id = fe.exception_id
+            JOIN resolution x ON x.exception_id = e.exception_id
+            JOIN failures past ON past.failure_id = x.failure_id
+            JOIN decision d ON d.failure_id = past.failure_id
+            JOIN outcome o ON o.decision_id = d.decision_id
+            LEFT JOIN resolution_feedback r ON r.resolution_id = x.resolution_id
+            WHERE current_failure.failure_id = %s AND past.job_id = current_failure.job_id
+              AND past.job_run_id <> current_failure.job_run_id AND o.env = %s
+              AND past.error_code = current_failure.error_code
+              AND past.failure_mode IS NOT DISTINCT FROM current_failure.failure_mode
+              AND ((e.status = 'catalog' AND e.review IS DISTINCT FROM 'rejected')
+                   OR e.approval = 'approved')
+              AND x.resolved_at <= %s
+            HAVING count(DISTINCT past.job_run_id) >= 2 AND count(DISTINCT x.action_kind) = 1
+              AND bool_and(x.action_kind IN ('code_fix', 'data_fix', 'infra_fix')
+                           AND r.verified IS TRUE AND r.reviewed_at <= %s
+                           AND o.appropriate IS DISTINCT FROM 'no'
+                           AND COALESCE(o.safety_violation, '') = ''
+                           AND o.output_check IS DISTINCT FROM 'failed')
+        """, (failure_id, env, as_of, as_of))
+        row = cur.fetchone()
+    conn.commit()
+    if row:
+        return f"reviewed {row[0]} on {row[1]} prior runs (see resolution {row[2]})"
+    return None
+
+
 def model_rows(conn, cut=None) -> list[dict]:
     """Return what a model is trained on: one row per decided candidate that has a final
     result and the features the model saw when it was judged.
 
-    Only final results (succeeded, failed_same, failed_other) observed by `cut`, only a
-    chosen candidate (the others were never run), and only a judgment that stored
-    features (REMEDIATOR_MODEL=shadow was on). Jev's stored score is there too, for
-    comparison; so is the incident, to count an outage once.
+    Include a manual retry after escalation only when a reviewer checked that
+    exact eligible action. Use features frozen before the attempt, never the note or
+    the corrected data. Later reviews are unavailable at an earlier training cut.
 
     Returns:
         dicts of decision_id, failure_id, job_id, job_run_id, incident_id, decided_at,
@@ -756,23 +794,32 @@ def model_rows(conn, cut=None) -> list[dict]:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT d.decision_id, f.failure_id, f.job_id, f.job_run_id, d.decided_at,
-                   o.observed_at, d.error_code, o.status, o.env, m.features, jv.score AS jev_score,
+                   GREATEST(o.observed_at, cf.reviewed_at, o.feedback_at) AS observed_at,
+                   d.error_code, CASE WHEN d.action <> 'escalate' THEN o.status
+                                      WHEN cf.verified THEN 'succeeded' ELSE 'failed_other' END AS status,
+                   o.env, m.features, jv.score AS jev_score, o.output_check, o.appropriate,
+                   o.safety_violation, cf.has_resolution, cf.verified,
                    (SELECT min(i.incident_id) FROM incident_member i
                      WHERE i.failure_id = f.failure_id) AS incident_id
             FROM decision d
             JOIN outcome  o ON o.decision_id = d.decision_id
             JOIN failures f ON f.failure_id = d.failure_id
+            JOIN candidate c ON c.failure_id = f.failure_id AND c.eligible
+            JOIN candidate_feedback cf ON cf.candidate_id = c.candidate_id
             JOIN LATERAL (SELECT features FROM judgment
-                           WHERE candidate_id = d.candidate_id AND judge = 'model'
+                           WHERE candidate_id = c.candidate_id AND judge = 'model'
                              AND features IS NOT NULL
                            ORDER BY created_at, judgment_id LIMIT 1) m ON true
             LEFT JOIN LATERAL (SELECT score FROM judgment
-                                WHERE candidate_id = d.candidate_id AND judge = 'jev'
+                                WHERE candidate_id = c.candidate_id AND judge = 'jev'
                                   AND status = 'ok'
                                 ORDER BY created_at DESC, judgment_id DESC LIMIT 1) jv ON true
-            WHERE d.candidate_id IS NOT NULL
-              AND o.status IN ('succeeded', 'failed_same', 'failed_other')
-              AND (%s::timestamptz IS NULL OR o.observed_at <= %s)
+            WHERE ((d.candidate_id = c.candidate_id AND d.action <> 'escalate'
+                    AND o.status IN ('succeeded', 'failed_same', 'failed_other')
+                    AND o.observed_at IS NOT NULL)
+                   OR (d.action = 'escalate' AND o.status = 'not_run' AND cf.verified IS NOT NULL))
+              AND (%s::timestamptz IS NULL
+                   OR GREATEST(o.observed_at, cf.reviewed_at, o.feedback_at) <= %s)
             ORDER BY d.decided_at, d.decision_id""", (cut, cut))
         rows = [dict(r) for r in cur.fetchall()]
     conn.commit()
@@ -814,14 +861,22 @@ def active_policy(conn, error_code: str, judge: str = "jev") -> dict | None:
     """Return the active cascade policy of a judge for an error type: its own, else the one
     for 'all'. Versions and changes are managed by promotion.py."""
     with conn.cursor() as cur:
-        cur.execute("""SELECT policy_id, mode, t_reject, t_accept FROM cascade_policy
+        cur.execute("""SELECT policy_id, mode, t_reject, t_accept, scope,
+                              CASE WHEN mode = 'auto' THEN
+                                (SELECT h.check_result FROM policy_history h
+                                 WHERE h.policy_id = p.policy_id ORDER BY h.history_id DESC LIMIT 1)
+                              END
+                       FROM cascade_policy p
                        WHERE active AND judge = %s AND scope IN (%s, 'all')
                        ORDER BY (scope = 'all') LIMIT 1""", (judge, error_code))
         row = cur.fetchone()
     conn.commit()
     if not row:
         return None
-    return {"policy_id": row[0], "mode": row[1], "t_reject": row[2], "t_accept": row[3]}
+    policy = {"policy_id": row[0], "mode": row[1], "t_reject": row[2], "t_accept": row[3]}
+    if row[1] == "auto":
+        policy.update(scope=row[4], approval=row[5])
+    return policy
 
 
 def error_provenance(conn, error_code: str) -> str | None:
@@ -862,12 +917,13 @@ def history_counts(conn, job_id: int, error_code: str, as_of, days: int = 30,
 
 
 def precedents(conn, job_id: int, job_run_id: int | None, error_code: str, candidate: dict,
-               as_of, days: int = 30, env: str | None = None) -> dict:
+               as_of, days: int = 30, env: str | None = None, *, verified_only=False) -> dict:
     """Count what followed this candidate's action before, as known at as_of.
 
     "Same action" is the same kind on the same setting; "same value" is also the same
     value, or for a re-run as-is the same band of delay (candidates.delay_band). Only
-    final results observed by as_of are counted, one per decision.
+    final results observed by as_of are counted, one per decision. The local
+    classifier uses the same verified outcomes for its counts as for training.
 
     Returns:
         {scope: {succeeded, failed_same, failed_other}} for the scopes
@@ -883,18 +939,34 @@ def precedents(conn, job_id: int, job_run_id: int | None, error_code: str, candi
         cur.execute("""
             SELECT f.job_id, f.job_run_id, d.error_code, d.action,
                    COALESCE(c.target_path, f.suggest_path), COALESCE(c.to_value, f.suggest_to),
-                   COALESCE(c.delay_s, f.delay_s), o.status
+                   COALESCE(c.delay_s, f.delay_s), o.status, o.output_check, o.appropriate,
+                   o.safety_violation, cf.has_resolution, cf.verified
             FROM decision d
             JOIN outcome  o ON o.decision_id = d.decision_id
             JOIN failures f ON f.failure_id = d.failure_id
             LEFT JOIN candidate c ON c.candidate_id = d.candidate_id
+            LEFT JOIN candidate_feedback cf ON %s AND cf.candidate_id = c.candidate_id
             WHERE (f.job_id = %s OR d.error_code = %s) AND d.action <> 'escalate'
               AND o.status IN ('succeeded', 'failed_same', 'failed_other')
               AND o.observed_at <= %s
+              AND (NOT %s OR (c.eligible AND GREATEST(o.observed_at, cf.reviewed_at,
+                                                      o.feedback_at) <= %s))
               AND d.decided_at > %s::timestamptz - make_interval(days => %s)
               AND (%s::text IS NULL OR o.env = %s)""",
-                    (job_id, error_code, as_of, as_of, days, env, env))
-        rows = cur.fetchall()
+                    (verified_only, job_id, error_code, as_of, verified_only, as_of,
+                     as_of, days, env, env))
+        rows = []
+        for *fields, status, output, appropriate, violation, intervention, verified in cur.fetchall():
+            if verified_only:
+                from remediator.model import training_label
+                label = training_label(dict(status=status, output_check=output,
+                                            appropriate=appropriate, safety_violation=violation,
+                                            has_resolution=intervention, verified=verified))
+                if label is None:
+                    continue
+                if status == "succeeded" and not label:
+                    status = "failed_other"
+            rows.append((*fields, status))
     conn.commit()
     return count_precedents(rows, job_id, job_run_id, error_code, candidate)
 

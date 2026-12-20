@@ -64,98 +64,87 @@ it keeps them by default.
 
 ## Promoting a judge: shadow, suggest, auto
 
-A **policy** is a mode and two thresholds for one error type and one judge (`jev`, `llm` or
-`model`); `all` is the default for types with no policy of their own. A fresh ledger has one:
-`all`, `jev`, `shadow`, no thresholds. A policy is stored as versions
-(`cascade_policy`, one active per type and judge), every change is a row in `policy_history`
-(who, when, from which version, a note, whether it was forced, and what the check said), and
-the version that was in force is stored on every decision (`decision.policy_id`).
+Each policy covers one error type and one judge (`jev`, `llm` or `model`). The
+initial `all` policy puts Jev in `shadow` with no thresholds. A type-specific
+policy takes precedence over `all`.
 
-| Mode | What the judge does | Needs |
-|---|---|---|
-| `shadow` (default) | its score is stored; nothing reads it | |
-| `suggest` | **a one-way gate.** When the rules would re-run (`retry`, `retry_after`, `adjust`) and the judge's score for the rule's own candidate is at or below `t_reject`, the failure is escalated instead, and a person is told ([notify.md](notify.md)). Nothing else changes: it never picks another candidate, never turns an escalation into a re-run, never skips a check | thresholds |
-| `auto` | the judge must accept: of the candidates the code declared eligible, the first (in the rule's order) with a score at or above `t_accept` is run. The rule's own answer when it is accepted, otherwise another of the rule's allowed delays. If the rule's answer is rejected, or no candidate is accepted (rejected, in between, or no answer for some), the failure is escalated with the scores attached. No usable answer for any candidate: the rule decides, as if there were no judge | thresholds, and `remediator policy check` must pass |
+| Mode | Effect on a retry the rule has already allowed |
+|---|---|
+| `shadow` | Record scores for later review. |
+| `suggest` | Escalate to a person if the score is at or below `t_reject`. |
+| `auto` | After a passing replay, escalate if the score is below `t_accept`. |
 
-What does not move in any mode: the decision is first made by code. The rule's answer, the
-error type's `retryable`, re-run safety (a job declared unsafe or not declared is held), the
-attempt cap, the as-is cap, recurrence and capacity checks, and the graph's cautions all run
-**before** the judge is asked, and a failure they stop is escalated with the judge never
-consulted. Candidates are built by code and flagged eligible by code; a judge scores only
-those and adds none. In `auto` a candidate other than the rule's is only ever one the rule
-itself lists (`allowed_delays`), and a re-run the graph turned into a wait is not changed.
-`tests/test_promotion.py` checks that no score, in either mode, makes a decision less
-careful than the rules' own (including with the job declared unsafe or undeclared), and
-`tests/test_rerun_safety.py` is unchanged.
-With several judges in a non-shadow mode, each one can only add escalations to the others.
-`observe` mode and a judge that errors, times out or has no thresholds change nothing. A
-gate that itself fails leaves the rule's answer.
+The judge only screens the rule's first candidate. Other delays can be scored
+for analysis. They have no observed outcome for that decision, so the judge
+cannot substitute them. No mode can authorize a retry blocked by write checks,
+budgets or any other rule. A missing score for the first candidate leaves the
+rule in charge. With several judges, any active judge can request human review.
 
-The decision records it: `decided_by` is the judge that tightened or chose (`jev`, `llm`,
-`model`; `rule` otherwise), `mode` is the strongest mode the judges were in, and the reason
-says what happened ("the jev judge rejects this re-run (score 0.05 <= t_reject 0.20, mode
-suggest): escalated instead").
-
-`REMEDIATOR_MODEL` caps the small classifier: `off` (default) and any other word turn it
-off; `shadow` scores and stores; `suggest` and `auto` also let its policy row act, never
-past that word (a `model` policy in `auto` under `REMEDIATOR_MODEL=suggest` acts as
-`suggest`). `remediator policy show` says when the cap applies.
+`REMEDIATOR_MODEL` caps the classifier's policy. The default `off` disables
+scoring. `shadow` limits it to recording scores. With `suggest`, a matching
+`auto` policy can only reject at `t_reject`. An unrecognized value disables
+the classifier. See [the classifier guide](classifier.md).
 
 ### The commands
 
 ```sh
 remediator policy show [ERROR_TYPE] [--judge jev|llm|model] [--json]
 remediator policy set ERROR_TYPE [--judge J] [--mode shadow|suggest|auto]
-                      [--t-reject X] [--t-accept Y] [--note TEXT] [--by NAME] [--force]
-remediator policy check ERROR_TYPE [--judge J] [--t-reject X] [--t-accept Y] [--env E]
+                      [--t-reject X] [--t-accept Y] [--note TEXT] [--by NAME] [--env E]
+remediator policy check ERROR_TYPE [--judge J] [--t-reject X] [--t-accept Y] [--env E] [--json]
 remediator policy history [ERROR_TYPE] [--judge J] [--json]
-remediator policy rollback ERROR_TYPE [--judge J] [--to POLICY_ID] [--force]
+remediator policy rollback ERROR_TYPE [--judge J] [--to POLICY_ID] [--env E]
 ```
 
-`set` makes a new version; what is not given stays as it was. `suggest` and `auto` need both
-thresholds (`0 <= t_reject < t_accept <= 1`). `rollback` makes the previous version (or
-`--to`) the active one again; it is a history row of its own. A set that changes nothing says
-so and writes nothing. Thresholds are not environment variables.
-
-A first promotion, for one type:
+`set` keeps omitted thresholds from the active policy. Both `suggest` and
+`auto` require `0 <= t_reject < t_accept <= 1`. Check the exact environment
+you plan to run in. The replay defaults to `production`, while a local ledger
+normally uses `reproduction`.
 
 ```sh
-remediator policy check commit_conflict --t-reject 0.2 --t-accept 0.8    # what would have happened
-remediator policy set commit_conflict --mode suggest --t-reject 0.2 --t-accept 0.8 --note "first look"
+remediator policy check commit_conflict --t-reject 0.2 --t-accept 0.8 --env reproduction
+remediator policy set commit_conflict --mode suggest --t-reject 0.2 --t-accept 0.8 --note "trial"
 remediator policy history commit_conflict
-remediator policy rollback commit_conflict                               # undo it
 ```
 
 ### The promotion check
 
-`policy check` replays what the ledger recorded. Its rows are decisions that re-ran something,
-have a final outcome (`succeeded`, `failed_same`, `failed_other`; the environment is
-`--env`, default every one) and have a stored score of that judge for the candidate that ran.
-For the thresholds given (default: the active policy's) it prints, for **suggest** and for
-**auto**:
+Replay uses the configured judge version and prompt, including graph mode.
+For a trained classifier the model file must match the replay environment.
+It counts eligible rule decisions with a score recorded by decision time and
+an observed final outcome. An unrelated or unconfirmed human intervention
+cannot supply a positive example. A negative safety review or failed output
+check still counts against the retry.
 
-- `n`, and how many of them a person labelled (`remediator label`);
-- escalations the judge would have added, split into **saved** (the re-run failed again: a
-  try, and the wait for it, saved) and **cost** (the re-run succeeded: a person looks at
-  something that would have fixed itself);
-- re-runs it would have let go that were **unsafe** (the outcome carries a
-  `safety_violation` or `appropriate = no`) and how many failed again.
+`policy check` exits with code 1 when the replay fails. Enabling `auto` requires
+all of the following.
 
-`set --mode auto` runs the same check with the thresholds the new version would have and
-refuses unless `n >= REMEDIATOR_PROMOTE_MIN_N` (default `50`) and the auto unsafe allows are
-at most `REMEDIATOR_PROMOTE_MAX_UNSAFE` (default `0`). Changing a threshold of a policy that
-is in `auto`, and rolling back to a version that was `auto`, run it again, so an edit or a
-rollback is no way around it. `auto` cannot be set for `all`, only for one error type.
-`--force` sets it anyway; the history row then says `forced`, with the numbers the check
-had. `policy check` exits 1 when the check would refuse.
+- One specific error type and at least `REMEDIATOR_PROMOTE_MIN_N` decisions
+  (default 50).
+- A human review (`remediator label`) for every retry that would be accepted.
+  A safety violation, an inappropriate action, a negative confirmation or
+  a failed output check on any accepted retry blocks promotion.
+- A passed output check on every accepted successful retry. At least one
+  tenth of the minimum sample size, rounded up (default five), must be
+  accepted, reviewed successes with verified output.
+- Higher success rate among accepted retries than among all rule retries,
+  and more failed retries avoided (`saved`) than successful retries withheld
+  (`cost`). A failed output check counts as a failure. Unverified green runs
+  withheld by the judge count toward cost.
 
-Read the numbers for what they are. Only re-runs that happened have outcomes, so what a judge
-would have done to a failure the rules escalate is not measured; "unsafe" is what people
-labelled, so without labels it is zero and says nothing; and thresholds chosen on a replay and
-then checked on the same replay are optimistic. The minimums are a floor, not evidence that a
-judge is good: label a sample (`remediator label`), keep a later block aside, and open
-`suggest` first, where the worst a judge can do is send a person a failure that would have
-healed itself.
+Setting or rolling back to `auto` repeats the replay under the policy lock,
+even when the thresholds stay the same. `--force` and
+`REMEDIATOR_PROMOTE_MAX_UNSAFE` can no longer waive these requirements.
+The approval in `policy_history.check_result` is bound to the policy ID, error
+type, thresholds, judge, environment, model and prompt versions. A missing
+or stale approval leaves the rule in charge. After upgrading the ledger or
+replacing a model, collect fresh scores and replay before relying on `auto`.
+Use immutable model tags. Replacing weights under an unchanged external
+service tag is invisible to this check.
+
+Only retries that actually ran have outcomes. Keep a later evaluation period
+separate from threshold tuning and check the number of additional human
+reviews. Replay alone cannot establish the benefit on future jobs.
 
 ## Comparing judges
 
@@ -174,20 +163,13 @@ a benchmark. Evaluating judges properly needs real outcomes in the ledger
 
 ## What a person's fix teaches the judges
 
-A judge (the rules, the small model, the language-model judge) only ever sees what the
-ledger recorded. When a person resolves an escalated failure, `remediator resolve` records
-what they did and `remediator export training` writes it out as JSONL (error context,
-exception, candidate fixes, chosen fix, whether the next run succeeded) for a later
-fine-tune or an evaluation set. Three limits:
+[Record and verify a repair](classifier.md#record-a-repair) on the immediate
+retry of the failed run. A later day's success cannot verify a repair.
+The local classifier can use a matching reviewed action when training on
+recorded candidates. A process exit alone cannot supply a positive label.
+Repeated, consistent manual repairs can add context on escalation. They
+cannot authorize a retry or change a setting automatically.
 
-- Every text in the export is redacted first (`remediator/redact.py`), and the export is an
-  allow-list of fields, not a dump of the failure row.
-- A resolution is one person's action, not ground truth: `next_run_succeeded` says what
-  followed, not that the action caused it. Treat records with `rerun_as_is` or `ignore`
-  as negative or neutral examples, never as "re-run is safe".
-- `remediator errors promote` creates catalog entries with provenance
-  `learned-from-resolution` and approval `pending`. A judge may cite them as context; none
-  of them enables a re-run.
-
-No judge is trained or called by this repository on these records; the export is the
-hand-off.
+`remediator errors promote` creates pending catalog entries for review.
+`remediator export training` exports selected, redacted fields for offline
+analysis. Neither operation trains a language model.

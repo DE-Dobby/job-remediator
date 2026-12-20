@@ -6,7 +6,7 @@ no mode can it get past the code's own checks (re-run safety, eligibility, caps)
 
 import pytest
 
-from remediator import config, notify, promotion
+from remediator import config, jev, notify, promotion
 from remediator.core import RunIdentity
 from tests.conftest import FakeJev
 
@@ -15,8 +15,19 @@ ALT = "after waiting 120 seconds"
 POLICY = {"policy_id": 7, "t_reject": 0.2, "t_accept": 0.8}
 
 
+SCORER = {"jev": (FakeJev.model, jev.PROMPT_VERSION)}
+ERROR = "commit_conflict"
+
+
+def approved():
+    proof = {**POLICY, "passes": True, "scope": ERROR, "judge": "jev", "env": config.ENV,
+             "replay_version": promotion.REPLAY_VERSION, "judge_version": FakeJev.model,
+             "prompt_version": jev.PROMPT_VERSION}
+    return {**POLICY, "mode": "auto", "scope": ERROR, "approval": proof}
+
+
 def policy(world, mode, **kw):
-    world["ledger"].policy = {**POLICY, "mode": mode, **kw}
+    world["ledger"].policy = {**(approved() if mode == "auto" else POLICY), "mode": mode, **kw}
 
 
 def declare(world, job, safe="yes"):
@@ -58,34 +69,48 @@ def test_suggest_rejects_only_the_rules_answer_and_never_chooses():
         assert promotion.gate({"jev": pol("suggest")}, {"jev": scores}, c) == promotion.Gate()
 
 
-def test_auto_takes_the_first_accepted_and_escalates_when_there_is_none():
-    c = cands(True, True)
-    auto = {"jev": pol("auto")}
-    assert promotion.gate(auto, {"jev": {1: 0.9, 2: 0.9}}, c) == promotion.Gate()     # the rule's
-    g = promotion.gate(auto, {"jev": {1: 0.5, 2: 0.9}}, c)
-    assert (g.chosen, g.stop, g.mode) == (2, None, "auto")
-    g = promotion.gate(auto, {"jev": {1: 0.5, 2: 0.5}}, c)
-    assert g.stop and "accepts none" in g.stop
-    assert promotion.gate(auto, {"jev": {1: 0.1, 2: 0.9}}, c).stop       # the rule's rejected
-    assert promotion.gate(auto, {"jev": {}}, c) == promotion.Gate()      # no answer: the rule
-    assert promotion.gate(auto, {"jev": {1: None, 2: None}}, c) == promotion.Gate()
+def test_auto_only_filters_the_observed_rule_candidate():
+    def decide(scores):
+        return promotion.gate({"jev": approved()}, {"jev": scores}, cands(True, True),
+                              SCORER, ERROR)
+    assert decide({1: 0.9, 2: 0.9}) == promotion.Gate()
+    for alt in (0.5, 0.9):
+        g = decide({1: 0.5, 2: alt})
+        assert g.chosen is None and g.stop and "did not accept" in g.stop
+    assert decide({1: 0.1, 2: 0.9}).stop
+    assert decide({1: None, 2: 0.99}) == promotion.Gate()
+    assert decide({}) == promotion.Gate()
+
+
+def test_auto_reverts_to_the_rules_when_proof_does_not_match():
+    def decide(policy, versions=SCORER, error=ERROR):
+        return promotion.gate({"jev": policy}, {"jev": {1: 0.1}}, cands(True), versions, error)
+    p = approved()
+    assert decide(p).stop
+    for key, value in (("mode", "shadow"), ("active", False), ("t_accept", 0.7),
+                       ("policy_id", 2), ("scope", "all"), ("approval", None)):
+        assert decide({**p, key: value}) == promotion.Gate()
+    for key, value in (("passes", False), ("replay_version", 1), ("env", "wrong"),
+                       ("scope", "other"), ("judge", "model"), ("prompt_version", "other")):
+        assert decide({**p, "approval": {**p["approval"], key: value}}) == promotion.Gate()
+    assert decide(p, {"jev": ("retrained", jev.PROMPT_VERSION)}) == promotion.Gate()
+    assert decide(p, {}) == promotion.Gate()
+    assert decide(p, error="other") == promotion.Gate()
 
 
 def test_an_ineligible_candidate_is_never_chosen():
-    c = cands(True, False)
-    g = promotion.gate({"jev": pol("auto")}, {"jev": {1: 0.5, 2: 0.99}}, c)
-    assert g.chosen is None and g.stop
-    assert promotion.gate({"jev": pol("auto")}, {"jev": {1: 0.99}}, cands(False, True)) == \
-        promotion.Gate()                                  # the rule's own is ineligible: not asked
+    for enabled in (True, False):
+        g = promotion.gate({"jev": approved()}, {"jev": {1: 0.5, 2: 0.99}},
+                           cands(enabled, False), SCORER, ERROR)
+        assert g.chosen is None and bool(g.stop) == enabled
 
 
 def test_several_judges_can_only_tighten_each_other():
     c = cands(True, True)
-    both = {"jev": pol("auto"), "llm": pol("suggest")}
-    # the auto judge likes the alternative, the suggest judge rejects it: not chosen
-    g = promotion.gate(both, {"jev": {1: 0.5, 2: 0.9}, "llm": {1: 0.5, 2: 0.1}}, c)
+    both = {"jev": approved(), "llm": pol("suggest")}
+    g = promotion.gate(both, {"jev": {1: 0.5, 2: 0.9}, "llm": {1: 0.5}}, c, SCORER, ERROR)
     assert g.chosen is None and g.stop
-    g = promotion.gate(both, {"jev": {1: 0.9, 2: 0.9}, "llm": {1: 0.1, 2: 0.9}}, c)
+    g = promotion.gate(both, {"jev": {1: 0.9}, "llm": {1: 0.1}}, c, SCORER, ERROR)
     assert g.stop and "llm judge rejects" in g.stop
 
 
@@ -97,8 +122,12 @@ def test_the_small_model_never_acts_past_REMEDIATOR_MODEL(monkeypatch):
         got = promotion.gate({"model": pol("suggest")}, scores, c)
         assert bool(got.stop) is acts, word
     monkeypatch.setattr(config, "MODEL", "suggest")
-    g = promotion.gate({"model": pol("auto")}, {"model": {1: 0.5, 2: 0.9}}, c)
-    assert g == promotion.Gate()                      # auto is capped at suggest: cannot choose
+    p = approved()
+    p["approval"].update(judge="model", judge_version="trained", prompt_version="1")
+    args = ({"model": p}, {"model": {1: 0.5, 2: 0.9}}, c, {"model": ("trained", "1")}, ERROR)
+    assert promotion.gate(*args) == promotion.Gate()
+    monkeypatch.setattr(config, "MODEL", "auto")
+    assert promotion.gate(*args).stop
 
 
 # ---------------------------------------------------------------- in the flow
@@ -176,21 +205,21 @@ def test_the_attempt_cap_still_applies_in_auto(world):
     assert d.action == "escalate" and "maximum" in d.reason or "not transient" in d.reason
 
 
-def test_auto_runs_the_alternative_the_judge_accepts_when_the_rules_own_is_not_accepted(world):
+def test_auto_refuses_an_unmeasured_alternative(world):
     declare(world, "orders")
     policy(world, "auto")
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=jev_says(0.5, 0.9))
-    assert (d.action, d.delay_s) == ("retry_after", 120)
+    assert (d.action, d.delay_s) == ("escalate", None)
     dec = decision(world)
-    assert (dec["decided_by"], dec["mode"], dec["candidate_id"]) == ("jev", "auto", 2)
-    assert "jev (auto) chose to wait 120s" in d.reason
+    assert (dec["decided_by"], dec["mode"], dec["candidate_id"]) == ("jev", "auto", None)
+    assert "did not accept" in d.reason
 
 
 def test_auto_escalates_what_no_candidate_accepted_and_keeps_the_rule_when_it_is_accepted(world):
     declare(world, "orders")
     policy(world, "auto")
     _, _, d = world["play"]("orders", "r1", {1: "commit_conflict"}, jev=jev_says(0.5, 0.5))
-    assert d.action == "escalate" and "accepts none of the candidates" in d.reason
+    assert d.action == "escalate" and "did not accept" in d.reason
     _, _, d = world["play"]("orders", "r2", {1: "commit_conflict"}, jev=jev_says(0.95, 0.1))
     assert d.action == "retry_after" and d.delay_s >= 240 and decision(world)["decided_by"] == "rule"
     _, _, d = world["play"]("orders", "r3", {1: "commit_conflict"}, jev=FakeJev(RuntimeError("x")))

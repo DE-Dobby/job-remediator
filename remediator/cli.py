@@ -31,6 +31,7 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
     remediator errors new [--since 3d]        failures no catalogued exception explains
     remediator errors promote [--exception N]  resolved new errors -> catalog entries (pending approval)
     remediator resolve <failure_id> --action config_change --key K --old A --new B --note T --link URL
+    remediator confirm-resolution ID --attempt ID --verified yes|no --by REVIEWER
     remediator export training [--since 7d] [--out file.jsonl]
 
     remediator policy show [ERROR_TYPE] [--judge J] [--json]    # mode and thresholds per type
@@ -377,6 +378,10 @@ def learn_command(args) -> int:
             rid = learn.resolve(conn, args.failure_id, args.action, args.note, args.link,
                                 args.by, args.key, args.old, args.new)
             print(f"resolution {rid} recorded for failure {args.failure_id}")
+        elif args.cmd == "confirm-resolution":
+            learn.confirm(conn, args.resolution_id, args.attempt, verified=args.verified == "yes",
+                          reviewed_by=args.by)
+            print(f"resolution {args.resolution_id}, attempt {args.attempt} reviewed")
         elif args.cmd == "export":
             text = learn.to_jsonl(learn.export_training(conn, args.since))
             if args.out:
@@ -489,7 +494,7 @@ def _policy_parser(sub) -> None:
         if thresholds:
             q.add_argument("--t-reject", type=float, help="reject at or below this score")
             q.add_argument("--t-accept", type=float, help="accept at or above this score")
-        q.add_argument("--env", help="outcomes of this environment (default: all)")
+        q.add_argument("--env", help="outcomes of this environment (default: production)")
 
     q = psub.add_parser("show", help="the active policies")
     common(q, False)
@@ -499,7 +504,7 @@ def _policy_parser(sub) -> None:
     common(q, True, True)
     q.add_argument("--mode", choices=promotion.MODES)
     q.add_argument("--force", action="store_true",
-                   help="set auto although the check refuses; recorded in the history")
+                   help="deprecated; cannot bypass a failed replay")
     q.add_argument("--note", help="why, for the history")
     q.add_argument("--by", help="who (default: the user running this)")
     q = psub.add_parser("check", help="replay recorded judgments against outcomes for given "
@@ -513,7 +518,7 @@ def _policy_parser(sub) -> None:
     common(q, True)
     q.add_argument("--to", type=int, metavar="POLICY_ID")
     q.add_argument("--force", action="store_true",
-                   help="roll back to an auto version although the check refuses; recorded")
+                   help="deprecated; cannot bypass a failed replay")
     q.add_argument("--by")
 
 
@@ -617,8 +622,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("spark-submit", add_help=False,
                    help="run spark-submit from an Airflow task with the remediator's "
                         "settings applied: remediator spark-submit [--job J] -- <args>")
-    p = sub.add_parser("model", help="the small classifier trained on the ledger, shadow "
-                                     "only: train, eval, explain")
+    p = sub.add_parser("model", help="train, evaluate or explain the local classifier")
     msub = p.add_subparsers(dest="model_cmd", required=True)
     for name, text in (("train", "train a model on the stored outcomes and write it to "
                                  "REMEDIATOR_MODEL_DIR"),
@@ -695,6 +699,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--note", default="")
     p.add_argument("--link", default="", help="a PR or ticket")
     p.add_argument("--by", default=os.environ.get("USER", ""), help="who (default: $USER)")
+    p = sub.add_parser("confirm-resolution", help="attest to the repair on the original input")
+    p.add_argument("resolution_id", type=int)
+    p.add_argument("--attempt", required=True, type=int, help="ledger attempt_id of the retry")
+    p.add_argument("--verified", required=True, choices=["yes", "no"],
+                   help="did you verify the correct output on that input? Omit review if unsure")
+    p.add_argument("--by", required=True, help="reviewer's name")
     p = sub.add_parser("export", help="export what was learned")
     xsub = p.add_subparsers(dest="export_cmd", required=True)
     t = xsub.add_parser("training", help="JSONL of (error context, exception, candidate fixes, "
@@ -873,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
             return policy_command(args)
         except (psycopg2.Error, RuntimeError, promotion.PolicyError) as exc:
             raise SystemExit(f"policy: {str(exc).strip()}")
-    if args.cmd in ("errors", "resolve", "export"):
+    if args.cmd in ("errors", "resolve", "confirm-resolution", "export"):
         try:
             return learn_command(args)
         except (psycopg2.Error, RuntimeError, ValueError) as exc:

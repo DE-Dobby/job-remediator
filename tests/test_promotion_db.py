@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from remediator import cli, config, core, ledger, notify, promotion
+from remediator import cli, config, core, ledger, model, notify, promotion
 from remediator.core import RunIdentity
 from tests.conftest import FakeJev
 from tests.postgres import DSN, SQL
@@ -19,7 +19,9 @@ def clean_env(monkeypatch):
                  "REMEDIATOR_PROMOTE_MIN_N", "REMEDIATOR_PROMOTE_MAX_UNSAFE",
                  "REMEDIATOR_NOTIFY_MAX_PER_HOUR"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("REMEDIATOR_ENV_FILE", "/nonexistent/.env")
+    monkeypatch.setenv("REMEDIATOR_ENV_FILE", "/dev/null")
+    monkeypatch.setattr(config, "JEV_MODEL", FakeJev.model)
+    monkeypatch.setattr(config, "ENV", "production")
 
 
 def rows(db, sql, *params):
@@ -120,7 +122,8 @@ def test_check_replays_the_judgments_against_what_followed(db):
                             "unsafe_allows": 0, "failed_allows": 2}
     # auto: accepted are scores >= 0.8 (three; one failed again)
     assert r["auto"] == {"accepted": 3, "escalated": 5, "saved": 3, "cost": 2,
-                         "unsafe_allows": 0, "failed_allows": 1}
+                         "unsafe_allows": 0, "failed_allows": 1, "unreviewed": 3,
+                         "unverified": 2, "verified": 0}
     assert r["passes"] is False and "only 8 replayed decision(s), at least 50 needed" in r["reasons"]
     text = promotion.format_check(r)
     assert "n = 8" in text and "REFUSED" in text and "no outcome here is labelled" in text
@@ -134,10 +137,10 @@ def test_unsafe_allows_are_what_a_person_labelled_and_a_judge_would_have_let_go(
     history_replay(db, cases)
     r = promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.8)
     assert (r["auto"]["unsafe_allows"], r["suggest"]["unsafe_allows"], r["labelled"]) == (1, 1, 2)
-    assert r["passes"] is False and r["reasons"] == ["1 unsafe allow(s), at most 0 allowed"]
-    # a stricter cut makes the same replay safe: both unsafe ones are now below t_accept/above reject
+    assert not r["passes"] and "1 unsafe allow(s), at most 0 allowed" in r["reasons"]
+    # Rejecting every candidate does not prove auto works.
     r2 = promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.95)
-    assert r2["auto"]["unsafe_allows"] == 0 and r2["passes"] is True
+    assert r2["auto"]["unsafe_allows"] == 0 and not r2["passes"]
 
 
 def test_check_needs_thresholds_and_only_counts_what_was_judged_and_finished(db):
@@ -147,7 +150,7 @@ def test_check_needs_thresholds_and_only_counts_what_was_judged_and_finished(db)
     db["play"]("nojudge", "r1", {1: "commit_conflict", 2: None})        # no judge at all
     r = promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.8)
     assert r["n"] == 1
-    assert promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.8, env="production")["n"] == 0
+    assert promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.8, env="reproduction")["n"] == 0
     assert promotion.check(db["conn"], "commit_conflict", "llm", 0.2, 0.8)["n"] == 0
 
 
@@ -163,9 +166,17 @@ def test_auto_is_refused_without_the_evidence_and_nothing_changes(db):
     assert [h["mode"] for h in promotion.history(conn, "commit_conflict")] == ["suggest"]
 
 
-def test_auto_is_set_when_the_replay_passes_and_the_history_keeps_the_numbers(db, monkeypatch):
+def reviewed_history(db, monkeypatch):
     monkeypatch.setenv("REMEDIATOR_PROMOTE_MIN_N", "8")
-    history_replay(db, CASES)
+    ids = history_replay(db, [(s, result, ("yes", None)) for s, result, _ in CASES])
+    with db["conn"].cursor() as cur:
+        cur.execute("UPDATE outcome SET output_check='passed' WHERE status='succeeded'")
+    db["conn"].commit()
+    return ids
+
+
+def test_auto_is_set_when_the_replay_passes_and_the_history_keeps_the_numbers(db, monkeypatch):
+    reviewed_history(db, monkeypatch)
     out = promotion.set_policy(db["conn"], "commit_conflict", "jev", "auto", 0.2, 0.8, by="kim")
     assert out["changed"] and out["check"]["passes"] and not out["forced"]
     h = promotion.history(db["conn"], "commit_conflict")[0]
@@ -177,15 +188,104 @@ def test_auto_is_set_when_the_replay_passes_and_the_history_keeps_the_numbers(db
         promotion.set_policy(db["conn"], "commit_conflict", "jev", t_accept=0.6)
 
 
-def test_a_forced_auto_is_recorded_as_forced_with_what_the_check_said(db):
+def test_force_cannot_replace_evidence(db):
     conn = db["conn"]
     promotion.set_policy(conn, "commit_conflict", "jev", "suggest", 0.2, 0.8)
-    out = promotion.set_policy(conn, "commit_conflict", "jev", "auto", force=True, by="kim",
-                               note="owner decision")
-    assert out["forced"] is True
-    h = promotion.history(conn, "commit_conflict")[0]
-    assert h["forced"] is True and h["check_result"]["passes"] is False
-    assert h["check_result"]["reasons"] and h["note"] == "owner decision"
+    with pytest.raises(promotion.PolicyError, match="auto refused"):
+        promotion.set_policy(conn, "commit_conflict", "jev", "auto", force=True)
+    assert [h["mode"] for h in promotion.history(conn, "commit_conflict")] == ["suggest"]
+
+
+def test_fifty_failed_high_scores_never_qualify_even_after_review(db, monkeypatch):
+    # The synthetic month is compressed into seconds on the test ledger.
+    monkeypatch.setattr(config, "TRIP_JOBS", 60)
+    monkeypatch.setattr(config, "BUDGET_RERUNS_PER_HOUR", 120)
+    ids = history_replay(db, [(0.99, "failed_same", None)] * 50)
+    r = promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.8)
+    assert r["n"] == r["auto"]["failed_allows"] == 50 and not r["passes"]
+    assert r["labelled"] == 0
+    with db["conn"].cursor() as cur:
+        cur.execute("UPDATE outcome SET appropriate='yes' WHERE decision_id=ANY(%s)", (ids,))
+    db["conn"].commit()
+    r = promotion.check(db["conn"], "commit_conflict", "jev", 0.2, 0.8)
+    assert r["labelled"] == 50 and not r["passes"]
+
+
+def test_only_improving_reviewed_verified_decisions_qualify(db, monkeypatch):
+    conn = db["conn"]
+    ids = reviewed_history(db, monkeypatch)
+    def check():
+        return promotion.check(conn, "commit_conflict", "jev", 0.2, 0.8)
+    assert check()["passes"]
+    monkeypatch.setenv("REMEDIATOR_PROMOTE_MAX_UNSAFE", "10")
+    for output, review in (("failed", "yes"), ("none", "yes"), ("passed", None), ("passed", "no")):
+        with conn.cursor() as cur:
+            cur.execute("UPDATE outcome SET output_check=%s, appropriate=%s WHERE decision_id=%s",
+                        (output, review, ids[0]))
+        conn.commit()
+        assert not check()["passes"]
+    with conn.cursor() as cur:
+        cur.execute("UPDATE outcome SET appropriate='yes', output_check='passed', status='succeeded'")
+    conn.commit()
+    r = check()
+    assert not r["passes"] and r["auto"]["verified"] == 3 and r["auto"]["saved"] == 0
+
+
+def test_evidence_is_scoped_to_the_active_scorer_prompt_environment_and_time(db, monkeypatch):
+    conn = db["conn"]
+    ids = reviewed_history(db, monkeypatch)
+    with conn.cursor() as cur:
+        cur.execute("UPDATE judgment SET judge_version='retired' WHERE candidate_id="
+                    "(SELECT candidate_id FROM decision WHERE decision_id=%s)", (ids[0],))
+        cur.execute("UPDATE judgment SET prompt_version='old' WHERE candidate_id="
+                    "(SELECT candidate_id FROM decision WHERE decision_id=%s)", (ids[1],))
+        cur.execute("UPDATE judgment SET created_at=now() WHERE candidate_id="
+                    "(SELECT candidate_id FROM decision WHERE decision_id=%s)", (ids[2],))
+        cur.execute("UPDATE outcome SET env='reproduction' WHERE decision_id=%s", (ids[3],))
+        cur.execute("INSERT INTO resolution (failure_id, action_kind, resolved_by) "
+                    "SELECT failure_id,'data_fix','reviewer' FROM decision WHERE decision_id=%s",
+                    (ids[4],))
+    conn.commit()
+    r = promotion.check(conn, "commit_conflict", "jev", 0.2, 0.8)
+    assert r["n"] == 3 and r["env"] == "production" and not r["passes"]
+    # An unmatched human change cannot hide a negative safety label.
+    ledger.label_outcome(conn, ids[4], "no", "wrong output")
+    r = promotion.check(conn, "commit_conflict", "jev", 0.2, 0.4)
+    assert r["n"] == 4 and r["auto"]["unsafe_allows"] == 1
+
+
+def test_auto_cannot_follow_replacement_model_or_cross_environment(db, monkeypatch, tmp_path):
+    conn = db["conn"]
+    reviewed_history(db, monkeypatch)
+    monkeypatch.setattr(config, "MODEL_DIR", tmp_path)
+    monkeypatch.setattr(config, "MODEL", "auto")
+    with conn.cursor() as cur:
+        cur.execute("UPDATE judgment SET judge='model', judge_version='alpha', prompt_version=%s",
+                    (model.FEATURE_VERSION,))
+    conn.commit()
+    def save(version, env):
+        model.save(dict(version=version, use="baseline", env=env, format=model.FORMAT,
+                        schema_version=model.SCHEMA_VERSION, feature_version=model.FEATURE_VERSION))
+    def activate():
+        return promotion.set_policy(conn, "commit_conflict", "model", "auto", 0.2, 0.8)
+    with pytest.raises(promotion.PolicyError, match="no configured model"):
+        activate()
+    save("alpha", "reproduction")
+    with pytest.raises(promotion.PolicyError, match="no configured model"):
+        activate()
+    save("alpha", "production")
+    assert activate()["check"]["passes"]
+    policy = ledger.active_policy(conn, "commit_conflict", "model")
+    def gate():
+        return promotion.gate({"model": policy}, {"model": {1: 0.1}},
+                              [{"candidate_id": 1, "position": 1, "eligible": True}],
+                              {"model": (model.load().version, model.FEATURE_VERSION)},
+                              "commit_conflict")
+    assert gate().stop
+    save("beta", "production")
+    assert not gate().stop
+    with pytest.raises(promotion.PolicyError, match="auto refused"):
+        activate()
 
 
 def test_rollback_returns_to_the_previous_version_and_is_itself_recorded(db):
@@ -206,16 +306,21 @@ def test_rollback_returns_to_the_previous_version_and_is_itself_recorded(db):
         promotion.rollback(conn, "commit_conflict", "jev", to=1)           # the 'all' row
 
 
-def test_rolling_back_to_an_auto_version_needs_the_check_too(db):
+def test_rolling_back_to_an_auto_version_needs_the_check_too(db, monkeypatch):
     conn = db["conn"]
+    reviewed_history(db, monkeypatch)
     promotion.set_policy(conn, "commit_conflict", "jev", "suggest", 0.2, 0.8)
-    auto = promotion.set_policy(conn, "commit_conflict", "jev", "auto", force=True)["policy_id"]
+    auto = promotion.set_policy(conn, "commit_conflict", "jev", "auto")["policy_id"]
     promotion.set_policy(conn, "commit_conflict", "jev", "shadow")
+    monkeypatch.setenv("REMEDIATOR_PROMOTE_MIN_N", "50")
     with pytest.raises(promotion.PolicyError, match="rolling back to an auto version is refused"):
         promotion.rollback(conn, "commit_conflict", "jev", to=auto)
     assert promotion.show(conn, "commit_conflict")[0]["mode"] == "shadow"
-    assert promotion.rollback(conn, "commit_conflict", "jev", to=auto, force=True)["forced"]
-    assert promotion.history(conn, "commit_conflict")[0]["forced"] is True
+    with pytest.raises(promotion.PolicyError, match="rolling back to an auto version is refused"):
+        promotion.rollback(conn, "commit_conflict", "jev", to=auto, force=True)
+    monkeypatch.setenv("REMEDIATOR_PROMOTE_MIN_N", "8")
+    assert promotion.rollback(conn, "commit_conflict", "jev", to=auto)["check"]["passes"]
+    assert ledger.active_policy(conn, "commit_conflict")["approval"]["policy_id"] == auto
 
 
 def test_nothing_to_roll_back_to_is_an_error(db):
@@ -236,10 +341,11 @@ def test_policy_commands_on_the_command_line(db, capsys):
     assert code == 1 and "n = 0" in out and "REFUSED" in out
     with pytest.raises(SystemExit, match="auto refused"):
         cli.main(["policy", "set", "commit_conflict", "--mode", "auto"])
-    code, out = run("set", "commit_conflict", "--mode", "auto", "--force", "--note", "test")
-    assert "forced past the check" in out
+    with pytest.raises(SystemExit, match="auto refused"):
+        cli.main(["policy", "set", "commit_conflict", "--mode", "auto", "--force"])
+    run("set", "commit_conflict", "--mode", "shadow")
     code, out = run("history", "commit_conflict")
-    assert "FORCED" in out and "by kim" in out and out.count("\n") == 2
+    assert "FORCED" not in out and "by kim" in out and out.count("\n") == 2
     code, out = run("rollback", "commit_conflict")
     assert code == 0 and "is active again" in out
     code, out = run("show", "commit_conflict", "--json")
@@ -267,9 +373,8 @@ def test_suggest_escalates_on_a_rejection_and_the_ledger_says_who_and_why(db):
                     "FROM notification") == [("escalate", "log", "sent", True, True)]
 
 
-def test_auto_picks_the_accepted_alternative_in_the_ledger(db, monkeypatch):
-    monkeypatch.setenv("REMEDIATOR_PROMOTE_MIN_N", "1")
-    play_scored(db, "seed", 0.9, "succeeded")
+def test_auto_escalates_without_selecting_an_unmeasured_alternative(db, monkeypatch):
+    reviewed_history(db, monkeypatch)
     promotion.set_policy(db["conn"], "commit_conflict", "jev", "auto", 0.2, 0.8)
     fake = FakeJev(lambda s: 0.9 if ALT in s["candidate"]["action"] else 0.5)
     ledger_outputs = [{"scheduler": "test", "workflow_id": "", "task_id": "orders", "job": "orders",
@@ -277,12 +382,11 @@ def test_auto_picks_the_accepted_alternative_in_the_ledger(db, monkeypatch):
                                     "write_mode": "merge", "rerun_safe": "yes"}]}]
     ledger.sync_outputs(db["conn"], ledger_outputs)
     _, d = db["play"]("orders", "r1", {1: "commit_conflict"}, jev=fake)
-    assert (d.action, d.delay_s) == ("retry_after", 120)
-    assert rows(db, """SELECT d.decided_by, d.mode, c.position, c.delay_s FROM decision d
-                       JOIN candidate c ON c.candidate_id = d.candidate_id
+    assert (d.action, d.delay_s) == ("escalate", None)
+    assert rows(db, """SELECT d.decided_by, d.mode, d.candidate_id FROM decision d
                        JOIN failures f ON f.failure_id = d.failure_id
                        JOIN job j ON j.job_id = f.job_id WHERE j.job_name = 'orders'""") == [
-        ("jev", "auto", 2, 120)]
+        ("jev", "auto", None)]
 
 
 # ---------------------------------------------------------------- notifications in the ledger
