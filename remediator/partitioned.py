@@ -109,6 +109,20 @@ def _identity(row, key):
     return identity
 
 
+def _equal(a, b):
+    """Same structure, same types and equal leaves, for two independent calculations
+    (their leaves are not the same objects, so _unchanged cannot be used)."""
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return list(a) == list(b) and all(_equal(a[k], b[k]) for k in a)
+    if type(a) in (list, tuple):
+        return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b))
+    if type(a) is float:
+        return a.hex() == b.hex()
+    return a == b
+
+
 def _index(rows, key, limit, name="source"):
     indexed = {}
     iterator = _iterator(rows, name)
@@ -179,7 +193,7 @@ def _independent(chunk, ids, ordered, process, key):
             produced = process(_copy(part))
         again = _index(produced, key, len(part), "process")
         if again.keys() != {_identity(r, key) for r in part} or any(
-                not _unchanged(expected[k], v) for k, v in again.items()):
+                not _equal(expected[k], v) for k, v in again.items()):
             raise _refuse("results depend on the other rows of the chunk: only an independent "
                           "per-row calculation can be verified (a join, window or aggregation?)")
 

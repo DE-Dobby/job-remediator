@@ -342,3 +342,13 @@ def test_stream_memory_is_bounded_by_the_chunk_not_the_batch():
     streamed = peak(lambda: p.recover_stream(rows(n), stage=lambda i, r: None,
                                              computation="per_row", probe=False, **common))
     assert streamed * 10 < held
+
+
+def test_probe_accepts_an_independent_calculation_with_fresh_large_values():
+    # results computed twice are equal but not the same objects (ints > 256, floats, text)
+    def scale(chunk):
+        return [(k, v * 1000, float(v) / 7, f"row-{k}-{v}") for k, v in chunk]
+
+    count = stream([(i, i + 500) for i in range(1, 6)], chunk_size=3, max_chunks=2,
+                   process=scale, verify=lambda s, r: [x[0] for x in s] == [x[0] for x in r])
+    assert count[0] == 5
