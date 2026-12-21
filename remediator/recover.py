@@ -61,19 +61,23 @@ def newest_failure(run, runs: int, exception) -> tuple[dict, dict] | None:
     from remediator.jobtypes import airflow_task, tasklog
     jt = jobtypes.get("airflow_task")
     name = tasklog.unit_name(run)
-    want = str(exception or "")[:200]
+    want = tasklog.scrub(str(exception or "")[:200])[:40]
     end = time.monotonic() + config.POLICY_LOG_WAIT_S
     while True:
         records = tasklog.read(name)
         marks = [i for i, r in enumerate(records)
                  if tasklog.task_failed(r) and r.get("event") == tasklog.FAILED_EVENT]
+        late = time.monotonic() >= end
         if marks:
             segment = records[marks[-2] + 1:] if len(marks) > 1 else records
             task = airflow_task.task_signals(segment)
-            said = str(task.get("message") or "")
-            if len(marks) > runs or (want and said[:40] == tasklog.scrub(want)[:40]):
+            if len(marks) > runs:
                 break
-        if time.monotonic() >= end:
+            # A worker that has only its own lines never counts that many. Only after the
+            # wait, since a command's failure reads the same on every run
+            if late and want and str(task.get("message") or "")[:40] == want:
+                break
+        if late:
             return None
         time.sleep(0.2)
     ev = jt.collect(name)

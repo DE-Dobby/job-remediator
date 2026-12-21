@@ -3,6 +3,7 @@ alive past its retries until a deadline, and the downstream tasks an earlier fai
 upstream_failed are started again."""
 import datetime
 import json
+import threading
 import types
 
 import pytest
@@ -311,3 +312,42 @@ def test_a_late_run_on_a_worker_with_only_its_own_log_is_still_judged(db, team_l
     assert _fail(team_log, "db_refused").action == RetryAction.RESCHEDULE
     for runs in (1, 2):
         assert _fail(team_log, "db_refused", reschedules=runs).action == RetryAction.RESCHEDULE
+
+
+# ---------------------------------------------------------------- what a dbt run said
+
+BASH = ("airflow.sdk.exceptions.AirflowException",
+        "Bash command failed. The command returned a non-zero exit code 1.")
+
+
+def _dbt(*verdicts):
+    """One log of a BashOperator running `remediator dbt`: each run fails with the same
+    exception, and only what it printed differs."""
+    return "".join(samples.log(dict(exception=BASH,
+                                    output=[f"remediator dbt verdict: {v}"])) for v in verdicts)
+
+
+@pytest.mark.parametrize("last, code", [("non_resource sql_error", "non_resource"),
+                                        ("validation_failed check_failed", "validation_failed"),
+                                        ("db_unavailable connection_refused", "db_unavailable")])
+def test_a_late_dbt_run_is_judged_by_its_own_verdict(team_log, last, code):
+    team_log(_dbt("db_unavailable connection_refused", last))
+    run = types.SimpleNamespace(workflow_id="etl", task_id="extract", job="extract",
+                                run_key=RUN_ID, map_index=-1, attempt=1)
+    assert recover.newest_failure(run, 1, BASH[1])[1]["error_code"] == code
+
+
+def test_a_late_run_waits_for_its_own_line_rather_than_read_the_one_before(team_log,
+                                                                           monkeypatch):
+    """Every run of a BashOperator fails with the same message."""
+    monkeypatch.setattr(config, "POLICY_LOG_WAIT_S", 2)
+    team_log(_dbt("db_unavailable connection_refused"))
+    late = threading.Timer(0.5, team_log, [_dbt("db_unavailable connection_refused",
+                                                "non_resource sql_error")])
+    late.start()
+    run = types.SimpleNamespace(workflow_id="etl", task_id="extract", job="extract",
+                                run_key=RUN_ID, map_index=-1, attempt=1)
+    try:
+        assert recover.newest_failure(run, 1, BASH[1])[1]["error_code"] == "non_resource"
+    finally:
+        late.join()
