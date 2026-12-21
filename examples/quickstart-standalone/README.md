@@ -62,13 +62,13 @@ What changes:
 - `oom_wrapper` and `oom_args` fail once on 512m and succeed on the second try with 768m:
   the override is applied on the Standalone cluster (see the `Executor` column of the app in
   the master's UI, or `docker compose logs judge`). `oom_plain`, the same job called without
-  either, is **held**: it fails as it would have, and the log says which setting was left
-  unchanged and how to allow it.
+  either, gets no new setting: it uses its own Airflow retries unchanged.
 - `http_rate_limited`, `http_unavailable`, `freshness_monitor`, `db_closed_port`,
   `s3_slowdown` and the other tasks declared safe in [`job_outputs.yaml`](job_outputs.yaml) are
-  re-run after the task's `retry_delay`; the rest are escalated.
+  re-run after the task's `retry_delay`.
 - `stuck_job` and `slow_job` are not in `job_outputs.yaml` on purpose: a job whose output is
-  not declared is held, never re-run.
+  not declared gets no re-run of the remediator's own; its Airflow retries follow unless there
+  is evidence against running it again.
 - `demo_retries_zero.managed_503` has no retries and is re-run by the side judge (the DAG's
   tasks named `managed_*` opted in); `unmanaged_503` is told about and not re-run.
 
@@ -82,7 +82,8 @@ remote command's exit status and an SSH key refusal. Each task's docstring says 
 
 ## Settings this demo changes
 
-- every `retry_after` wait is 10 s in this ledger (`init.sh`);
+- every `retry_after` wait is 10 s in this ledger (`init.sh`), which counts for the side judge
+  and a commit conflict;
 - `REMEDIATOR_TRIP_JOBS=100` and `REMEDIATOR_BUDGET_DAG_RERUNS_PER_HOUR=60`: a dozen jobs fail at
   once on purpose, which would otherwise trip the [circuit breaker](../../docs/safety-limits.md);
 - `REMEDIATOR_HANG_IDLE_S=45`; the default is 600.
