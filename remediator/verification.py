@@ -601,8 +601,10 @@ def prepare(run, contract, deploy_mode, reader, variables=None):
 
 def _not_pristine(target: str, seen: str) -> str:
     if seen in (UNAVAILABLE, "verification unavailable"):
-        return (f"the table {target} cannot be read: it must exist and the catalog settings "
-                "(PYICEBERG_CATALOG__*) must be set where the task runs")
+        return (f"the table {target} cannot be read within the time limit of the "
+                "verification (`seconds`): it must exist, the catalog settings "
+                "(PYICEBERG_CATALOG__*) must be set where the task runs, and a busy worker "
+                "may need a longer limit")
     return (f"the table {target} is not new and empty ({seen}): each input needs its own "
             "table (put {ds_nodash} or {run_id} in the name)")
 

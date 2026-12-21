@@ -38,6 +38,7 @@ def job(db, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SPARK_COLLECTOR", "airflow_log")
     monkeypatch.setattr(config, "SCHEDULER", "airflow:test")
     monkeypatch.setenv("REMEDIATOR_FINAL_RECEIPTS", str(tmp_path))
+    monkeypatch.setenv("REMEDIATOR_ACTIVE_VERIFY_S", "15")
     ledger.sync_outputs(
         db["conn"],
         [
@@ -56,7 +57,10 @@ def job(db, tmp_path, monkeypatch):
         "target": target,
         "table_uuid": str(table.metadata.table_uuid),
         "expected": v.digest(ROWS),
-        "seconds": 5,
+        # A cold reader process alone takes about 4 s on an idle machine (it imports
+        # PyIceberg and PyArrow), so the window a test gives it must be far longer. The
+        # reads that wait out the whole window are cut short by the cap below.
+        "seconds": 60,
         "exclusive_final_append": True,
     }
     driver = tmp_path / "driver.py"
@@ -212,6 +216,7 @@ def test_delayed_append(job, monkeypatch, same_request, delay, budget):
 
     submit, spec, table = job
     spec["seconds"] = budget
+    monkeypatch.delenv("REMEDIATOR_ACTIVE_VERIFY_S")        # the window itself is tested
     original = v.Reader.read
 
     def delayed(self, proof, wait=False, **kwargs):
@@ -372,7 +377,6 @@ def test_post_deadline_comparison_does_not_recover(job, db):
     import pyarrow as pa
 
     submit, spec, table = job
-    spec["seconds"] = 3
     run, res = submit([], 1)
     assert not res.ok and not core.judge(run).retry
     proof = db["q"]("SELECT verification FROM attempt")[0][0]
