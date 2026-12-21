@@ -13,6 +13,7 @@ requires an independent record of what was sent.
 |---|---|
 | Check one immutable delivery before writing | [Python Batch API](batch.md) and [separate storage](batch.md#separate-storage) |
 | Stage independent records in bounded chunks before publication | [Partitioned recovery](partitioned.md) |
+| Retry once with more memory after an out-of-memory failure | [Memory retry](oom-retry.md) |
 | Check a source snapshot or detect loss before intake | [Producer records](source-completeness.md) and [independent sender evidence](intake-witness.md) |
 | Resume collection or inspect a published partition | [Incremental collection](incremental.md) and [partition verification](integrity.md) |
 | Compare a successful load against expected data | [Data audit](data_audit.md) and [failure tracing](failure_trace.md) |

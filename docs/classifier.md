@@ -65,7 +65,7 @@ mixed both sides and could approve a retry nobody had seen work. Now it holds.
 The hold message names the largest size verified in that setting and how many
 chunks of at most that size the batch would need. If memory grew in proportion
 to rows, it also names about how much memory would fit. That figure is
-untested and nothing applies it. A person can approve a separate
+untested and nothing applies it, unless [the memory retry](oom-retry.md) is turned on. A person can approve a separate
 [partitioned recovery](partitioned.md) with chunks of the verified size.
 
 Collect the count in shadow mode, retrain and repeat the

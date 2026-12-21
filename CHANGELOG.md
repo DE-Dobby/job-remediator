@@ -15,6 +15,9 @@ All notable changes are listed here. The format follows
   (joins, aggregations, windows, filters) are refused with a clear message.
 - The Airflow integration [finds the input row count itself](docs/airflow.md#input-row-counts)
   from a callback, task metadata or the task log. Without a count nothing changes.
+- With `REMEDIATOR_OOM_RETRY_MAX` set, a verified run that ran out of memory gets
+  [one bigger retry](docs/oom-retry.md) within that maximum, then a person.
+  Run `remediator db-init` (migration 31).
 - A batch size between or beyond the verified ranges is held instead of scored from
   a mixed rate, and the hold names the chunk size a partitioned recovery would use.
 
