@@ -81,6 +81,7 @@ keep a backup for rollback.
 | 32 `migrate-declared-verify` | output verification declared once per task |
 | 33 `migrate-airflow-decides` | a decision left to Airflow's retries and the rule's wait; a job marked safe in its DAG |
 | 34 `migrate-recovery` | tasks kept alive past their retries, and downstream restarts ([late-recovery.md](late-recovery.md)) |
+| 35 `migrate-summary` | what each daily summary covered ([daily-summary.md](daily-summary.md)) |
 
 File 25 is unused. Earlier branches used 19 for notifications and 20 for result size.
 Run `remediator db-init` even on those databases. It replays migrations by full

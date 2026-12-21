@@ -697,6 +697,8 @@ def main(argv: list[str] | None = None) -> int:
                                   "(YYYY-MM-DD, default today)")
     p.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
                    help="with --task: a value for a placeholder, e.g. conf.day=2026-01-01")
+    p = sub.add_parser("summary", help="send the daily summary now (docs/daily-summary.md); "
+                                       "task states are read over Airflow's API")
     p = sub.add_parser("report", help="the last N days from the ledger: errors by type, "
                                       "decisions, blocks and why, re-run success rate, jobs "
                                       "without declared outputs, overrides and pauses")
@@ -894,6 +896,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         given = dict(v.split("=", 1) for v in args.var if "=" in v)
         return doctor.run(task=args.task, date=args.date, variables=given)
+    if args.cmd == "summary":
+        from remediator import summary
+        got = summary.send(summary.api_states, out=print)
+        print(", ".join(f"{c}: {r}" for c, r in got.items()))
+        return 1 if any(r.startswith("failed") for r in got.values()) else 0
     if args.cmd == "report":
         try:
             conn = ledger.connect()

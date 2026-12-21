@@ -64,7 +64,8 @@ Give a task that should outlast an outage more `retries` and a longer `retry_del
 While a task is being kept alive nobody is told; one message goes out when late recovery
 gives up or cannot start. The exception is a failure whose rule retries at once (an
 unavailable catalog, for example), which may still send its usual message when the retries
-run out. A run stopped by your own `remediator pause` sends nothing more.
+run out. A run stopped by your own `remediator pause` sends nothing more; the
+[summary](daily-summary.md) lists it.
 
 ## Downstream tasks that were already stopped
 
@@ -92,4 +93,5 @@ DAG-level failure callback has already fired if the run ended before the task wa
 ## Seeing it
 
 The task log says at each step what it does and until when. The ledger's `recovery` table
-has one row per task try that was kept alive (`waiting`, `recovered`, `gave_up` and why).
+has one row per task try that was kept alive (`waiting`, `recovered`, `gave_up` and why),
+and the [morning summary](daily-summary.md) counts them.

@@ -5,6 +5,8 @@ a person looks, nothing says so. This page is about the message that does: what 
 the channels, what a message holds, and what the remediator promises about it. The code is
 `remediator/notify.py`; the calls are in `core.judge`.
 
+For one message a day instead, see the [daily summary](daily-summary.md).
+
 ## When a message is sent
 
 | Event (`kind`) | When | Once per |

@@ -5,6 +5,12 @@ All notable changes are listed here. The format follows
 
 ## Unreleased
 
+### Added: a daily summary
+
+One message a day over the notification channels: what failed, what recovered, what needs
+you. Add a one-line DAG file. Run `remediator db-init` (migration 35). See
+[daily summary](docs/daily-summary.md).
+
 ### Added: late recovery
 
 `REMEDIATOR_RECOVER_FOR=3h` keeps a task marked safe to re-run alive past its retries while
