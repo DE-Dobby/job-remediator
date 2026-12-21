@@ -26,9 +26,23 @@ task needs the [cluster policy](airflow.md#cluster-policy-no-dag-changes) in `ac
 the ledger (`remediator db-init`), `REMEDIATOR_DB_DSN`, `REMEDIATOR_POLICY=act` and the
 tag `remediator` or `remediator:rerun-safe` on the DAG. `remediator doctor` checks it.
 
+## dbt versions
+
+Resume works with **dbt Core 1.x** (tested: 1.12.8 with dbt-postgres 1.11.0). With any
+other dbt, **v2 included** (the `dbt` package on PyPI, `dbt-oss`), `remediator dbt` runs
+the command exactly as written on every attempt, prints no verdict, and says so:
+
+```
+remediator dbt: resume needs dbt Core 1.x, and `dbt --version` says 'dbt 2.0.20' (dbt v2 is not supported yet); running the command as written
+```
+
+A new `pip install dbt` gets v2. To resume, install dbt Core in its own virtualenv
+(`pip install "dbt-core<2" dbt-postgres`) and point `REMEDIATOR_DBT_BIN` at it. The
+version check runs `dbt --version` once per attempt, about a second with 1.x.
+
 ## What a retry runs
 
-`build`, `run`, `test`, `seed` and `snapshot` are resumed. Every other command is
+With dbt Core 1.x, `build`, `run`, `test`, `seed` and `snapshot` are resumed. Every other command is
 passed to dbt unchanged. The first attempt runs the command as written. A later attempt
 runs `dbt retry` on the previous attempt's `run_results.json`, so the selection is dbt's.
 The task succeeds only when every node of the first selection has succeeded in one of
@@ -48,7 +62,7 @@ The whole command runs instead, and the task log says why, when:
 | another run of this project ... has written to the same target | an overlapping run with other `--vars` or environment rebuilt nodes this one would have skipped |
 | a hook (on-run-start/on-run-end) failed | dbt does not run it on retry as part of a node |
 | `--fail-fast`, `--state`, `--defer`, `--no-write-json` | such a command is never resumed |
-| map index ... | the package is not installed in the Airflow that runs the task, or your `airflow_local_settings.py` defines `get_airflow_context_vars` without `map_index` |
+| map index ... | the package is not installed in the Airflow that runs the task |
 
 State belongs to one DAG run, task, map index and command. It is kept under
 `target/remediator/` in the project (`REMEDIATOR_DBT_STATE_DIR` moves it) for 7 days.

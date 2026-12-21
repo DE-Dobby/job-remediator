@@ -19,6 +19,10 @@ FAKE = '''#!{python}
 import json, os, pathlib, sys
 here = pathlib.Path({here!r})
 args = sys.argv[1:]
+if args == ["--version"]:
+    print((here / "version").read_text() if (here / "version").exists()
+          else "Core:\\n  - installed: 1.12.8")
+    sys.exit(0)
 with open(here / "calls", "a") as f:
     f.write(json.dumps(args) + "\\n")
 plan = json.loads((here / "plan.json").read_text())
@@ -252,11 +256,67 @@ def test_outside_airflow_and_other_commands_go_to_dbt_unchanged(task):
     assert "running the command as written" in task.capsys.readouterr().out
 
 
-def test_the_plugin_tells_a_command_its_map_index():
+@pytest.mark.parametrize("said", ["dbt 2.0.20", "dbt-oss 2.0.15", ""])
+def test_a_dbt_that_is_not_core_1_runs_as_written_on_every_attempt(task, said):
+    (task.here / "version").write_text(said)
+
+    for attempt in (1, 2):
+        _, line, out = task.run(attempt, FIRST)
+
+        assert line == ["build", "--profiles-dir", "."]
+        assert "resume needs dbt Core 1.x" in out and "verdict" not in out
+    assert not (task.project / "target" / "remediator").exists()
+
+
+def test_a_dbt_ended_by_a_signal_exits_as_it_would_in_a_shell(task, monkeypatch):
+    monkeypatch.setattr(dbt_resume.subprocess, "call", lambda line: -11)
+    monkeypatch.setattr(dbt_resume, "not_core_1", lambda binary: None)
+
+    assert dbt_resume.main(["compile"]) == 139
+
+
+@pytest.mark.parametrize("index, said", [(0, "0"), (1, "1"), (-1, "-1"), (None, "-1")])
+@pytest.mark.parametrize("others", [{}, {"team": "x"}])
+def test_the_plugin_adds_the_map_index_to_other_context_vars(index, said, others):
     pytest.importorskip("airflow")
     from types import SimpleNamespace
 
+    import pluggy
+    from airflow import policies
+
     from remediator.adapters import airflow_plugin
 
-    ti = SimpleNamespace(map_index=3)
-    assert airflow_plugin.get_airflow_context_vars({"task_instance": ti}) == {"map_index": "3"}
+    class Other:
+        @staticmethod
+        @policies.hookimpl
+        def get_airflow_context_vars(context):
+            return others
+
+    manager = pluggy.PluginManager(policies.local_settings_hookspec.project_name)
+    manager.add_hookspecs(policies)
+    manager.register(airflow_plugin)
+    manager.register(Other)                       # last, as airflow_local_settings is
+
+    got = manager.hook.get_airflow_context_vars(
+        context={"task_instance": SimpleNamespace(map_index=index)})
+
+    assert got == {"map_index": said, **others}
+
+
+@pytest.mark.parametrize("env, expected", [("0", 0), ("1", 1), ("-1", -1), (None, -1)])
+def test_the_spark_wrapper_names_the_instance_the_policy_names(env, expected):
+    from types import SimpleNamespace
+
+    from remediator import spark_submit
+
+    variables = {"AIRFLOW_CTX_DAG_ID": "d", "AIRFLOW_CTX_TASK_ID": "t",
+                 "AIRFLOW_CTX_DAG_RUN_ID": "r", "AIRFLOW_CTX_TRY_NUMBER": "2"}
+    if env is not None:
+        variables["AIRFLOW_CTX_MAP_INDEX"] = env
+    ti = SimpleNamespace(dag_id="d", task_id="t", try_number=2, map_index=expected)
+
+    wrapper = spark_submit.identity("job", env=variables)
+    policy = spark_submit.identity("job", {"ti": ti, "run_id": "r"}, env={})
+
+    assert wrapper.map_index == expected
+    assert wrapper == policy

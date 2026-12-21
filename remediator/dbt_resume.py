@@ -364,10 +364,32 @@ def _keep(save) -> None:
         say(f"could not save this attempt ({exc}); the next one runs the whole command")
 
 
+def _call(line: list[str]) -> int:
+    """Run dbt and return the exit code a shell would: 128+n when signal n ended it."""
+    code = subprocess.call(line)
+    return 128 - code if code < 0 else code
+
+
+def not_core_1(binary: str) -> str | None:
+    """Return None for dbt Core 1.x, else why not. Resume was tested with 1.x only; dbt
+    v2 (`dbt 2.0.20`, `dbt-oss 2.0.15`) does not print an `installed:` line."""
+    try:
+        done = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                              timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"`dbt --version` did not answer ({type(exc).__name__})"
+    text = done.stdout + done.stderr
+    if re.search(r"installed:\s*1\.\d", text):
+        return None
+    said = next((line.strip() for line in text.splitlines() if line.strip()), "nothing")
+    return (f"resume needs dbt Core 1.x, and `dbt --version` says '{said[:80]}' (dbt v2 is "
+            f"not supported yet)")
+
+
 def _plain(binary: str, args: list[str], why: str | None = None) -> int:
     if why:
         say(f"{why}; running the command as written")
-    return subprocess.call([binary, *args])
+    return _call([binary, *args])
 
 
 def run(args: list[str]) -> int:
@@ -387,6 +409,9 @@ def run(args: list[str]) -> int:
     for name, why in NOT_RESUMED.items():
         if name in args:
             return _plain(binary, args, why)
+    why = not_core_1(binary)
+    if why:
+        return _plain(binary, args, why)
     try:
         project = Project(args)
         state_dir = pathlib.Path(config.DBT_STATE_DIR or project.target_path
@@ -450,7 +475,7 @@ def run(args: list[str]) -> int:
         line = [*retry_args(args), "--state", str(folder / "from")]
     else:
         line = list(args)
-    code = subprocess.call([binary, *line, "--target-path", str(target)])
+    code = _call([binary, *line, "--target-path", str(target)])
 
     got = read_results(target)
     if command != "test":
