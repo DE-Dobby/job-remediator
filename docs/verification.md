@@ -154,7 +154,18 @@ Use `REMEDIATOR_SCHEDULER=airflow:local`, `REMEDIATOR_SPARK_COLLECTOR=airflow_lo
 `REMEDIATOR_WRITE_EVIDENCE=on`, and configure [Airflow API and log access](airflow.md)
 and the History Server. Keep the default hold on unjudged failures.
 
+The entry must read exactly like the one above apart from the names: in particular
+`rerun_safe: "no"`. With anything else the submission is held as `unverified`.
+
+A declaration belongs to a DAG task, and the file takes one entry per task. A task that
+gets a new table for each input therefore needs its declaration reloaded before every
+run, and its runs one at a time (`max_active_runs=1`).
+
 ## Airflow task and driver
+
+With the [cluster policy](airflow.md#cluster-policy-no-dag-changes) in `act` mode, leave
+out `retry_policy` and `before_retry` below: the policy attaches both, and the task only
+passes `verification=` to `spark_submit.submit`.
 
 The upstream producer can compute `expected` with
 `remediator.verification.digest(expected_records)`. Supply a list of flat dictionaries

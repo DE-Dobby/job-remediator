@@ -120,7 +120,7 @@ The wrapper also checks [declared append results](verification.md). Always check
 
 What it does, in order:
 
-1. Reads the settings the ledger holds for this job and attempt (the ones kept from a run
+1. Reads the settings the ledger holds for this task and attempt (the ones kept from a run
    that succeeded with them, and the ones the last failure was judged to need) and writes
    them into the arguments: `executor.memory` replaces `--executor-memory`, `conf.<key>`
    replaces that `--conf`, and so on. Everything else in the command line is left as it
@@ -301,13 +301,19 @@ here is
 [`infra/airflow/config/airflow_local_settings.py`](../infra/airflow/config/airflow_local_settings.py);
 `infra/airflow/env.sh` puts its directory on `PYTHONPATH`, so the local stack already
 loads it. On another deployment copy it to `$AIRFLOW_HOME/config/` and make the
-`remediator` package importable. Then set the mode where Airflow runs (the DAG
+`remediator` package importable. The file is not part of the wheel: take it from a
+checkout. Then set the mode where Airflow runs (the DAG
 processor and every worker) and restart it:
 
 ```sh
 export REMEDIATOR_POLICY=observe      # off (default) | observe | act
 make airflow-up
 ```
+
+In `act` mode the workers also need the Airflow API:
+`REMEDIATOR_AIRFLOW_API_URL` and `REMEDIATOR_AIRFLOW_API_TOKEN` (or `_USER` and
+`_PASSWORD`). A retry is checked against the scheduler's record before it runs, and is
+held when that record cannot be read. `remediator doctor` checks the access.
 
 Loading the file changes nothing: with `REMEDIATOR_POLICY` unset or `off` (or any word
 that is not a mode) no task is touched.
@@ -338,7 +344,7 @@ Airflow decides the task's next state:
 | Mode | What happens after a failure |
 |---|---|
 | `observe` | the failure and the decision the rules would have made are stored (`decision.mode = 'observe'`, as [`observe`](#recording-only) stores them); Airflow's own retry settings decide |
-| `act` | the decision is followed: `escalate` fails the task without its remaining retries, `retry_after` replaces the task's `retry_delay` for that retry, `retry` re-runs it. A failure no rule knows (`unknown`) is stored and the task keeps its own retries |
+| `act` | the decision is followed: `escalate` fails the task without its remaining retries, `retry_after` replaces the task's `retry_delay` for that retry, `retry` re-runs it. A failure no rule knows (`unknown`) is stored and the task keeps its own retries, unless a safety check holds the run (an output that could not be [verified](verification.md), or a used [memory retry](oom-retry.md)): then the task fails |
 
 A task that cannot be judged keeps Airflow's own retry behaviour in `observe` mode, and in
 `act` mode too when there is nothing to judge: no run

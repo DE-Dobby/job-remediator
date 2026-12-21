@@ -93,8 +93,9 @@ use one of:
   It prints the option flags of the override in force for that job (nothing if there is
   none), placed after yours so that they win. Spark takes the last of two equal options.
 
-Either way the job name (`--job`) is the key of the override and of
-[`job_outputs.yaml`](rerun-safety.md). Without the wrapper a successful attempt is not
+Either way the override and the [`job_outputs.yaml`](rerun-safety.md) entry belong to the
+DAG task: two `--job` names in one task share a kept setting, and the file takes one entry
+per task, whose `job` is that name. Without the wrapper a successful attempt is not
 reported, so a plain task's override is not marked *verified* after it works.
 
 Two limits worth knowing: Spark logs at `WARN` unless you change `log4j2`, so the

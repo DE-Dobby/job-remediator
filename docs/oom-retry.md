@@ -30,6 +30,11 @@ memory grows with rows; verification, not the estimate, decides whether the run 
 A model veto that came only from the unverified size is lifted; a veto the model would also
 give without it stands.
 
+Scaling needs more than the maximum: a count for this attempt, `REMEDIATOR_MODEL` set to
+`shadow` or higher where the judgment runs, and a model trained on earlier verified
+outcomes with `remediator model train` ([classifier.md](classifier.md#measuring-the-input)).
+Without them the retry uses the rule's next step.
+
 ## After the retry
 
 The retried attempt is verified as any other verified run. A verified result finishes the

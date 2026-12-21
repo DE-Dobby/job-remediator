@@ -116,6 +116,12 @@ The rest is here.
   value that fits no node at the moment is submitted and waits Pending until other
   pods finish.
 
+- A verified size range pools only failures with exactly the same signals. Real
+  out-of-memory runs of one job differ (a skew or heap-message signal is there or not),
+  which splits them into groups: in one local trial 44 labelled runs gave no range, and
+  a range needs each group on its own to meet the minimum. A failure whose signals
+  match no range gets the rule's next step.
+
 ## Re-runs and overrides
 
 - Every re-run of any kind spends one of the attempts (`REMEDIATOR_MAX_TRIES`, default 3,

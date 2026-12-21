@@ -42,7 +42,8 @@ The counts model can pool comparable memory increases across known failure
 modes. It records the input count and both candidate sizes in MiB. It matches
 the environment, job type, error, setting, sizes, attempt number and signals.
 Only the rule's first choice on a batch safe to retry outside an incident
-qualifies. Other candidates follow the existing scoring path.
+qualifies: declared `rerun_safe: "yes"`, or a failed attempt whose
+[output verification](verification.md) showed that nothing was written. Other candidates follow the existing scoring path.
 
 For each group the earlier 70% of decisions supply two ranges. Only outcomes
 known before the later block count toward them. Each range needs at least

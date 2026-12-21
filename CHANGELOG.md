@@ -21,6 +21,12 @@ All notable changes are listed here. The format follows
 - A batch size between or beyond the verified ranges is held instead of scored from
   a mixed rate, and the hold names the chunk size a partitioned recovery would use.
 
+- Fixed: under the cluster policy, a run held by output verification or by a used
+  memory retry now fails instead of spending the task's remaining retries when no rule
+  knows the failure.
+- Fixed: runs with output verification (declared `rerun_safe: "no"`) now count toward
+  verified size ranges, so the memory retry can scale with input rows. Retrain after
+  upgrading; earlier judgments carry no mark and do not count.
 - [Verify repairs](docs/classifier.md#record-a-repair) against the next retry
   of the failed run. The local classifier uses verified outcomes and matched
   human actions. Upgrade the ledger and retrain older models in shadow.
