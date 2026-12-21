@@ -30,6 +30,10 @@ messages, calls to other systems). It covers the DAG by itself, so `remediator` 
 needed next to it. Mark a task only when that is true; a task that appends, sends or
 charges is not.
 
+A marked task is also retried after a connection lost during a write or an unknown commit
+state, which stops any other task, and it
+[waits longer between attempts](airflow.md#a-marked-task-waits-longer) during an outage.
+
 **When the tag and the file differ, the more careful one wins.** A task listed in
 `job_outputs.yaml` is judged by the file alone, so `rerun_safe: "no"` there stays `no`
 whatever the tag says. The tag counts only for a task the file does not list. Removing the

@@ -28,8 +28,9 @@ flowchart LR
    | `escalate` | no re-run; the failure is marked for a human |
 
 4. **Re-run** through Airflow's `retry_policy`. The next attempt applies every setting
-   changed so far, not only the last one. A `retry_after` delay is passed to Airflow as
-   that retry's own delay.
+   changed so far, not only the last one. Under the Airflow adapter a `retry_after` delay is used only for
+   a task marked safe to re-run, when it is longer than the task's own delay
+   ([a marked task waits longer](airflow.md#a-marked-task-waits-longer)).
 5. **Stop** (the decision becomes `escalate`) when any [stop condition](#stop-conditions)
    holds.
 6. **Keep what worked.** When a run succeeds, the settings it changed are marked verified

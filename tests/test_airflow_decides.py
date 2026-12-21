@@ -185,3 +185,85 @@ def test_doctor_without_an_api_url_fails_only_where_it_is_needed(monkeypatch):
     monkeypatch.setattr(config, "MANAGED_RETRY", ("etl.load",))
     [c], _ = doctor.airflow_checks()
     assert c.level == "FAIL" and "REMEDIATOR_MANAGED_RETRY" in c.detail
+
+
+def _declare(monkeypatch, ledger_, safe, external="none"):
+    """The job's declaration: rerun_safe `safe` on one output."""
+    monkeypatch.setattr(ledger_, "rerun_safety",
+                        lambda *a: {"declared": True, "rerun_safe": safe})
+    monkeypatch.setattr(ledger_, "job_outputs", lambda *a: [{
+        "kind": "iceberg_table", "identifier": "a.b", "rerun_safe": safe,
+        "external_writes": external, "commit_check": None, "write_evidence": "on"}])
+
+
+@pytest.mark.parametrize("sample", ["db_lost", "iceberg_commit_unknown"])
+@pytest.mark.parametrize("safe, external, action", [
+    ("yes", "none", RetryAction.DEFAULT),
+    ("yes", "idempotent", RetryAction.DEFAULT),
+    ("yes", "unknown", RetryAction.DEFAULT),        # not said: the yes stands
+    ("yes", "unsafe", RetryAction.FAIL),            # the file is more careful
+    ("no", "none", RetryAction.FAIL),
+    ("unknown", "none", RetryAction.FAIL)])
+def test_only_a_task_marked_safe_survives_an_ambiguous_write(
+        recorded, team_log, told, undeclared, monkeypatch, sample, safe, external, action):
+    name = next(n for n, s in samples.SAMPLES.items()
+                if n == sample or (sample == "iceberg_commit_unknown"
+                                   and s["expect"][0] == "commit_state_unknown"))
+    _declare(monkeypatch, recorded, safe, external)
+    assert _judge(team_log, name).action == action
+
+
+@pytest.mark.parametrize("safe, delay", [("yes", 120), ("unknown", None)])
+def test_only_a_task_marked_safe_waits_the_rules_longer_delay(
+        recorded, team_log, told, undeclared, monkeypatch, safe, delay):
+    _declare(monkeypatch, recorded, safe)
+    out = _judge(team_log, "db_refused")
+    want = datetime.timedelta(seconds=delay) if delay else None
+    assert out.retry_delay == want
+    assert out.action == (RetryAction.RETRY if delay else RetryAction.DEFAULT)
+
+
+@pytest.mark.parametrize("max_tries, action", [(5, RetryAction.RETRY), (2, RetryAction.DEFAULT)])
+def test_a_marked_task_past_the_rules_cap_still_waits_but_gains_no_attempt(
+        recorded, team_log, told, undeclared, monkeypatch, max_tries, action):
+    _declare(monkeypatch, recorded, "yes")
+    team_log(samples.log(samples.SAMPLES["db_refused"]), attempt=3)
+    out = _evaluate_with("act", max_tries=max_tries, attempt=3)
+    assert out.action == action
+    assert out.retry_delay == (datetime.timedelta(seconds=120)
+                               if action == RetryAction.RETRY else None)
+
+
+def _context(delay, backoff=0, most=None, try_number=1):
+    when = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    task = types.SimpleNamespace(retry_delay=datetime.timedelta(seconds=delay),
+                                 retry_exponential_backoff=backoff, max_retry_delay=most)
+    return {"logical_date": when, "ti": types.SimpleNamespace(
+        dag_id="etl", task_id="extract", try_number=try_number, task=task)}
+
+
+@pytest.mark.parametrize("delay, backoff, most", [
+    (20, 0, None), (20, 2.0, None), (7, 3.0, None), (600, 2.0, datetime.timedelta(seconds=900))])
+@pytest.mark.parametrize("try_number", [1, 2, 5])
+def test_the_tasks_own_delay_is_computed_as_airflow_computes_it(delay, backoff, most, try_number):
+    from airflow.models.taskinstance import TaskInstance
+
+    from remediator.adapters import airflow as adapter
+    ctx = _context(delay, backoff, most, try_number)
+    ti = types.SimpleNamespace(retry_delay_override=None, task=ctx["ti"].task, dag_id="etl",
+                               task_id="extract", logical_date=ctx["logical_date"], log=None)
+    end = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+    airflows = TaskInstance._compute_retry_deadline(ti, failed_try_number=try_number,
+                                                    failed_end_date=end) - end
+    assert adapter.own_delay(ctx) == airflows
+
+
+@pytest.mark.parametrize("ctx, want", [
+    (_context(20), 120),                              # short: the rule's wait
+    (_context(3600), None),                           # long: the task's own, untouched
+    (_context(100, backoff=2.0, try_number=3), None),  # backoff is already past the rule
+    (_context(5, backoff=2.0), 120)])
+def test_a_marked_task_waits_the_longer_delay(ctx, want):
+    from remediator.adapters import airflow as adapter
+    d = core.Decision(True, "as-is", action="retry_after", delay_s=120, wait_s=120)
+    assert adapter.retry_delay(d, ctx) == (datetime.timedelta(seconds=want) if want else None)

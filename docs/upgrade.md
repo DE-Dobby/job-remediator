@@ -79,7 +79,7 @@ keep a backup for rollback.
 | 30 `migrate-feedback` | match reviewed actions to candidates and date outcome feedback |
 | 31 `migrate-oom-retry` | the one memory retry after an out-of-memory failure |
 | 32 `migrate-declared-verify` | output verification declared once per task |
-| 33 `migrate-airflow-decides` | a decision left to Airflow's retries; a job marked safe in its DAG |
+| 33 `migrate-airflow-decides` | a decision left to Airflow's retries and the rule's wait; a job marked safe in its DAG |
 
 File 25 is unused. Earlier branches used 19 for notifications and 20 for result size.
 Run `remediator db-init` even on those databases. It replays migrations by full

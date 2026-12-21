@@ -131,6 +131,9 @@ class Decision:
         airflow_decides: True when the remediator makes no run of its own and has no
             positive reason to stop one: the scheduler's own retry settings apply.
             Never True with REMEDIATOR_STRICT=on.
+        wait_s: for a task marked safe to re-run, the delay of the retry_after rule for
+            this failure, whether or not the remediator makes the retry itself: the
+            scheduler waits the longer of this and the task's own delay. None otherwise.
     """
 
     retry: bool
@@ -145,6 +148,7 @@ class Decision:
     alert: bool = True
     advice: str | None = None
     airflow_decides: bool = False
+    wait_s: int | None = None
 
     def __post_init__(self):
         if self.retry and self.action == rules.ESCALATE:       # built without an action
@@ -211,7 +215,8 @@ def _from_row(row: dict, failure_id: int) -> Decision:
                     applied, action, row.get("delay_s") if action == rules.RETRY_AFTER else None,
                     row["decision_id"], row.get("incident_id"),
                     alert=not row.get("incident_id"), advice=text,
-                    airflow_decides=bool(row.get("airflow_decides")) and not config.STRICT)
+                    airflow_decides=bool(row.get("airflow_decides")) and not config.STRICT,
+                    wait_s=row.get("wait_s"))
 
 
 # ---------------------------------------------------------------- stop conditions
@@ -278,26 +283,37 @@ WRITE_STARTED = frozenset((
     "still_running"))
 
 
-def risk_evidence(cls: dict, written: dict, safety: str, seen: str | None) -> bool:
+def marked_safe_to_rerun(safety: str, outputs: list[dict] | None) -> bool:
+    """True when the owner says running the job again is harmless: every output says
+    `rerun_safe: yes` (the DAG tag, or the file) and the file does not say that the job's
+    external writes are unsafe."""
+    return safety == "yes" and not any(o.get("external_writes") == "unsafe"
+                                       for o in outputs or [])
+
+
+def risk_evidence(cls: dict, written: dict, safety: str, seen: str | None,
+                  marked: bool = False) -> bool:
     """True when this failure gives a positive reason to stop the scheduler's own retries:
     the retry is pointless (a deterministic failure) or the evidence says it may write
-    twice. Not knowing is not a reason.
+    twice. Not knowing is not a reason. A job marked safe to re-run cannot be harmed by
+    writing twice, so only a pointless retry stops it.
 
     Args:
         cls: the classification.
         written: the job type's reading of what the attempt wrote (_written).
         safety: the job's re-run safety: 'yes', 'no' or 'unknown'.
         seen: the evidence code the rerun gate stored, if it was asked.
+        marked: marked_safe_to_rerun().
     """
     code = cls.get("error_code")
     if code in DETERMINISTIC or (code, cls.get("failure_mode")) in DETERMINISTIC_MODES:
         return True
-    if written["verdict"] == "none":
+    if marked or written["verdict"] == "none":
         return False
     if code in AMBIGUOUS_WRITE:
         return True
-    if safety == "yes":
-        return False
+    if safety == "yes":                  # but the file says an external write is unsafe
+        safety = "no"
     if written["verdict"] == "some" or written["code"] in WRITE_STARTED or seen == "committed":
         return True
     # Declared unsafe to write twice, and it is not known that nothing was written. A
@@ -1252,11 +1268,12 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         # May the scheduler's own retries go ahead although the remediator does not act?
         # A safety hold, an operator's pause, a judge the owner switched on and positive
         # evidence say no. Budgets and the automatic trip limit the remediator's own runs.
+        marked = marked_safe_to_rerun(safety, snapshot)
         airflow_decides = bool(
             stop and not config.STRICT and not hold and not gate.stop
             and not (proof and snapshot != outputs)
             and not (governed and governed.kind == "paused")
-            and not risk_evidence(cls, _written(jt, ev, cls), safety, write_seen))
+            and not risk_evidence(cls, _written(jt, ev, cls), safety, write_seen, marked))
         # A person's pause also covers a failure whose re-run the rules wanted and
         # something else refused first
         if airflow_decides and not record_only and sug.get("action") != rules.ESCALATE:
@@ -1324,7 +1341,10 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "rerun_evidence": write_seen, "output_snapshot": snapshot,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
             "env": config.ENV, "usage": (ev["state"], *jt.usage(ev)), "advice": advised,
-            "airflow_decides": airflow_decides})
+            "airflow_decides": airflow_decides,
+            # An outage outlasts a short retry_delay: a marked task waits the rule's time
+            "wait_s": sug.get("delay_s") if marked and sug.get("action") == rules.RETRY_AFTER
+            else None})
         if not made:                       # another call decided this failure first
             return _from_row(row, fid)
         text = advised["text"] if advised else None
@@ -1339,7 +1359,9 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         group["incident_id"] if group else None,
                         alert=(not (group and group["incident_id"] and not group["alert"])
                                and getattr(jt, "own_alert", lambda c: True)(cls)),
-                        advice=text, airflow_decides=airflow_decides)
+                        advice=text, airflow_decides=airflow_decides,
+                        wait_s=sug.get("delay_s") if marked
+                        and sug.get("action") == rules.RETRY_AFTER else None)
     finally:
         conn.close()
 

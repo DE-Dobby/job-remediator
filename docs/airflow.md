@@ -366,13 +366,29 @@ for a task marked safe to run again, and otherwise leaves the task's `retries` a
 | The failure | What happens |
 |---|---|
 | running again cannot help: bad credentials or permission, wrong data or schema, missing module, HTTP 4xx, failed validation, a maintenance guard, an executor that can never start | the task fails now |
-| a write may have happened and the other side may have kept it: commit state unknown, connection lost while writing | the task fails now, even for a task marked safe |
+| a write may have happened and the other side may have kept it: commit state unknown, connection lost while writing | the task fails now, unless it is marked safe: then it retries |
 | the evidence shows a write had started, or the task is declared unsafe (`no`) and nothing shows it wrote nothing | the task fails now, unless it is declared safe |
 | an output could not be [verified](verification.md), or the one [memory retry](oom-retry.md) was used | the task fails now |
 | you paused it (`remediator pause`) and the rules wanted a re-run | the task fails now |
-| a re-run the rules want, for a task marked safe | retried, with the changed setting if the rule makes one; `retry_delay` as the task sets it, except a commit conflict, which waits the rule's spread delay where that is longer |
+| a re-run the rules want, for a task marked safe | retried, with the changed setting if the rule makes one, after [the longer wait](#a-marked-task-waits-longer) |
 | anything else: not declared, unknown error, an attempt cap or budget reached, a setting that cannot be applied | the task's own retries, unchanged |
 | it cannot be judged: ledger down, log missing, no run id, any error in the policy | the task's own retries, and one line in the task log with what to check. A missing log costs up to `REMEDIATOR_POLICY_LOG_WAIT_S` (5 s) per failed attempt |
+
+Marked safe means `rerun_safe: "yes"` on every output, from the DAG tag or the file. A
+file that also says `external_writes: unsafe` does not count. `rerun_safe: "no"` and
+[output verification](verification.md) still stop the task.
+
+#### A marked task waits longer
+
+An outage often lasts longer than a short `retry_delay` repeated a few times. For a task
+marked safe, each retry therefore waits the **longer** of the task's own delay (with
+`retry_exponential_backoff` and `max_retry_delay` as Airflow computes them) and the delay
+of the rule for that failure, for example 120 s for a database that refuses connections
+and 300 s for another service that does. This is meant to make such a task **slower than
+under plain Airflow**: it spends its attempts over a longer time. It never changes how many
+attempts there are. A failure with no waiting rule, and every task that is not marked,
+keeps exactly its own delay. When the ledger is down or the failure cannot be judged, so
+does a marked one. Check that a `dagrun_timeout` leaves room for the waits.
 
 While Airflow still has retries, a failure left to it sends no notification; the alert comes
 when the task has none left. (A budget or mass-failure message is still sent.)

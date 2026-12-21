@@ -34,7 +34,8 @@ You can run all of it, small, with Docker:
 | anything else | `unknown`, escalate |
 
 Every error type is in [failure types](failure-types.md#a-common-small-team-setup); the
-waits are in the ledger and you can change them like any rule.
+waits are in the ledger and you can change them like any rule. In Airflow they apply to
+[tasks marked safe to re-run](airflow.md#a-marked-task-waits-longer).
 
 The remediator adds an attempt or changes a setting only for a task marked safe to run twice
 ([re-run safety](rerun-safety.md)): a monitor reads and writes nothing, but only you know

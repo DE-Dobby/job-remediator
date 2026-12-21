@@ -22,16 +22,18 @@ What behaves differently for an existing `act` setup:
 - A rule's attempt cap, a budget and the mass-failure trip stop only what the remediator
   would add. They no longer end a task's remaining Airflow retries. A manual pause still
   does, for a failure the rules would re-run.
-- A retry waits the task's own `retry_delay`, not the rule's delay. A commit conflict waits
-  the longer of the two.
+- A retry of a task that is not marked safe waits the task's own `retry_delay`, not the
+  rule's delay. A task marked safe waits the longer of the two (backoff included), so it
+  can take longer than under plain Airflow.
 - A plain Spark task whose setting cannot be applied uses its remaining retries unchanged.
 - While Airflow still has retries, a failure left to it sends no notification. The last
   attempt does.
 - `remediator spark-submit` submits the job as given when the ledger does not answer,
   unless the job's outputs are verified or appended to according to `job_outputs.yaml`.
-- Connection loss and unknown commit state stop the task **also when it is declared safe**,
-  if a write may have started. Failures that cannot succeed on a re-run (permission,
-  credentials, wrong data, missing module, HTTP 4xx, failed validation) still stop it.
+- Connection loss and unknown commit state stop a task that is not marked safe, if a write
+  may have started. A marked task is retried. Failures that cannot succeed on a re-run
+  (permission, credentials, wrong data, missing module, HTTP 4xx, failed validation) still
+  stop every task.
 - `remediator doctor` now fails when `REMEDIATOR_POLICY` is `off`, no DAG is covered, the
   installed Airflow has no retry policy, a manual pause is active or queued failures are
   not being judged. A missing API URL fails it only where something needs the API.

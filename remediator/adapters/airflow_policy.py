@@ -204,7 +204,7 @@ class RemediateTask(RetryPolicy):
             log.info("incident %s was already reported; this failure adds no new alert",
                      d.incident_id)
         if d.airflow_decides:
-            return left_to_airflow(d.reason)
+            return left_to_airflow(d.reason, d, context, retries_left)
         if not d.retry:
             return RetryDecision.fail(reason=d.reason)
         if d.action == rules.ADJUST and job and not applies:
@@ -215,7 +215,7 @@ class RemediateTask(RetryPolicy):
                    "`$(remediator spark-args)` to its command (docs/small-team-setup.md)")
             if retries_left and not config.STRICT:
                 take_back(d)
-                return left_to_airflow(f"{d.reason}, but {why}")
+                return left_to_airflow(f"{d.reason}, but {why}", d, context, True)
             tell_held(run, d, why)
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
         if max_tries is not None and try_number > max_tries:
@@ -225,10 +225,10 @@ class RemediateTask(RetryPolicy):
         except Exception as exc:
             if not config.STRICT:
                 return left_to_airflow(f"{d.reason}, but the re-run could not be checked "
-                                       f"({type(exc).__name__})")
+                                       f"({type(exc).__name__})", d, context, retries_left)
             return RetryDecision.fail(reason=f"Retry check failed ({type(exc).__name__})")
         if refused:
-            return not_claimed(d, refused)
+            return not_claimed(d, refused, context)
         return RetryDecision.retry(delay=retry_delay(d, context), reason=d.reason)
 
     def _no_retries_left(self, run: core.RunIdentity, d: core.Decision, exception):

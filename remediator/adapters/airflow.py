@@ -38,10 +38,13 @@ cannot be judged is. Trade-offs: docs/airflow.md, Judging outside the task.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import logging
+import math
 import time
 
 from airflow.sdk import RetryDecision, RetryPolicy
+from airflow.sdk.definitions._internal.abstractoperator import MAX_RETRY_DELAY
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
 from remediator import config, core, dispatch, input_size, rerun_guard, sidejudge
@@ -149,7 +152,8 @@ def worker_facts(context) -> dict | None:
         return None
 
 
-def left_to_airflow(why: str):
+def left_to_airflow(why: str, d: core.Decision | None = None, context=None,
+                    retries_left: bool = False):
     """The answer when the remediator takes no action and has no reason to stop one: the
     task's own retry settings, said once in the task log with what would change it."""
     fix = (" To let the remediator act on it: if running this task again is harmless, tag "
@@ -159,6 +163,13 @@ def left_to_airflow(why: str):
            " `remediator doctor` checks the setup.")
     log.warning("remediator: taking no action; the task's own retry settings apply. What it "
                 "found: %s.%s", why, fix)
+    delay = retry_delay(d, context) if d and retries_left else None
+    if delay:
+        # Only with a retry left: this changes when it starts, never how many there are
+        log.warning("remediator: the task is marked safe to re-run, so its retry waits %ss "
+                    "(the rule's wait, longer than the task's own delay)",
+                    int(delay.total_seconds()))
+        return RetryDecision.retry(delay=delay, reason=why)
     return RetryDecision.default()
 
 
@@ -178,30 +189,58 @@ def take_back(d: core.Decision) -> None:
                     type(exc).__name__)
 
 
-def not_claimed(d: core.Decision, why: str):
+def not_claimed(d: core.Decision, why: str, context=None):
     """The answer when the re-run could not be claimed: stop when the reason is evidence
     against running again, else leave it to the task's own retry settings."""
     if config.STRICT or d.decision_id is None or dispatch.risky(why):
         return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
     take_back(d)
-    return left_to_airflow(f"{d.reason}, but {why}")
+    # claim_retry is only reached with a retry left
+    return left_to_airflow(f"{d.reason}, but {why}", d, context, True)
+
+
+def own_delay(context) -> datetime.timedelta | None:
+    """The delay Airflow itself would wait before this task's next attempt: retry_delay,
+    or with retry_exponential_backoff the value of TaskInstance._compute_retry_deadline
+    (3.3, 3.4; the test compares the two). None when the context does not say."""
+    context = context or {}
+    ti = context.get("ti")
+    task = context.get("task") or getattr(ti, "task", None)
+    delay = getattr(task, "retry_delay", None)
+    if not isinstance(delay, datetime.timedelta):
+        return None
+    multiplier = getattr(task, "retry_exponential_backoff", 0) or 1.0
+    if multiplier == 1.0 or multiplier <= 0:
+        return delay
+    limit = MAX_RETRY_DELAY
+    try:
+        low = max(1, math.ceil(delay.total_seconds() * multiplier ** (ti.try_number - 1)))
+    except OverflowError:
+        low = limit
+    logical = getattr(context.get("dag_run"), "logical_date", context.get("logical_date"))
+    seed = f"{ti.dag_id}#{ti.task_id}#{logical}#{ti.try_number}"
+    spread = int(hashlib.sha1(seed.encode(), usedforsecurity=False).hexdigest(), 16)
+    out = datetime.timedelta(seconds=min(low + spread % low, limit))
+    most = getattr(task, "max_retry_delay", None)
+    return min(most, out) if most else out
 
 
 def retry_delay(d: core.Decision, context) -> datetime.timedelta | None:
-    """The delay of a retry. The task's own, unless REMEDIATOR_STRICT is on; a commit
-    conflict waits its rule's spread delay where that is longer, since writers retrying
-    together collide again."""
-    if not d.delay_s:
-        return None
-    rule = datetime.timedelta(seconds=d.delay_s)
+    """The delay to give a retry, or None for the task's own.
+
+    A task marked safe to re-run (Decision.wait_s) waits the longer of its own delay and
+    the rule's; every other task keeps exactly its own. REMEDIATOR_STRICT=on: the rule's."""
     if config.STRICT:
-        return rule
-    if d.error_code != "commit_conflict":
+        return datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
+    if not d.wait_s:
         return None
-    context = context or {}
-    task = context.get("task") or getattr(context.get("ti"), "task", None)
-    own = getattr(task, "retry_delay", None)
-    return max(rule, own) if isinstance(own, datetime.timedelta) else rule
+    rule = datetime.timedelta(seconds=d.wait_s)
+    try:
+        own = own_delay(context)
+    except Exception as exc:                   # noqa: BLE001
+        log.warning("could not work out the task's own retry delay (%s)", type(exc).__name__)
+        return rule
+    return None if own is not None and own >= rule else rule
 
 
 def claim_retry(run: core.RunIdentity, d: core.Decision, context=None) -> str | None:
@@ -292,8 +331,8 @@ class Remediate(RetryPolicy):
                 log.info("failure queued for the side judge (queue_id=%s)", queue_id)
                 return RetryDecision.fail(reason=f"queued for the side judge (queue_id="
                                                  f"{queue_id}); it decides whether to re-run")
-            d = core.judge(run, log=log.info, signal=signal,
-                           retries_left=max_tries is not None and try_number <= max_tries,
+            retries_left = max_tries is not None and try_number <= max_tries
+            d = core.judge(run, log=log.info, signal=signal, retries_left=retries_left,
                            **input_size.options(run, context, self.input_rows))
         except Exception as exc:
             # Not judged. The attempt's job must still not be running when any retry
@@ -328,7 +367,7 @@ class Remediate(RetryPolicy):
         if still_running and (d.retry or d.airflow_decides):
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {still_running}")
         if d.airflow_decides:
-            return left_to_airflow(d.reason)
+            return left_to_airflow(d.reason, d, context, retries_left)
         if not d.retry:
             return RetryDecision.fail(reason=d.reason)
         try:
@@ -337,10 +376,10 @@ class Remediate(RetryPolicy):
             log.exception("could not claim the re-run of try %s", run.attempt)
             why = f"the re-run could not be claimed in the ledger ({type(exc).__name__})"
             if not config.STRICT:
-                return left_to_airflow(f"{d.reason}, but {why}")
+                return left_to_airflow(f"{d.reason}, but {why}", d, context, retries_left)
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
         if refused:
-            return not_claimed(d, refused)
+            return not_claimed(d, refused, context)
         return RetryDecision.retry(delay=retry_delay(d, context), reason=d.reason)
 
     @staticmethod
