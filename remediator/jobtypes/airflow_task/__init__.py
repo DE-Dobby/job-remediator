@@ -182,6 +182,8 @@ HTTP_STATUS = tuple(re.compile(rx, re.I) for rx in (
     r"(?:Client|Server) error '([45]\d\d) ",
     r"\bresponse status[=: ]+([45]\d\d)\b"))
 UPSTREAM_NAMES = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
+# The last line of a failed `remediator dbt` (dbt_resume.py): error code, failure mode
+DBT_VERDICT = "remediator dbt verdict:"
 NON_ZERO_EXIT = re.compile(r"non-zero exit (?:status|code)[ =:]*(-?\d+)|exit status[ =:]+(-?\d+)", re.I)
 
 
@@ -502,6 +504,15 @@ def timeout(task: dict) -> tuple[str, str, str]:
             f"the task was still printing {last:.0f}s before its deadline: slow, not stuck")
 
 
+def _dbt_verdict(task: dict) -> tuple[str, str | None] | None:
+    """Return the (error_code, failure_mode) `remediator dbt` printed, or None."""
+    for line in reversed(task.get("output_tail") or []) if _wrapped(task) else ():
+        if line.startswith(DBT_VERDICT):
+            code, mode = (line[len(DBT_VERDICT):].split() + ["-", "-"])[:2]
+            return code, None if mode == "-" else mode
+    return None
+
+
 def classify(ev: dict) -> dict:
     """Classify a task log's evidence. The first matching branch wins.
 
@@ -526,6 +537,10 @@ def classify(ev: dict) -> dict:
                 else "timed_out" if "timed out" in err.lower() else "execution_api")
         return out("scheduler_api_unreachable", mode,
                    "the task runner could not reach the scheduler's API: the task body never ran")
+    # `remediator dbt` judged every failed node itself and said so on its last line
+    told = _dbt_verdict(task)
+    if told:
+        return out(told[0], told[1], "`remediator dbt` judged the failed nodes")
     hit = _match(texts, task)
     if hit:
         code, mode, line = hit

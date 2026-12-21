@@ -20,6 +20,7 @@ adapter calling core. Installed with pip the command is `remediator`; in a check
                                                            # record only; alias: replay
     remediator jev-eval build|replay [--file FILE]         # the Jev evaluation set
     remediator spark-args [--job J] [--master M]           # the settings, to put on a command line
+    remediator dbt build|run|test|seed|snapshot …           # a retry runs what failed
     remediator spark-submit [--job J] [--history-url U] -- <spark-submit args>
                                                            # spark-submit, settings applied
     remediator model train [--cut TS] [--env production|reproduction]
@@ -647,11 +648,18 @@ def main(argv: list[str] | None = None) -> int:
         # spark-submit's own options must reach the wrapper untouched
         from remediator import spark_submit
         return spark_submit.main(argv[1:])
+    if argv[:1] == ["dbt"]:
+        # dbt's own options must reach the wrapper untouched
+        from remediator import dbt_resume
+        return dbt_resume.main(argv[1:])
     ap.add_argument("--job-type", default="spark",
                     help="spark (default) or airflow_task: a task that is not a Spark job")
     sub = ap.add_subparsers(dest="cmd", required=True)
     from remediator import integrity_cli
     integrity_cli.configure(sub)
+    sub.add_parser("dbt", add_help=False,
+                   help="run dbt from an Airflow task so that a retry runs only the failed "
+                        "and skipped nodes: remediator dbt build …")
     sub.add_parser("spark-args", add_help=False,
                    help="print the spark-submit options the remediator has for this job and "
                         "attempt: remediator spark-args [--job J] [--master M]")

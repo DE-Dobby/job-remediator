@@ -60,6 +60,10 @@ for a package installed with pip it is the working directory.
                               re-run is no longer tried: the failure is escalated
     REMEDIATOR_HANG_IDLE_S    a job that ran past its deadline is hung, not slow, when no
                               task finished for this long
+    REMEDIATOR_DBT_STATE_DIR  where `remediator dbt` keeps each attempt's run_results.json;
+                              default: `remediator/` in the dbt project's target path
+    REMEDIATOR_DBT_RESUME     'off': a retried `remediator dbt` task runs the whole command
+    REMEDIATOR_DBT_BIN        the dbt executable `remediator dbt` starts (default: dbt)
     REMEDIATOR_STRICT         'on': hold for a person every failure that cannot be shown
                               safe to re-run, as versions up to 0.1 did. Default off:
                               without evidence against a re-run, the task's own retry
@@ -252,6 +256,10 @@ MAX_RECURRENCES = int(get("REMEDIATOR_MAX_RECURRENCES", "3"))
 # A job the scheduler gave up waiting for: this long without a finished task is a stage
 # that does not move; less is a job that is slow. A placeholder, not a measured value.
 HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
+# `remediator dbt` (dbt_resume.py, docs/dbt.md)
+DBT_STATE_DIR = get("REMEDIATOR_DBT_STATE_DIR", "") or None
+DBT_RESUME = (get("REMEDIATOR_DBT_RESUME", "on") or "on").strip().lower() not in ("off", "false", "0", "no")
+DBT_BIN = get("REMEDIATOR_DBT_BIN", "dbt") or "dbt"
 # Re-run safety on the rule path (docs/ontology.md, 2.3). A job nobody declared re-run
 # safe is held for a human by default; only the exact word 'allow' re-runs it (the old
 # default), so a typo is the safe side. Nothing is assumed write-free by its error type
