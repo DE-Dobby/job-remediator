@@ -304,3 +304,10 @@ def test_a_recovery_that_cannot_start_still_alerts(db, team_log, on, monkeypatch
     monkeypatch.setattr(notify, "notify", lambda ev, *a, **k: sent.append(ev.kind))
     out = _fail(team_log, "db_refused", timeout=datetime.timedelta(seconds=30))
     assert out.action != RetryAction.RESCHEDULE and sent == ["held"]
+
+
+@needs_reschedule
+def test_a_late_run_on_a_worker_with_only_its_own_log_is_still_judged(db, team_log, on):
+    assert _fail(team_log, "db_refused").action == RetryAction.RESCHEDULE
+    for runs in (1, 2):
+        assert _fail(team_log, "db_refused", reschedules=runs).action == RetryAction.RESCHEDULE

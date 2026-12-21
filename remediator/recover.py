@@ -54,8 +54,9 @@ def wait_s(base: float, runs: int, left: float) -> int:
 
 def newest_failure(run, runs: int, exception) -> tuple[dict, dict] | None:
     """(evidence, classification) of the newest failure in the attempt's log, or None when
-    it is not there. A rescheduled task writes every run into the same log, so only what
-    follows the previous failure is read."""
+    it is not there. A rescheduled task's runs share one log, so only what follows the
+    previous failure is read. A late run on another worker may find only its own lines
+    (no shared log directory), so the failure is also known by its message."""
     from remediator import jobtypes
     from remediator.jobtypes import airflow_task, tasklog
     jt = jobtypes.get("airflow_task")
@@ -66,11 +67,11 @@ def newest_failure(run, runs: int, exception) -> tuple[dict, dict] | None:
         records = tasklog.read(name)
         marks = [i for i, r in enumerate(records)
                  if tasklog.task_failed(r) and r.get("event") == tasklog.FAILED_EVENT]
-        if len(marks) > runs:
+        if marks:
             segment = records[marks[-2] + 1:] if len(marks) > 1 else records
             task = airflow_task.task_signals(segment)
             said = str(task.get("message") or "")
-            if not want or len(marks) > 1 or said[:40] == tasklog.scrub(want)[:40]:
+            if len(marks) > runs or (want and said[:40] == tasklog.scrub(want)[:40]):
                 break
         if time.monotonic() >= end:
             return None
