@@ -96,6 +96,13 @@ class RunIdentity:
         return bool(self.run_key) and self.run_key != "unknown"
 
 
+# How the reason of a safety hold starts: an output that could not be verified, or a run
+# whose one memory retry is used. Such a hold stands even when no rule knows the failure.
+HOLD_REASONS = ("output verification held:", "atomic batch unavailable", "output unverified:",
+                "the run already had its one memory retry",
+                "the one memory retry of this run")
+
+
 @dataclasses.dataclass(frozen=True)
 class Decision:
     """The outcome of judging one failed attempt.
@@ -135,6 +142,11 @@ class Decision:
     def __post_init__(self):
         if self.retry and self.action == rules.ESCALATE:       # built without an action
             object.__setattr__(self, "action", rules.ADJUST if self.applied else rules.RETRY)
+
+    @property
+    def held(self) -> bool:
+        """True when a safety check, not a rule, says no further run may be made."""
+        return not self.retry and self.reason.startswith(HOLD_REASONS)
 
 
 def _suggest(conn, jt, cls: dict, cfg: dict, overrides: list[dict] | None = None
@@ -1110,7 +1122,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         group=group, provenance=ledger.error_provenance(conn, cls["error_code"]),
                         rerun_safe=safety, max_tries=config.MAX_TRIES, asis_retries=asis,
                         ladder=candidates.ladder(by_key.get(c["candidate_key"]) or c),
-                        env=config.ENV, input_rows=input_rows)
+                        env=config.ENV, input_rows=input_rows,
+                        verified_retry=bool(proof) and not hold)
                     size_features[c["candidate_id"]] = f
                     return f
                 mpolicy = ledger.active_policy(conn, cls["error_code"], "model")

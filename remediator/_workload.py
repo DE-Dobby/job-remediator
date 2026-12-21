@@ -17,7 +17,10 @@ def _family(features):
     c, n = features["cat"], features["num"]
     size = n.get("input_rows")
     if (type(size) is not int or not 0 < size < 2**63 or c.get("kind") != "adjust"
-            or c.get("rule_answer") != "yes" or c.get("rerun_safe") != "yes"
+            or c.get("rule_answer") != "yes"
+            # declared safe to run twice, or this failure was verified to have written
+            # nothing (a verified job must be declared rerun_safe: "no")
+            or (c.get("rerun_safe") != "yes" and not n.get("verified_retry"))
             or c.get("job_kind") != "batch" or c.get("in_incident") != "no"
             or c.get("target_path") in (None, "none")):
         return None

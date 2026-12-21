@@ -81,7 +81,8 @@ def _counts(rec: dict | None) -> tuple[int, float]:
 def features(*, run, cls: dict, signal_keys: list[str], candidate: dict, precedent: dict | None,
              group: dict | None, provenance: str | None, rerun_safe: str | None,
              max_tries: int, asis_retries: int = 0, ladder: dict | None = None,
-             env: str | None = None, input_rows: int | None = None) -> dict:
+             env: str | None = None, input_rows: int | None = None,
+             verified_retry: bool = False) -> dict:
     """Build the features of one failure and one candidate, as of the judgment.
 
     Args:
@@ -97,6 +98,7 @@ def features(*, run, cls: dict, signal_keys: list[str], candidate: dict, precede
         asis_retries: earlier attempts of this run that were re-run unchanged.
         ladder: candidates.ladder() output, or None.
         input_rows: trusted count from the frozen input before the retry, if available.
+        verified_retry: output verification showed the failed attempt wrote nothing.
 
     Returns:
         {"version", "cat": {name: value}, "num": {name: number}, "signals": [keys]}.
@@ -116,6 +118,8 @@ def features(*, run, cls: dict, signal_keys: list[str], candidate: dict, precede
             and 0 < before < after < math.inf
             and all(_has_unit(candidate[k]) for k in ("from_value", "to_value"))):
         num.update(input_rows=input_rows, from_mib=before, to_mib=after)
+        if verified_retry:
+            num["verified_retry"] = 1
     for scope in SCOPES:
         num[f"{scope}.n"], num[f"{scope}.rate"] = _counts(p.get(scope))
     cat = {"error_code": cls["error_code"], "failure_mode": cls.get("failure_mode") or "none",

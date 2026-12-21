@@ -84,6 +84,16 @@ def test_above_the_maximum_holds_and_no_maximum_changes_nothing(verified, monkey
     assert not verified["ledger"].oom_retries
 
 
+def test_the_judgment_marks_a_verified_failure_in_the_features(verified, monkeypatch):
+    seen = []
+    real = model.features
+    monkeypatch.setattr(config, "MODEL", "shadow")
+    monkeypatch.setattr(model, "features",
+                        lambda **kw: seen.append(kw["verified_retry"]) or real(**kw))
+    verified["play"]("orders", "r1", {1: "skew_agg", 2: None})
+    assert seen and all(seen)
+
+
 def test_without_verification_the_result_could_not_be_checked_so_no_retry(world, monkeypatch):
     monkeypatch.setattr(config, "OOM_RETRY_MAX", "64g")
     world["play"]("orders", "r1", {1: "skew_agg", 2: None})

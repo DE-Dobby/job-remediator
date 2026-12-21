@@ -33,7 +33,8 @@ log, whatever the operator is. Nothing else about the task is changed.
               (decision.mode 'observe'); Airflow's own retry settings decide
     act       the decision is followed: `escalate` fails the task without its remaining
               retries, `retry_after` replaces the task's retry_delay for that retry.
-              A failure no rule knows (`unknown`) keeps the task's own retry settings
+              A failure no rule knows (`unknown`) keeps the task's own retry settings,
+              unless a safety check holds it (output verification, a used memory retry)
 
 Whenever the failure cannot be judged (no run id, no failure in the task log within
 REMEDIATOR_POLICY_LOG_WAIT_S, the ledger does not answer, anything raised), the answer
@@ -189,7 +190,7 @@ class RemediateTask(RetryPolicy):
             return RetryDecision.default()
         d = core.judge(run, log=log.info, signal=signal_of(exception),
                        **input_size.options(run, context))
-        if d.error_code in (None, UNKNOWN):
+        if d.error_code in (None, UNKNOWN) and not d.held:
             log.info("remediator: no rule knows this failure (%s); the task's own retry "
                      "settings apply", d.reason)
             return RetryDecision.default()

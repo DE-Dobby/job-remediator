@@ -315,6 +315,22 @@ def test_act_leaves_a_failure_no_rule_knows_to_airflow(recorded, logdir):
     assert [d["action"] for d in recorded.decisions] == ["escalate"]
 
 
+@pytest.mark.parametrize("reason", [
+    "output verification held: output multiset mismatch",
+    "output unverified: check request fence or complete pre-write history",
+    "atomic batch unavailable, committed or conflicting",
+    "the run already had its one memory retry (executor.memory=1g) and it did not finish "
+    "verified: a person takes it",
+])
+def test_act_fails_an_unknown_failure_that_a_safety_check_holds(recorded, logdir, monkeypatch,
+                                                                reason):
+    logdir("unknown_health")
+    monkeypatch.setattr(core, "judge",
+                        lambda run, **kw: core.Decision(False, reason, "unknown"))
+    out = _evaluate("act")
+    assert (out.action, out.reason) == (RetryAction.FAIL, reason)
+
+
 def test_the_identity_is_the_airflow_task_of_this_deployment(recorded, logdir, monkeypatch):
     seen = []
     judge = core.judge

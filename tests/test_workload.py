@@ -6,26 +6,26 @@ from functools import partial
 
 import pytest
 
-from remediator import cli, config, core, model
+from remediator import _workload, cli, config, core, model
 
 
-def feature(n, mode="scan", before="2g", after="4g", safety="yes"):
+def feature(n, mode="scan", before="2g", after="4g", safety="yes", verified=False):
     return model.features(
         run=core.RunIdentity("order-job", "day", 1),
         cls={"error_code": "heap", "failure_mode": mode},
         signal_keys=["capacity"], candidate={"kind": "adjust", "target_path": "memory",
         "from_value": before, "to_value": after, "position": 1},
         precedent=None, group=None, provenance="by_name", rerun_safe=safety,
-        max_tries=2, env="production", input_rows=n,
+        max_tries=2, env="production", input_rows=n, verified_retry=verified,
     )
 
 
-def rows():
+def rows(**extra):
     history = []
     for day in range(20):
         for job, mode in enumerate(("scan", "export", "convert", "load")):
             ok = job < 2
-            f = feature((400 if ok else 1200) + day % 4 * 50, mode)
+            f = feature((400 if ok else 1200) + day % 4 * 50, mode, **extra)
             i = len(history)
             ts = datetime.datetime(2026, 1, 1) + datetime.timedelta(hours=i)
             history.append(dict(job_id=job, job_run_id=i, decision_id=i, decided_at=ts,
@@ -51,6 +51,16 @@ def test_size_generalizes_across_known_stages_but_not_to_other_workloads(tmp_pat
     assert model.explain(mdl)["workload"]
     model.save({**data, "format": model.FORMAT}, tmp_path)
     assert model.load(tmp_path) is None
+
+
+def test_a_verified_job_declared_unsafe_to_rerun_gets_a_size_plan():
+    """A verified job must be declared rerun_safe: "no"; verification is what makes the
+    failed attempt safe to retry, so its sizes count."""
+    base = model.fit_baseline(model.dataset(rows(safety="no", verified=True)))
+    plan = _workload.size_plan(base, feature(780, "scan", safety="no", verified=True))
+    assert (plan["verified_rows"], plan["scaled_mib"]) == (550, 5888)
+    assert "workload" not in model.fit_baseline(model.dataset(rows(safety="no")))
+    assert _workload.size_plan(base, feature(780, "scan", safety="no")) is None
 
 
 @pytest.mark.parametrize("field", ["env", "job_type", "target_path", "failure_mode"])
