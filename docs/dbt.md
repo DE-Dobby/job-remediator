@@ -71,6 +71,11 @@ directory is on a shared volume. Each attempt builds in its own `--target-path`;
 `run_results.json` and `manifest.json` are copied back to the usual one (after a resume
 `run_results.json` lists only the nodes of that attempt, as after `dbt retry`).
 
+[Late recovery](late-recovery.md) keeps a task alive under the same try number. Such a
+late run resumes from the run before it, with the same exceptions as above, and works with
+`retries: 0` too. If the run before it was on another worker host and the state directory
+is not shared, it resumes from the newest state found here, or runs the whole command.
+
 `REMEDIATOR_DBT_RESUME=off` makes every attempt run the whole command.
 
 ## Errors in the SQL or the data

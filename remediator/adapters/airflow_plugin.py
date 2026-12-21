@@ -29,7 +29,9 @@ def task_policy(task) -> None:
 def get_airflow_context_vars(context):
     """Add the map index to what a task's command sees (AIRFLOW_CTX_MAP_INDEX, -1 when not
     mapped): Airflow exports the DAG, run, task and try, and the mapped instances of a task
-    must not share `remediator spark-submit` ledger rows or `remediator dbt` state.
+    must not share `remediator spark-submit` ledger rows or `remediator dbt` state. And how
+    often the try was rescheduled (AIRFLOW_CTX_RESCHEDULE_COUNT): a late run keeps its try
+    number, and `remediator dbt` has to know it is not the first one.
 
     A wrapper, so that the variables of an airflow_local_settings.py or another plugin
     with this hook (Airflow keeps only one answer) are added to, not replaced."""
@@ -41,4 +43,5 @@ def get_airflow_context_vars(context):
         return
     index = getattr(ti, "map_index", None)
     outcome.force_result({"map_index": str(-1 if index is None else index),
+                          "reschedule_count": str(context.get("task_reschedule_count") or 0),
                           **(outcome.get_result() or {})})

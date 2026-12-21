@@ -4,7 +4,8 @@
 
 The first attempt runs the command as written. A later attempt of the same task runs
 `dbt retry` on what the previous attempt left in its run_results.json, which is dbt's own
-selection of the failed and skipped nodes. Whenever that state cannot be trusted the
+selection of the failed and skipped nodes. So does a late run (recover.py): a reschedule
+keeps the try number, so it resumes from what the run before it left under that number. Whenever that state cannot be trusted the
 whole command runs, and the task log says why.
 
 State is kept per DAG run, task, map index and command, one directory per attempt:
@@ -126,6 +127,8 @@ def instance() -> dict | None:
         return None
     out = dict(zip(("dag_id", "run_id", "task_id", "try_number", "map_index"), values))
     out["try_number"] = int(out["try_number"])
+    # Set by the plugin: how often this try was rescheduled (Airflow's own count)
+    out["late"] = int(env.get("AIRFLOW_CTX_RESCHEDULE_COUNT") or 0)
     return out
 
 
@@ -222,6 +225,14 @@ def previous_state(folder: pathlib.Path, expect: dict) -> tuple[dict | None, str
         return None, ("every error of the previous attempt was in the SQL or the data, so "
                       "rebuilding only those nodes would read the same input again")
     return state, ""
+
+
+def has_results(folder: pathlib.Path) -> bool:
+    """True if the attempt in `folder` got as far as knowing which nodes are left."""
+    try:
+        return json.loads((folder / "state.json").read_text(encoding="utf-8"))["nodes"] is not None
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def overwritten_by(state_dir: pathlib.Path, me: str, project: Project, inputs: str,
@@ -422,7 +433,8 @@ def run(args: list[str]) -> int:
     except (OSError, LookupError) as exc:
         return _plain(binary, args, f"nothing can be saved ({exc})")
 
-    attempt = who["try_number"]
+    attempt, late = who["try_number"], who["late"]
+    named = f"try {attempt}" + (f", late run {late}" if late else "")
     me = _sha(who["dag_id"], who["run_id"], who["task_id"], who["map_index"])[:24]
     what = _sha(*args)[:16]
     base = state_dir / "runs" / me / what
@@ -430,18 +442,25 @@ def run(args: list[str]) -> int:
     inputs = _sha(option(args, "--vars"), "-f" in args or "--full-refresh" in args, env)
     expect = {"project": version, "env": env}
 
+    # The latest run that says where things stand: for a late run the one before it under
+    # the same try number, unless it got no results and carried nothing
+    source = base / f"attempt-{attempt - 1}" if attempt > 1 else None
+    if late and (source is None or has_results(folder)):
+        source = folder
     previous = None
-    if attempt > 1 and config.DBT_RESUME:
-        previous, why = previous_state(base / f"attempt-{attempt - 1}", expect)
+    if source and config.DBT_RESUME:
+        previous, why = previous_state(source, expect)
         if previous:
             why = overwritten_by(state_dir, me, project, inputs, previous)
             previous = None if why else previous
         if not previous:
             say(f"running the whole command: {why}")
-    elif attempt > 1:
+    elif source:
         say("running the whole command: REMEDIATOR_DBT_RESUME=off")
 
     try:
+        # Read before this run's folder, which may be where it comes from, is emptied
+        carried = (source / "run_results.json").read_bytes() if previous else None
         target = folder / "target"
         shutil.rmtree(folder, ignore_errors=True)
         target.mkdir(parents=True)
@@ -449,18 +468,18 @@ def run(args: list[str]) -> int:
         if previous:
             # Carried over until this attempt has results: if dbt ends without writing any
             # (the database refused it at start), the next attempt resumes from the same place
-            carried = base / f"attempt-{attempt - 1}" / "run_results.json"
-            shutil.copy(carried, folder / "run_results.json")
+            (folder / "run_results.json").write_bytes(carried)
             state.update(nodes=previous["nodes"], results_sha256=previous["results_sha256"],
                          started=previous["started"])
             (folder / "from").mkdir()
-            shutil.copy(carried, folder / "from" / "run_results.json")
+            (folder / "from" / "run_results.json").write_bytes(carried)
         _write_json(folder / "state.json", state)
         for name in ("partial_parse.msgpack",):
             if (project.target_path / name).is_file():
                 shutil.copy(project.target_path / name, target / name)
 
-        record = state_dir / "writes" / f"{me}-{what}-{attempt}.json"
+        record = state_dir / "writes" / (f"{me}-{what}-{attempt}"
+                                         + (f"-{late}" if late else "") + ".json")
         written = {"instance": me, "name": project.name, "target": project.target,
                    "inputs": inputs, "finished": None, "nodes": None}
         if command != "test":
@@ -470,7 +489,7 @@ def run(args: list[str]) -> int:
 
     if previous:
         todo = sum(n["status"] in BAD for n in previous["nodes"].values())
-        say(f"try {attempt}: resuming with `dbt retry`, {todo} of {len(previous['nodes'])} "
+        say(f"{named}: resuming with `dbt retry`, {todo} of {len(previous['nodes'])} "
             f"node(s) failed or were skipped")
         line = [*retry_args(args), "--state", str(folder / "from")]
     else:

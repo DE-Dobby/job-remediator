@@ -64,11 +64,13 @@ class Task:
         for name in [k for k in os.environ if k.startswith("DBT_")] + ["SOURCE"]:
             monkeypatch.delenv(name, raising=False)
 
-    def run(self, attempt, plan, *args, run_id="r1", map_index=-1, command=("build",)):
+    def run(self, attempt, plan, *args, run_id="r1", map_index=-1, command=("build",),
+            late=0):
         """Run one attempt; return (exit code, the dbt command line, the output)."""
         for name, value in (("DAG_ID", "d"), ("TASK_ID", "t"), ("DAG_RUN_ID", run_id),
                             ("TRY_NUMBER", attempt), ("MAP_INDEX", map_index)):
             self.monkeypatch.setenv(f"AIRFLOW_CTX_{name}", str(value))
+        self.monkeypatch.setenv("AIRFLOW_CTX_RESCHEDULE_COUNT", str(late))
         (self.here / "plan.json").write_text(json.dumps(plan))
         code = dbt_resume.main([*command, "--profiles-dir", ".", *args])
         line = json.loads((self.here / "calls").read_text().splitlines()[-1])
@@ -300,7 +302,7 @@ def test_the_plugin_adds_the_map_index_to_other_context_vars(index, said, others
     got = manager.hook.get_airflow_context_vars(
         context={"task_instance": SimpleNamespace(map_index=index)})
 
-    assert got == {"map_index": said, **others}
+    assert got == {"map_index": said, "reschedule_count": "0", **others}
 
 
 @pytest.mark.parametrize("env, expected", [("0", 0), ("1", 1), ("-1", -1), (None, -1)])
@@ -320,3 +322,84 @@ def test_the_spark_wrapper_names_the_instance_the_policy_names(env, expected):
 
     assert wrapper.map_index == expected
     assert wrapper == policy
+
+
+# ---------------------------------------------------------------- late runs (recover.py)
+
+THREE = [["model.p.a", "success", "OK"], ["model.p.b", "error", REFUSED],
+         ["model.p.c", "error", REFUSED]]
+B_ONLY = [["model.p.b", "success", "OK"], ["model.p.c", "error", REFUSED]]
+C_ONLY = [["model.p.c", "success", "OK"]]
+
+
+def _resumed_from(task, attempt):
+    saved = json.loads((task.folder(attempt) / "from" / "run_results.json").read_text())
+    return sorted(r["unique_id"] for r in saved["results"] if r["status"] != "success")
+
+
+def test_a_late_run_resumes_from_the_run_just_before_it_with_no_retries(task):
+    """A reschedule keeps the try number."""
+    assert task.run(1, THREE)[0] == 1
+    code, line, _ = task.run(1, B_ONLY, late=1)
+    assert line[0] == "retry" and code == 1
+    code, line, _ = task.run(1, C_ONLY, late=2)
+    assert line[0] == "retry" and code == 0
+    assert _resumed_from(task, 1) == ["model.p.c"]
+
+
+def test_a_late_run_does_not_lose_progress_made_since_the_previous_try(task):
+    task.run(1, THREE)
+    task.run(2, THREE[1:])
+    task.run(3, B_ONLY, late=0)
+    code, line, _ = task.run(3, C_ONLY, late=1)
+    assert line[0] == "retry" and code == 0
+    assert _resumed_from(task, 3) == ["model.p.c"]
+
+
+def test_a_late_run_that_got_no_results_keeps_the_place(task):
+    """The warehouse is still down: dbt ends without writing run_results.json."""
+    task.run(1, THREE)
+    task.run(1, B_ONLY, late=1)
+    for late in (2, 3):
+        assert task.run(1, None, late=late)[0] == 1
+    code, line, _ = task.run(1, C_ONLY, late=4)
+    assert line[0] == "retry" and code == 0
+    assert _resumed_from(task, 1) == ["model.p.c"]
+
+
+def test_a_first_run_never_reads_what_is_left_under_its_own_number(task):
+    """A DAG run deleted and triggered again with the same id starts at try 1."""
+    task.run(1, THREE)
+    _, line, _ = task.run(1, THREE)
+    assert line[0] == "build"
+
+
+@pytest.mark.parametrize("failed", [["model.p.b", "error", SYNTAX],
+                                    ["test.p.t", "fail", "Got 3 results"]])
+def test_a_late_run_keeps_the_rules_for_running_everything_again(task, failed):
+    task.run(1, THREE)
+    task.run(1, [failed], late=1)
+    _, line, _ = task.run(1, THREE, late=2)
+    assert line[0] == "build"               # by a person's clear or another cause
+
+
+def test_another_runs_writes_are_remembered_across_late_runs(task):
+    task.run(1, THREE)
+    task.run(1, B_ONLY, late=1)
+    written = list(task.project.glob("target/remediator/writes/*.json"))
+    assert len(written) == 2
+
+
+def test_the_plugin_says_how_often_the_try_was_rescheduled():
+    from types import SimpleNamespace
+
+    from airflow import policies
+
+    pluggy = pytest.importorskip("pluggy")
+    from remediator.adapters import airflow_plugin
+    manager = pluggy.PluginManager(policies.local_settings_hookspec.project_name)
+    manager.add_hookspecs(policies)
+    manager.register(airflow_plugin)
+    got = manager.hook.get_airflow_context_vars(context={
+        "task_instance": SimpleNamespace(map_index=-1), "task_reschedule_count": 3})
+    assert got["reschedule_count"] == "3"
