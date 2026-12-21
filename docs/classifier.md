@@ -32,8 +32,9 @@ options. Current policy checks are in [judges.md](judges.md#the-promotion-check)
 
 Provide a count from a complete, immutable input snapshot **before** a retry.
 For example, pass `core.judge(run, input_rows=count)` or use
-`remediator judge orders run-42 1 --input-rows 86000`. Reuse trusted metadata
-when available. Counting a large table may cost an additional scan. Never
+`remediator judge orders run-42 1 --input-rows 86000`. The Airflow integration
+[finds the count itself](airflow.md#input-row-counts) when it is cheaply
+available. Reuse trusted metadata when available. Counting a large table may cost an additional scan. Never
 substitute rows already delivered, processed or written. Omit the count if
 row widths, memory costs or processing logic differ materially across jobs.
 
@@ -49,8 +50,23 @@ five observations, two input sizes and two jobs. All successes must have
 smaller inputs than all failures. At least five later examples must confirm
 each range. The later examples cannot widen the ranges. Within a confirmed
 range the model uses its smoothed success rate. Missing counts, unfamiliar
-modes, conflicting observations and sizes in the gap or outside both ranges
-fall back to the previous scoring method.
+modes and conflicting observations fall back to the previous scoring method.
+
+A size the ranges do not cover is never guessed:
+
+| Size | Score |
+|---|---|
+| between the largest verified success and the smallest verified failure | no evidence (0.5), or the ordinary score if that is lower |
+| above the smallest verified failure | the failure range's rate, or the ordinary score if that is lower |
+| below every verified success | the ordinary score |
+
+A size in the gap used to inherit the ordinary rate of its failure mode, which
+mixed both sides and could approve a retry nobody had seen work. Now it holds.
+The hold message names the largest size verified in that setting and how many
+chunks of at most that size the batch would need. If memory grew in proportion
+to rows, it also names about how much memory would fit. That figure is
+untested and nothing applies it. A person can approve a separate
+[partitioned recovery](partitioned.md) with chunks of the verified size.
 
 Collect the count in shadow mode, retrain and repeat the
 [policy check](judges.md#the-promotion-check). `model explain` lists learned
