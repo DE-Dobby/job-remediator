@@ -393,6 +393,7 @@ def test_another_runs_writes_are_remembered_across_late_runs(task):
 def test_the_plugin_says_how_often_the_try_was_rescheduled():
     from types import SimpleNamespace
 
+    pytest.importorskip("airflow")
     from airflow import policies
 
     pluggy = pytest.importorskip("pluggy")
