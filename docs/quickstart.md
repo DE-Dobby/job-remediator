@@ -92,8 +92,8 @@ docker compose exec airflow airflow dags list-runs quickstart_charge_customer
 docker compose exec airflow cat /opt/airflow/out/charges.log
 ```
 
-* `quickstart_flaky_report` **succeeds**: the rule for a refused connection waits (10 s in this
-  demo; the shipped rule waits 300 s) and re-runs.
+* `quickstart_flaky_report` **succeeds**: it is declared safe, so the rule re-runs it, after
+  the task's own `retry_delay`.
 * `quickstart_charge_customer` **fails and stays failed**, and the charges log has one line:
   the re-run was refused because its output is declared unsafe to write twice.
 
@@ -141,8 +141,7 @@ docker rmi remediator-quickstart:local        # and the image, if you want it go
   evidence (pods, the History Server, memory settings it can change): [airflow.md](airflow.md),
   [kubernetes.md](kubernetes.md).
 * The login is off and the passwords are the demo's. Do not point this at anything else.
-* The 10-second wait is a change to this demo's copy of one rule. See
-  [how-it-works.md](how-it-works.md) for what the rules are.
+* See [how-it-works.md](how-it-works.md) for what the rules are.
 
 ## Going on from here
 

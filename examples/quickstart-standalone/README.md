@@ -66,7 +66,7 @@ What changes:
   unchanged and how to allow it.
 - `http_rate_limited`, `http_unavailable`, `freshness_monitor`, `db_closed_port`,
   `s3_slowdown` and the other tasks declared safe in [`job_outputs.yaml`](job_outputs.yaml) are
-  re-run after the rule's wait (10 s here instead of minutes); the rest are escalated.
+  re-run after the task's `retry_delay`; the rest are escalated.
 - `stuck_job` and `slow_job` are not in `job_outputs.yaml` on purpose: a job whose output is
   not declared is held, never re-run.
 - `demo_retries_zero.managed_503` has no retries and is re-run by the side judge (the DAG's
