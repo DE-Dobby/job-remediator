@@ -271,6 +271,22 @@ def test_observe_records_the_decision_and_leaves_the_retry_to_airflow(recorded, 
     assert not recorded.overrides
 
 
+@pytest.mark.parametrize("mode", ["observe", "act"])
+def test_the_count_in_the_task_metadata_reaches_the_judgment_without_a_dag_change(
+        recorded, logdir, monkeypatch, mode):
+    logdir("connection_refused")
+    seen = []
+    real = core.judge
+    monkeypatch.setattr(core, "judge", lambda run, **kw: seen.append(kw.get("input_rows", "-"))
+                        or real(run, **kw))
+    ti = types.SimpleNamespace(try_number=1, dag_id="etl", task_id="extract", map_index=-1)
+    for params in ({"input_rows": 812}, {"input_rows": -5}, {}):
+        recorded.decisions.clear()
+        policy.RemediateTask(mode, "etl", "extract").evaluate(
+            RuntimeError("x"), 1, 2, {"run_id": RUN_ID, "params": params, "ti": ti})
+    assert seen == [812, "-", "-"]          # a bad or missing count is no count at all
+
+
 def test_act_follows_an_escalation(recorded, logdir):
     logdir("permission_denied")
     out = _evaluate("act")

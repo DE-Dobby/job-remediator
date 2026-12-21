@@ -48,7 +48,7 @@ import re
 
 from airflow.sdk import RetryDecision, RetryPolicy
 
-from remediator import config, core, rules, sidejudge, spark_conf, spark_submit
+from remediator import config, core, input_size, rules, sidejudge, spark_conf, spark_submit
 from remediator.policy_scope import (ACT, OBSERVE, TAG, covers, managed_retry,  # noqa: F401
                                      _matches)
 from remediator.adapters.airflow import (claim_retry, failure_logged, run_identity, signal_of,
@@ -182,11 +182,13 @@ class RemediateTask(RetryPolicy):
                                self.task_id)
         if self.mode != ACT:
             d = core.judge(run, log=log.info, jev_client=None, record_only=True,
-                           signal=signal_of(exception))
+                           signal=signal_of(exception),
+                           **input_size.options(run, context))
             log.info("remediator observed %s: the rules would %s (%s); the task's own "
                      "retry settings apply", d.error_code, d.action, d.reason)
             return RetryDecision.default()
-        d = core.judge(run, log=log.info, signal=signal_of(exception))
+        d = core.judge(run, log=log.info, signal=signal_of(exception),
+                       **input_size.options(run, context))
         if d.error_code in (None, UNKNOWN):
             log.info("remediator: no rule knows this failure (%s); the task's own retry "
                      "settings apply", d.reason)

@@ -40,7 +40,7 @@ import time
 from airflow.sdk import RetryDecision, RetryPolicy
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
-from remediator import config, core, rerun_guard, sidejudge
+from remediator import config, core, input_size, rerun_guard, sidejudge
 from remediator.errors import SourceUnavailable
 
 log = logging.getLogger(__name__)
@@ -177,7 +177,8 @@ class Remediate(RetryPolicy):
     """
 
     def __init__(self, job: str, job_type: str = "spark", workflow_id: str | None = None,
-                 task_id: str | None = None, mode: str | None = None) -> None:
+                 task_id: str | None = None, mode: str | None = None,
+                 input_rows=None) -> None:
         """
         Args:
             job: job name (a label).
@@ -195,6 +196,7 @@ class Remediate(RetryPolicy):
         self.workflow_id = workflow_id
         self.task_id = task_id
         self.mode = mode
+        self.input_rows = input_rows
 
     def evaluate(self, exception, try_number, max_tries, context=None):
         """Judge the failure and decide whether Airflow should retry."""
@@ -209,11 +211,13 @@ class Remediate(RetryPolicy):
                 if (self.mode or config.JUDGE_MODE) != "async" and not failure_logged(run):
                     raise SourceUnavailable("the failure is not in the task log yet")
             if (self.mode or config.JUDGE_MODE) == "async":
-                queue_id = sidejudge.enqueue(run, signal)
+                queue_id = sidejudge.enqueue(
+                    run, signal, **input_size.options(run, context, self.input_rows))
                 log.info("failure queued for the side judge (queue_id=%s)", queue_id)
                 return RetryDecision.fail(reason=f"queued for the side judge (queue_id="
                                                  f"{queue_id}); it decides whether to re-run")
-            d = core.judge(run, log=log.info, signal=signal)
+            d = core.judge(run, log=log.info, signal=signal,
+                           **input_size.options(run, context, self.input_rows))
         except Exception as exc:
             # Not judged. The attempt's job must still not be running when any retry
             # starts.

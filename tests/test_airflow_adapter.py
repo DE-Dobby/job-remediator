@@ -86,6 +86,22 @@ def test_policy_maps_the_decision(monkeypatch, decision, action, delay):
                                      workflow_id="spark_skew_agg", task_id="run")]
 
 
+@pytest.mark.parametrize("given, passed", [
+    (lambda run, context: 640, {"input_rows": 640}),
+    (lambda run, context: None, {}),
+    (lambda run, context: 1 / 0, {}),
+    (lambda run, context: -1, {})])
+def test_a_callback_supplies_the_input_count_and_a_bad_one_is_ignored(monkeypatch, given, passed):
+    seen = []
+    monkeypatch.setattr(core, "judge", lambda run, log, signal, **kw: seen.append(kw) or
+                        core.Decision(True, "retrying as-is", action="retry"))
+    monkeypatch.setattr(core, "stop_unit", lambda run, log: False)
+    policy = adapter.Remediate("skew_agg", workflow_id="spark_skew_agg", task_id="run",
+                               input_rows=given)
+    policy.evaluate(RuntimeError("x"), 1, 2, {"run_id": "r1"})
+    assert seen == [passed]
+
+
 # ---------------------------------------------------------------- a task that timed out
 
 RETRY = core.Decision(True, "retrying as-is", action="retry")

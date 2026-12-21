@@ -39,7 +39,7 @@ import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 
-from remediator import config, core, verification as checks
+from remediator import config, core, input_size, verification as checks
 from remediator.jobtypes import tasklog
 
 # spark-submit's own options that take a value, and the ones that do not
@@ -367,7 +367,8 @@ def _history(name: str, app_id: str | None, tail: str, url: str, emit, verified=
 
 def submit(job: str | None, args: list[str], context=None, *, spark_submit: str | None = None,
            history_url: str | None = None, echo: bool = True, env=None, run=None,
-           emit=_emit, verification=None, expected_rows=None, **given) -> Result:
+           emit=_emit, verification=None, expected_rows=None, input_rows=None,
+           **given) -> Result:
     """Run spark-submit with the remediator's settings applied for this job and attempt.
 
     Named submissions need a readable ledger for output declarations. Check Result.ok for
@@ -387,6 +388,9 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         emit: where log lines go (default: print, which an Airflow task logs).
         verification: optional final append contract (docs/verification.md).
         expected_rows: independent post-filter count for a declared Iceberg append.
+        input_rows: the row count of the complete input, measured before this run
+            (default: REMEDIATOR_INPUT_ROWS if set). It is written into the task log
+            for the judgment of a failure (remediator/input_size.py); nothing else uses it.
         **given: workflow_id, task_id, run_key, attempt, for a run not under Airflow.
 
     Returns:
@@ -421,6 +425,10 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         settings, (cmd_args, extra) = {}, (list(args), {})
     program = spark_submit or os.environ.get("SPARK_SUBMIT") or "spark-submit"
     cfg = redact(config_of(parse(cmd_args)))
+    count = input_size.valid(input_rows if input_rows is not None
+                             else (env or os.environ).get("REMEDIATOR_INPUT_ROWS"))
+    if count is not None:
+        emit(f"spark-submit {name}: {input_size.KEY}={count}")
     emit(f"spark-submit {name}: conf {json.dumps(cfg, sort_keys=True)}")
     with closing(checks.Reader()) as reader, ExitStack() as scratch:
         batch_path = observation_path = None
@@ -589,6 +597,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--history-url", help="Spark REST base URL to read after the run "
                                           "(default: REMEDIATOR_HISTORY_URL if set)")
     ap.add_argument("--no-echo", action="store_true", help="do not print the driver's output")
+    ap.add_argument("--input-rows", type=int, help="rows of the complete input, counted before "
+                    "the run (default: REMEDIATOR_INPUT_ROWS)")
     ap.add_argument("--workflow-id", help="dag_id, outside Airflow's own variables")
     ap.add_argument("--task-id")
     ap.add_argument("--run-id")
@@ -599,7 +609,7 @@ def main(argv: list[str]) -> int:
     if not rest:
         ap.error("give spark-submit's arguments after --")
     res = submit(a.job, rest, spark_submit=a.spark_submit, history_url=a.history_url,
-                 echo=not a.no_echo, workflow_id=a.workflow_id, task_id=a.task_id,
+                 echo=not a.no_echo, input_rows=a.input_rows, workflow_id=a.workflow_id, task_id=a.task_id,
                  run_key=a.run_id, attempt=a.try_number)
     return 1 if res.rc is None else res.rc
 

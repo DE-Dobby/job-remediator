@@ -40,7 +40,7 @@ import datetime
 import json
 import time
 
-from remediator import config, core, ledger, rerun_guard
+from remediator import config, core, input_size, ledger, rerun_guard
 
 PENDING, JUDGED, DONE = "pending", "judged", "done"
 _COLUMNS = ("queue_id", "scheduler", "workflow_id", "task_id", "job", "job_type", "run_key",
@@ -48,8 +48,10 @@ _COLUMNS = ("queue_id", "scheduler", "workflow_id", "task_id", "job", "job_type"
             "signal", "state", "tries", "decision_id", "action", "lineage")
 
 
-def enqueue(run: core.RunIdentity, signal: str | None = None) -> int:
+def enqueue(run: core.RunIdentity, signal: str | None = None, *,
+            input_rows: int | None = None) -> int:
     """Queue one failed attempt for the side judge. Queuing it again changes nothing.
+    `input_rows`, when known, is kept with the row and given to the judgment later.
 
     Returns:
         the queue_id.
@@ -77,7 +79,8 @@ def enqueue(run: core.RunIdentity, signal: str | None = None) -> int:
                  run.job_type, run.run_key, run.map_index, run.attempt, run.generation,
                  run.interval_start, run.interval_end, signal,
                  json.dumps({"upstream": list(run.upstream), "inlets": list(run.inlets),
-                             "outlets": list(run.outlets)})))
+                             "outlets": list(run.outlets),
+                             **({} if input_rows is None else {"input_rows": input_rows})})))
             queue_id = cur.fetchone()[0]
         conn.commit()
         return queue_id
@@ -201,7 +204,9 @@ def work(row: dict, apply: bool = True, log=print, rerun=rerun) -> dict:
     upd: dict = {}
     try:
         if row["state"] == PENDING:
-            d = core.judge(run, log=log, record_only=not apply, signal=row.get("signal"))
+            count = input_size.valid((row.get("lineage") or {}).get("input_rows"))
+            d = core.judge(run, log=log, record_only=not apply, signal=row.get("signal"),
+                           **({} if count is None else {"input_rows": count}))
             upd.update(decision_id=d.decision_id, action=d.action)
             # The failure and its evidence are stored. What is left of the attempt is
             # stopped before anything re-runs it, as the retry policy does.
