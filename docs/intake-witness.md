@@ -32,8 +32,8 @@ The caller provides three `source.Evidence` objects created with
 `source.capture(scope, rows, closed=True, complete=True)` and a
 `recollection.Shipment`. Authenticate each snapshot in the application.
 Generate the witness independently of the receipt ledger and downstream
-stores. If every trusted source loses the same row, the library cannot
-distinguish that snapshot from a legitimate smaller one.
+stores. Known limit: if every trusted source loses the same row, the library
+cannot tell that snapshot from a legitimate smaller one, and the check passes.
 
 * `report.witness_checks` compares the sender's close with the receipt.
   `report.audits` keeps the receipt-to-database, database-to-delivery and

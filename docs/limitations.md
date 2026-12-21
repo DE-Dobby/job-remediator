@@ -11,8 +11,11 @@ The rest is here.
 
 - [Batch](batch.md) checks one immutable delivery per job and date. It can
   detect transit loss only after the sender has sealed the source. Detecting
-  earlier loss requires an [independent record](intake-witness.md). When both
-  records omit the same row, the comparison can pass.
+  earlier loss requires an [independent record](intake-witness.md). A row that is
+  missing from the source database and also missing from the records it is compared
+  with cannot be detected: both sides agree it never existed. This tool does not
+  try to solve that. If a row can disappear before the first record is made, only a
+  system that counted or logged it earlier can tell you.
 - Each side needs durable local state for recovery. Separate stores require
   an authenticated request channel and an available sender. The included
   HTTP example runs on loopback.

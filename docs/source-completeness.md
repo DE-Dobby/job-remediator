@@ -42,6 +42,10 @@ Supply unique nonblank text keys and exact string or integer values, preserving
 duplicates until comparison. Encode richer values consistently upstream.
 Evidence and comparison use memory proportional to the partition.
 
+**Known limit:** if the same row is missing from the source database and from the
+comparison records, nothing here can notice. Both sides agree, so the check passes.
+It finds rows lost between two records, not rows that were never recorded.
+
 `source.compare(scope, received, evidence, observed=True)` is a standalone
 diagnostic. Its Check is never an authorization token. Check `ok` for
 `matched` or confirmed `empty`. Inspect `scope.day`, `missing`, `extra`,

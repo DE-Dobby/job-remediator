@@ -11,6 +11,12 @@ All notable changes are listed here. The format follows
   scores when the effect of batch size holds up on later, verified examples.
 - [Bounded recovery](docs/partitioned.md) stages separately authorized
   transformations of independent records and checks every chunk before release.
+  `recover_stream` keeps one chunk in memory, and calculations that combine rows
+  (joins, aggregations, windows, filters) are refused with a clear message.
+- The Airflow integration [finds the input row count itself](docs/airflow.md#input-row-counts)
+  from a callback, task metadata or the task log. Without a count nothing changes.
+- A batch size between or beyond the verified ranges is held instead of scored from
+  a mixed rate, and the hold names the chunk size a partitioned recovery would use.
 
 - [Verify repairs](docs/classifier.md#record-a-repair) against the next retry
   of the failed run. The local classifier uses verified outcomes and matched
