@@ -953,7 +953,7 @@ def _memory_retry(jt, cls, sug, proof, stop, gate, scores, stored, versions, pol
 def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
           llm_client="env",
           signal: str | None = None, *, input_rows: int | None = None,
-          retries_left: bool = False) -> Decision:
+          retries_left: bool = False, may_wait: bool = False) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
     The rule's action is followed unless a stop condition turns it into 'escalate'. One
@@ -984,6 +984,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             it only when record sizes are comparable across runs of this workload.
         retries_left: True when the scheduler has a retry of its own left. A decision it
             is left to (Decision.airflow_decides) then tells nobody: it is not over.
+        may_wait: True when late recovery (recover.py) may keep this attempt alive: a
+            decision it would wait out tells nobody yet.
         signal: why the scheduler ended the attempt, when the job did not fail by
             itself: 'timeout' if its deadline passed. The job type then collects from
             the job as it is, possibly still running, and classifies a hang instead of
@@ -1350,7 +1352,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         text = advised["text"] if advised else None
         # Nothing is told while Airflow still has retries, except a budget or a trip,
         # which is one message per window and reports many jobs failing at once
-        if not record_only and (not (airflow_decides and retries_left)
+        waits = may_wait and marked and sug.get("action") == rules.RETRY_AFTER
+        if not record_only and (not (airflow_decides and (retries_left or waits))
                                 or (governed and governed.key)):
             _tell(conn, run, cls, row, fid, action, reason, refused, group, text, log,
                   getattr(jt, "own_alert", lambda c: True)(cls), governed)

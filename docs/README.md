@@ -40,6 +40,8 @@ requires an independent record of what was sent.
 - **Decide whether to retry.** Follow the [decision process](how-it-works.md),
   [write checks](rerun-safety.md), [attempt claims](rerun-guarantee.md)
   and [verified Spark loads](verification.md).
+- **Outlast an outage.** Keep a safe task waiting with
+  [late recovery](late-recovery.md).
 - **Operate the service.** Inspect [reports and health checks](report.md),
   set [budgets and pauses](safety-limits.md), configure [notifications](notify.md)
   and [review a retry](review.md).

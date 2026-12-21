@@ -54,7 +54,8 @@ import re
 
 from airflow.sdk import RetryDecision, RetryPolicy
 
-from remediator import config, core, input_size, rules, sidejudge, spark_conf, spark_submit
+from remediator import (config, core, input_size, recover, rules, sidejudge, spark_conf,
+                        spark_submit)
 from remediator.policy_scope import (ACT, OBSERVE, TAG, covers, managed_retry,  # noqa: F401
                                      _matches)
 from remediator.adapters.airflow import (claim_retry, failure_logged, left_to_airflow,
@@ -66,6 +67,7 @@ log = logging.getLogger(__name__)
 JOB_TYPE = "airflow_task"
 UNKNOWN = "unknown"
 POLL_S = 0.2
+_told_unsupported = False
 
 
 class BeforeRetry:
@@ -77,6 +79,7 @@ class BeforeRetry:
     def __call__(self, context):
         from remediator.adapters.airflow import before_retry
         before_retry(context, task_log=True)
+        recover.before_run(context)
         if self.previous:
             self.previous(context)
 
@@ -95,9 +98,23 @@ def task_policy(task) -> None:
             tags = getattr(dag, "tags", None) or ()
             task.retry_policy = RemediateTask(mode, task.dag_id, task.task_id,
                                               managed_retry(task.dag_id, task.task_id, tags))
+        if mode == ACT and recover.window_s():
+            _follow_success(task)
     except Exception:                          # noqa: BLE001
         log.warning("remediator cluster policy: task %s left as it is",
                     getattr(task, "task_id", "?"), exc_info=True)
+
+
+def _follow_success(task) -> None:
+    global _told_unsupported
+    if not recover.supported() and not _told_unsupported:
+        _told_unsupported = True
+        log.warning("REMEDIATOR_RECOVER_FOR: this Airflow cannot reschedule from a retry "
+                    "policy (3.4 and later can), so no task is kept alive past its retries")
+    before = getattr(task, "on_success_callback", None) or []
+    before = list(before) if isinstance(before, (list, tuple)) else [before]
+    if recover.succeeded not in before:
+        task.on_success_callback = [*before, recover.succeeded]
 
 
 def _use_airflow_log_dir() -> None:
@@ -194,8 +211,11 @@ class RemediateTask(RetryPolicy):
                      "retry settings apply", d.error_code, d.action, d.reason)
             return RetryDecision.default()
         retries_left = max_tries is not None and try_number <= max_tries
+        may_wait = bool(not retries_left and not job and recover.window_s()
+                        and recover.supported())
         d = core.judge(run, log=log.info, signal=signal_of(exception),
-                       retries_left=retries_left, **input_size.options(run, context))
+                       retries_left=retries_left, may_wait=may_wait,
+                       **input_size.options(run, context))
         if config.STRICT and d.error_code in (None, UNKNOWN) and not d.held:
             log.info("remediator: no rule knows this failure (%s); the task's own retry "
                      "settings apply", d.reason)
@@ -203,6 +223,20 @@ class RemediateTask(RetryPolicy):
         if d.incident_id and not d.alert:
             log.info("incident %s was already reported; this failure adds no new alert",
                      d.incident_id)
+        if not retries_left and not job:
+            # A transient failure of a task marked safe may be waited out past its retries
+            try:
+                late = recover.plan(run, d, context, exception)
+            except Exception as exc:           # noqa: BLE001
+                log.warning("remediator: late recovery could not be planned (%s)",
+                            type(exc).__name__)
+                late = None
+            if late:
+                return late
+            if may_wait and d.airflow_decides and d.wait_s:
+                # judge() kept quiet expecting a wait that is not happening
+                tell_held(run, d, "the task has no retries left and is not kept alive; "
+                                  "its log says why")
         if d.airflow_decides:
             return left_to_airflow(d.reason, d, context, retries_left)
         if not d.retry:

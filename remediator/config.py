@@ -46,6 +46,8 @@ for a package installed with pip it is the working directory.
     REMEDIATOR_STEPDOWN_AFTER_RUNS  runs in a row that must complete with a kept override
                               before it is re-tested ahead of that; 0: never
     REMEDIATOR_ENV_FILE       path of the .env file (default: <repo>/.env)
+    REMEDIATOR_RECOVER_FOR    how long to keep a marked task alive past its retries while
+                              the cause is transient, e.g. 3h; empty (the default): off
     REMEDIATOR_SCHEDULER      name of this scheduler deployment, e.g. airflow:prod-a
     REMEDIATOR_ENV            'reproduction' or 'production'; outcomes are counted apart
     REMEDIATOR_OBSERVE_WINDOW_S   how long after a decision "no result" becomes final
@@ -233,6 +235,9 @@ NODE_HEADROOM_MB = int(get("REMEDIATOR_NODE_HEADROOM_MB", "600"))
 OVERRIDE_TTL_DAYS = float(get("REMEDIATOR_OVERRIDE_TTL_DAYS", "30"))
 STEPDOWN_AFTER_RUNS = int(get("REMEDIATOR_STEPDOWN_AFTER_RUNS", "5"))
 # One scheduler deployment. Two deployments writing to one ledger must not share a name.
+# How long a task marked safe to re-run keeps being tried after its retries are used up, for
+# a transient failure: '90m', '3h'. Empty is off (docs/late-recovery.md)
+RECOVER_FOR = get("REMEDIATOR_RECOVER_FOR", "") or ""
 SCHEDULER = get("REMEDIATOR_SCHEDULER", "airflow:local")
 # The only setup this repo knows is the local stack running reproduction jobs.
 ENV = get("REMEDIATOR_ENV", "reproduction")

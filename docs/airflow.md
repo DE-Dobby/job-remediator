@@ -390,6 +390,9 @@ attempts there are. A failure with no waiting rule, and every task that is not m
 keeps exactly its own delay. When the ledger is down or the failure cannot be judged, so
 does a marked one. Check that a `dagrun_timeout` leaves room for the waits.
 
+An outage longer than all the retries can be waited out with
+[`REMEDIATOR_RECOVER_FOR`](late-recovery.md).
+
 While Airflow still has retries, a failure left to it sends no notification; the alert comes
 when the task has none left. (A budget or mass-failure message is still sent.)
 

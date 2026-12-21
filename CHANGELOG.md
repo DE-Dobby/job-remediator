@@ -5,6 +5,13 @@ All notable changes are listed here. The format follows
 
 ## Unreleased
 
+### Added: late recovery
+
+`REMEDIATOR_RECOVER_FOR=3h` keeps a task marked safe to re-run alive past its retries while
+the cause is transient (Airflow 3.4), and starts again the downstream tasks an earlier
+failure left `upstream_failed`. Off by default. Run `remediator db-init` (migration 34).
+See [late recovery](docs/late-recovery.md).
+
 ### Changed: turning the remediator on no longer makes a task worse off
 
 Run `remediator db-init` (migration 33). Set `REMEDIATOR_STRICT=on` where Airflow runs to
