@@ -100,6 +100,11 @@ for a package installed with pip it is the working directory.
                               event log directory, _SPARK_UI_TIMEOUT_S per request (2)
     REMEDIATOR_POLICY_LOG_WAIT_S   how long a failed task waits for its own failure to
                               appear in its task log before it is left unjudged
+    REMEDIATOR_INPUT_ROWS_HOOK  "package.module:function": called as fn(run, context) for the
+                              row count of a failed attempt's complete input (or None);
+                              read at judgment time, see remediator/input_size.py.
+                              REMEDIATOR_INPUT_ROWS: the same count for one
+                              `remediator spark-submit` run
     REMEDIATOR_JUDGE_MODE     'sync' (default): a failed task is judged inside its retry
                               policy; 'async': the task queues its failure and fails at
                               once, and `remediator judge-pending` judges and re-runs it

@@ -199,6 +199,37 @@ Spark, `REMEDIATOR_SPARK_COLLECTOR=airflow_api` says the same) with
 
 Checked by hand against a local Airflow 3.3.2 and 3.4.1; the tests use a fake server.
 
+## Input row counts
+
+A [verified size range](classifier.md#measuring-the-input) can change a score only if the
+judgment knows how many rows the retry will read. The Airflow integration looks for the
+count itself, from places that cost nothing to read, so a DAG needs no change. This
+applies to the cluster policy, `Remediate` and the side judge alike. Sources, first
+answer wins:
+
+| # | Source | How to supply it |
+|---|---|---|
+| 1 | a callback | `Remediate("job", input_rows=fn)`, or `REMEDIATOR_INPUT_ROWS_HOOK=package.module:function` for the cluster policy. `fn(run, context)` returns the count or `None` |
+| 2 | task metadata | `params["input_rows"]`, `dag_run.conf["input_rows"]`, or an XCom with the key `input_rows` pushed by the task |
+| 3 | the task log | a line `remediator: input_rows=<n>` (`input_size.report(n)`), or `remediator spark-submit --input-rows <n>` / `REMEDIATOR_INPUT_ROWS` / `spark_submit.submit(..., input_rows=n)` |
+
+```python
+# one line in a task that already counts its input, before the heavy work
+from remediator import input_size
+input_size.report(len(manifest))
+```
+
+The count must be of the complete input, measured before the retry, and only where record
+sizes are comparable across runs. Counts from a failed Spark attempt's own stage metrics are
+not used: a stage that died part way has read only part of its input, and a low number would
+make a retry look safer than it is.
+
+Anything else is treated as no count and the judgment is exactly what it was before: a
+missing source, an unreadable log, a callback that raises, a negative number, a float, a
+boolean or text that is not digits. The count never gives permission. It only lets a verified
+range lower or raise a score the same way `--input-rows` does. In async mode the count is
+stored with the queued failure.
+
 ## A task that is not a Spark job
 
 Job type `airflow_task` judges any other Airflow task from the same task logs:
