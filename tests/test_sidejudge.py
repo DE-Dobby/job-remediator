@@ -189,6 +189,7 @@ def _queue_down(monkeypatch):
                                                           map_index=-1)}
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_failure_that_cannot_be_queued_is_held_by_default(monkeypatch):
     """No judgment, no re-run: the task fails instead of Airflow's own retry starting."""
     pytest.importorskip("airflow.sdk")
@@ -204,6 +205,7 @@ def test_a_failure_that_cannot_be_queued_is_held_by_default(monkeypatch):
         adapter.Remediate("orders", mode="later")
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_failure_that_cannot_be_queued_is_left_to_airflow_when_re_runs_are_allowed(
         monkeypatch):
     pytest.importorskip("airflow.sdk")

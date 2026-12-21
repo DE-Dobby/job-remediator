@@ -864,3 +864,11 @@ def reviewed(db, monkeypatch):
     ledger.sync_outputs(db["conn"], [
         dict(scheduler="airflow:test", workflow_id=DAG, task_id=TASK, external_writes="none",
              outputs=[dict(kind="path", identifier="local/out", rerun_safe="yes")])])
+
+
+@pytest.fixture
+def strict(monkeypatch):
+    """REMEDIATOR_STRICT=on: a failure the remediator cannot decide about is held, not left
+    to Airflow's retries."""
+    from remediator import config
+    monkeypatch.setattr(config, "STRICT", True)

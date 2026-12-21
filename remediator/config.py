@@ -58,6 +58,10 @@ for a package installed with pip it is the working directory.
                               re-run is no longer tried: the failure is escalated
     REMEDIATOR_HANG_IDLE_S    a job that ran past its deadline is hung, not slow, when no
                               task finished for this long
+    REMEDIATOR_STRICT         'on': hold for a person every failure that cannot be shown
+                              safe to re-run, as versions up to 0.1 did. Default off:
+                              without evidence against a re-run, the task's own retry
+                              settings decide
     REMEDIATOR_RERUN_UNKNOWN  what a rule does with a re-run of a job whose outputs are
                               not declared (re-run safety 'unknown'): 'escalate'
                               (default; 'hold' means the same) leaves it for a human
@@ -248,6 +252,11 @@ HANG_IDLE_S = int(get("REMEDIATOR_HANG_IDLE_S", "600"))
 # default), so a typo is the safe side. Nothing is assumed write-free by its error type
 # unless the owner lists it.
 RERUN_UNKNOWN = (get("REMEDIATOR_RERUN_UNKNOWN", "escalate") or "escalate").strip().lower()
+
+
+# By default a failure the remediator cannot decide, or has no evidence against, keeps the
+# task's own retry settings. 'on' holds it for a person instead, as versions up to 0.1 did.
+STRICT = (get("REMEDIATOR_STRICT", "off") or "off").strip().lower() in ("on", "true", "1", "yes")
 
 
 def graph_on() -> bool:

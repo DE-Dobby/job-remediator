@@ -219,7 +219,7 @@ def test_doctor_names_a_policy_that_covers_nothing_and_a_mode_that_is_a_typo(
     airflow, dags = doctor.airflow_checks()
     dags = [{"dag_id": "plain", "tags": []}]
     c = by_name(doctor.policy_checks(dags))["policy scope"]
-    assert c.level == "warn" and "REMEDIATOR_POLICY_INCLUDE" in c.fix
+    assert c.level == "FAIL" and "REMEDIATOR_POLICY_INCLUDE" in c.fix
     monkeypatch.setattr(config, "POLICY", "off")
     monkeypatch.setattr(config, "get", lambda name, default=None: "actt" if name == "REMEDIATOR_POLICY" else default)
     [c] = doctor.policy_checks([])
@@ -244,8 +244,10 @@ def test_doctor_explains_missing_and_refused_airflow_credentials(services, monke
 
 def test_doctor_without_an_airflow_url(monkeypatch):
     monkeypatch.setattr(config, "AIRFLOW_API_URL", "")
+    monkeypatch.setattr(config, "JUDGE_MODE", "sync")
+    monkeypatch.setattr(config, "MANAGED_RETRY", "")
     [c], _ = doctor.airflow_checks()
-    assert c.level == "warn"
+    assert c.level == "ok" and "not needed" in c.detail     # the in-task path asks nothing
     monkeypatch.setattr(config, "JUDGE_MODE", "async")
     [c], _ = doctor.airflow_checks()
     assert c.level == "FAIL" and "REMEDIATOR_AIRFLOW_API_URL" in c.fix
@@ -262,7 +264,7 @@ def test_doctor_safety_notes(db, monkeypatch):
     ledger.add_pause(db["conn"], "global", "", "", "kim")
     got = by_name(doctor.safety_checks(db["conn"]))
     assert got["declared outputs"].level == "warn" and "declare-outputs" in got["declared outputs"].fix
-    assert got["pause"].level == "warn" and got["notifications"].level == "warn"
+    assert got["pause"].level == "FAIL" and got["notifications"].level == "warn"
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "allow")
     assert by_name(doctor.safety_checks(db["conn"]))["re-run safety"].level == "warn"
 

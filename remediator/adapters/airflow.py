@@ -11,9 +11,13 @@ How a Decision maps onto Airflow 3.3's RetryDecision:
                                                      retry_delay_override for this retry
     escalate        RetryDecision.fail(reason=...)   the task fails; its on_failure
                                                      callbacks and alerts are the hand-off
+    airflow_decides RetryDecision.default()          nothing to add and no evidence
+                                                     against a re-run: the task's own
+                                                     retry settings (not under
+                                                     REMEDIATOR_STRICT=on)
 
-An attempt Airflow gives no run id for is not judged: core.judge raises, Airflow logs
-it and applies the task's own retry settings.
+A failure that cannot be judged (no run id, the ledger down, anything raised) is left
+to the task's own retry settings, with one warning saying why.
 
 A task that ran past its `execution_timeout` fails with AirflowTaskTimeout. That is not
 the job failing: it is judged with signal 'timeout' (signal_of), from the job as it
@@ -40,8 +44,9 @@ import time
 from airflow.sdk import RetryDecision, RetryPolicy
 from airflow.sdk.exceptions import AirflowTaskTimeout
 
-from remediator import config, core, input_size, rerun_guard, sidejudge
+from remediator import config, core, dispatch, input_size, rerun_guard, sidejudge
 from remediator.errors import SourceUnavailable
+from remediator.policy_scope import marked_safe
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +93,9 @@ def run_identity(job: str, context, try_number: int | None = None,
         task_id = getattr(ti, "task_id", None) or ""
     map_index = getattr(ti, "map_index", None)
     task = context.get("task") or getattr(ti, "task", None)
+    tags = getattr(context.get("dag") or getattr(task, "dag", None), "tags", None)
     return core.RunIdentity(
+        tagged_safe=None if tags is None else marked_safe(task_id, tags),
         job=job, run_key=context.get("run_id") or None, attempt=try_number,
         job_type=job_type, scheduler=config.SCHEDULER, workflow_id=workflow_id or "",
         task_id=task_id or "", map_index=-1 if map_index is None else int(map_index),
@@ -129,7 +136,75 @@ def failure_logged(run: core.RunIdentity) -> bool:
         time.sleep(POLL_S)
 
 
-def claim_retry(run: core.RunIdentity, d: core.Decision) -> str | None:
+def worker_facts(context) -> dict | None:
+    """What Airflow told this worker about the task instance it is running, in the shape
+    the REST API answers in. None when the context has no task instance: the API is asked
+    instead."""
+    ti = (context or {}).get("ti")
+    try:
+        map_index = -1 if ti.map_index is None else int(ti.map_index)
+        return {"dag_id": ti.dag_id, "dag_run_id": context["run_id"], "task_id": ti.task_id,
+                "map_index": map_index, "try_number": int(ti.try_number), "state": "running"}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def left_to_airflow(why: str):
+    """The answer when the remediator takes no action and has no reason to stop one: the
+    task's own retry settings, said once in the task log with what would change it."""
+    fix = (" To let the remediator act on it: if running this task again is harmless, tag "
+           "its DAG `remediator:rerun-safe` (docs/rerun-safety.md)."
+           if "not declared re-run safe" in why else
+           "" if "no setting or retry" in why else
+           " `remediator doctor` checks the setup.")
+    log.warning("remediator: taking no action (%s). The task's own retry settings apply.%s",
+                why, fix)
+    return RetryDecision.default()
+
+
+def take_back(d: core.Decision) -> None:
+    """Remove the setting an adjust decision added, when its re-run is left to Airflow."""
+    if not d.applied or d.decision_id is None:
+        return
+    try:
+        from remediator import ledger
+        conn = ledger.connect()
+        try:
+            ledger.drop_override(conn, d.decision_id)
+        finally:
+            conn.close()
+    except Exception as exc:                   # noqa: BLE001
+        log.warning("could not remove the setting of decision %s (%s)", d.decision_id,
+                    type(exc).__name__)
+
+
+def not_claimed(d: core.Decision, why: str):
+    """The answer when the re-run could not be claimed: stop when the reason is evidence
+    against running again, else leave it to the task's own retry settings."""
+    if config.STRICT or d.decision_id is None or dispatch.risky(why):
+        return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
+    take_back(d)
+    return left_to_airflow(f"{d.reason}, but {why}")
+
+
+def retry_delay(d: core.Decision, context) -> datetime.timedelta | None:
+    """The delay of a retry. The task's own, unless REMEDIATOR_STRICT is on; a commit
+    conflict waits its rule's spread delay where that is longer, since writers retrying
+    together collide again."""
+    if not d.delay_s:
+        return None
+    rule = datetime.timedelta(seconds=d.delay_s)
+    if config.STRICT:
+        return rule
+    if d.error_code != "commit_conflict":
+        return None
+    context = context or {}
+    task = context.get("task") or getattr(context.get("ti"), "task", None)
+    own = getattr(task, "retry_delay", None)
+    return max(rule, own) if isinstance(own, datetime.timedelta) else rule
+
+
+def claim_retry(run: core.RunIdentity, d: core.Decision, context=None) -> str | None:
     """Claim the re-run Airflow is about to make for a failed attempt (rerun_guard.py).
 
     Returns:
@@ -139,7 +214,8 @@ def claim_retry(run: core.RunIdentity, d: core.Decision) -> str | None:
     """
     if d.decision_id is None:
         return "the decision is not stored, so the re-run cannot be claimed"
-    _, why = rerun_guard.claim(run, d.decision_id, rerun_guard.AIRFLOW_RETRY)
+    _, why = rerun_guard.claim(run, d.decision_id, rerun_guard.AIRFLOW_RETRY,
+                               ti_facts=worker_facts(context))
     return why
 
 
@@ -217,6 +293,7 @@ class Remediate(RetryPolicy):
                 return RetryDecision.fail(reason=f"queued for the side judge (queue_id="
                                                  f"{queue_id}); it decides whether to re-run")
             d = core.judge(run, log=log.info, signal=signal,
+                           retries_left=max_tries is not None and try_number <= max_tries,
                            **input_size.options(run, context, self.input_rows))
         except Exception as exc:
             # Not judged. The attempt's job must still not be running when any retry
@@ -227,6 +304,9 @@ class Remediate(RetryPolicy):
             # gave up waiting for (a timeout) may still run, and is not re-run.
             if why and (asked or signal):
                 return RetryDecision.fail(reason=f"not judged, and {why}")
+            if not config.STRICT:
+                return left_to_airflow(f"it could not judge this failure: "
+                                       f"{type(exc).__name__}: {exc}")
             if not config.rerun_unknown_allowed():
                 log.warning("not judged, held for a human (REMEDIATOR_RERUN_UNKNOWN=%s): "
                             "%s: %s", config.RERUN_UNKNOWN, type(exc).__name__, exc)
@@ -245,20 +325,23 @@ class Remediate(RetryPolicy):
         # over for Airflow, so a job that is still running or queued is stopped now.
         still_running = self._stop(run)
         # Airflow's retries enforces the cap; a policy can only stop earlier.
+        if still_running and (d.retry or d.airflow_decides):
+            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {still_running}")
+        if d.airflow_decides:
+            return left_to_airflow(d.reason)
         if not d.retry:
             return RetryDecision.fail(reason=d.reason)
-        if still_running:
-            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {still_running}")
         try:
-            refused = claim_retry(run, d)
+            refused = claim_retry(run, d, context)
         except Exception as exc:                # noqa: BLE001
             log.exception("could not claim the re-run of try %s", run.attempt)
-            return RetryDecision.fail(reason=f"not re-run ({d.reason}): the re-run could not "
-                                             f"be claimed in the ledger ({type(exc).__name__})")
+            why = f"the re-run could not be claimed in the ledger ({type(exc).__name__})"
+            if not config.STRICT:
+                return left_to_airflow(f"{d.reason}, but {why}")
+            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
         if refused:
-            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {refused}")
-        delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
-        return RetryDecision.retry(delay=delay, reason=d.reason)
+            return not_claimed(d, refused)
+        return RetryDecision.retry(delay=retry_delay(d, context), reason=d.reason)
 
     @staticmethod
     def _stop(run: core.RunIdentity, asked: list | None = None) -> str | None:
@@ -281,10 +364,15 @@ class Remediate(RetryPolicy):
 
 
 def before_retry(context, *, task_log=False):
-    """Airflow pre_execute hook. Check again after any scheduler delay."""
+    """Airflow pre_execute hook. Check again after any scheduler delay.
+
+    Only a re-run the remediator claimed is checked. It is stopped on evidence against
+    running again (dispatch.risky), and always for a verified attempt. When the check
+    itself cannot be made, the setting the remediator added is taken back and the task
+    runs as Airflow would run it. REMEDIATOR_STRICT=on stops it instead."""
     from contextlib import closing
     from airflow.sdk.exceptions import AirflowFailException
-    from remediator import dispatch, ledger
+    from remediator import ledger
 
     ti = context["ti"]
     if ti.try_number <= 1:
@@ -308,8 +396,19 @@ def before_retry(context, *, task_log=False):
             if task_log and run.job_type == "spark":
                 config.SPARK_COLLECTOR = ("airflow_api" if config.AIRFLOW_LOG_SOURCE == "api"
                                           else "airflow_log")
-            held = dispatch.validate(conn, run, claim[0], "before_execute", None)
+            held = dispatch.validate(conn, run, claim[0], "before_execute", None,
+                                     worker_facts(context))
+            if held and not (config.STRICT or dispatch.risky(held) or row.get("verification")):
+                log.warning("remediator: cannot vouch for this retry (%s); it runs as Airflow "
+                            "would run it, without a changed setting", held)
+                ledger.drop_override(conn, claim[0])
+                held = None
     except Exception as exc:
-        raise AirflowFailException(f"Cannot verify retry ({type(exc).__name__})") from exc
+        if config.STRICT:
+            raise AirflowFailException(f"Cannot verify retry ({type(exc).__name__})") from exc
+        log.warning("remediator: could not check this retry (%s: %s); it runs as Airflow "
+                    "would run it. `remediator doctor` checks the setup.",
+                    type(exc).__name__, exc)
+        return
     if held:
         raise AirflowFailException(f"Retry held: {held}")

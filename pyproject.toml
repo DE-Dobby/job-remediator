@@ -38,6 +38,11 @@ test = ["pytest>=9"]
 [project.scripts]
 remediator = "remediator.cli:main"
 
+# Airflow loads this as a cluster policy wherever the package is installed; it attaches
+# nothing unless REMEDIATOR_POLICY is observe or act.
+[project.entry-points."airflow.policy"]
+job_remediator = "remediator.adapters.airflow_plugin"
+
 [project.urls]
 Repository = "https://github.com/DE-Dobby/job-remediator"
 

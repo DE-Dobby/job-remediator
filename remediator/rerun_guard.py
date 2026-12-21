@@ -57,7 +57,8 @@ def moved(ti: dict | None, attempt: int) -> str | None:
     return None
 
 
-def claim(run, decision_id: int, via: str, led=ledger, *, stack=None, approval=None) -> tuple[int | None, str | None]:
+def claim(run, decision_id: int, via: str, led=ledger, *, stack=None, approval=None,
+          ti_facts=None) -> tuple[int | None, str | None]:
     """Claim the re-run of a decided attempt.
 
     Returns:
@@ -69,7 +70,7 @@ def claim(run, decision_id: int, via: str, led=ledger, *, stack=None, approval=N
     if stack is not None:
         stack.callback(conn.close)
     try:
-        held = dispatch.validate(conn, run, decision_id, via, approval)
+        held = dispatch.validate(conn, run, decision_id, via, approval, ti_facts)
         if held:
             return None, held
         ids = led.ensure_run(conn, run)

@@ -6,8 +6,9 @@ through DagBag.bag_dag; read in airflow/dag_processing/dagbag.py and
 airflow/sdk/execution_time/task_runner.py, 3.3.2). The policy here gives a covered task
 a `retry_policy`, the same hook the DAGs in dags/ set by hand:
 
-    task_policy(task)    the cluster policy; infra/airflow/config/airflow_local_settings.py
-                         hands every task to it
+    task_policy(task)    the cluster policy; installing the package registers it as an
+                         Airflow plugin (adapters/airflow_plugin.py), so nothing is
+                         copied into Airflow's config
     covers(...)          which tasks, and in which mode
     RemediateTask        the RetryPolicy a covered task gets
 
@@ -18,6 +19,8 @@ Which tasks (covers):
     DAG tag `remediator:observe`    covered, and only observed even where the
                                     deployment acts
     DAG tag `remediator:off`        not covered, whatever the settings say
+    DAG tag `remediator:rerun-safe[:task_id]`   covered, and running the task again is
+                                    harmless (docs/rerun-safety.md)
     REMEDIATOR_POLICY_INCLUDE       patterns of dag_id or dag_id.task_id covered
                                     without a tag; `*` is every task
     REMEDIATOR_POLICY_EXCLUDE       the same patterns, not covered; wins over a tag
@@ -31,19 +34,21 @@ log, whatever the operator is. Nothing else about the task is changed.
 
     observe   the failure and the decision the rules would have made are stored
               (decision.mode 'observe'); Airflow's own retry settings decide
-    act       the decision is followed: `escalate` fails the task without its remaining
-              retries, `retry_after` replaces the task's retry_delay for that retry.
-              A failure no rule knows (`unknown`) keeps the task's own retry settings,
-              unless a safety check holds it (output verification, a used memory retry)
+    act       the decision is followed. The task is failed without its remaining
+              retries only on positive evidence that another run is risky or pointless
+              (core.risk_evidence, verification holds, a manual pause). Where the
+              remediator changes nothing and has no such evidence, the task's own
+              retry settings decide, its retry_delay included
 
 Whenever the failure cannot be judged (no run id, no failure in the task log within
 REMEDIATOR_POLICY_LOG_WAIT_S, the ledger does not answer, anything raised), the answer
-is RetryDecision.default(): the task's own retry settings. A policy can end a task's
-retries early; it cannot add any.
+is RetryDecision.default(): the task's own retry settings, and one warning in the task
+log says why and how to fix it. REMEDIATOR_STRICT=on holds the task instead wherever
+the failure could not be shown safe. A policy can end a task's retries early; it cannot
+add any.
 """
 from __future__ import annotations
 
-import datetime
 import logging
 import re
 
@@ -52,8 +57,9 @@ from airflow.sdk import RetryDecision, RetryPolicy
 from remediator import config, core, input_size, rules, sidejudge, spark_conf, spark_submit
 from remediator.policy_scope import (ACT, OBSERVE, TAG, covers, managed_retry,  # noqa: F401
                                      _matches)
-from remediator.adapters.airflow import (claim_retry, failure_logged, run_identity, signal_of,
-                                         tell_held, use_airflow_log_dir)
+from remediator.adapters.airflow import (claim_retry, failure_logged, left_to_airflow,
+                                         not_claimed, retry_delay, run_identity, signal_of,
+                                         take_back, tell_held, use_airflow_log_dir)
 
 log = logging.getLogger(__name__)
 
@@ -145,22 +151,22 @@ class RemediateTask(RetryPolicy):
         self.managed = managed
 
     def evaluate(self, exception, try_number, max_tries, context=None):
-        """Judge the failure. Anything that goes wrong holds the attempt: the task fails
-        and no run is made that nobody chose. With REMEDIATOR_RERUN_UNKNOWN=allow it is
-        left to Airflow's own retry settings instead, and so is a task that is only
-        observed: observing never changes what Airflow does."""
+        """Judge the failure. Anything that goes wrong leaves it to the task's own retry
+        settings. With REMEDIATOR_STRICT=on an acting policy holds it instead, unless
+        REMEDIATOR_RERUN_UNKNOWN=allow. Observing never changes what Airflow does."""
         try:
             return self._evaluate(exception, try_number, context, max_tries)
         except Exception as exc:               # noqa: BLE001
-            if self.mode == ACT and not config.rerun_unknown_allowed():
+            if self.mode == ACT and config.STRICT and not config.rerun_unknown_allowed():
                 log.exception("remediator: not judged; held for a human "
                               "(REMEDIATOR_RERUN_UNKNOWN=%s)", config.RERUN_UNKNOWN)
                 return RetryDecision.fail(
                     reason=f"not judged ({type(exc).__name__}: {exc}); no re-run is made "
                            f"for a failure nobody judged (REMEDIATOR_RERUN_UNKNOWN="
                            f"{config.RERUN_UNKNOWN})")
-            log.exception("remediator: not judged; the task's own retry settings apply")
-            return RetryDecision.default()
+            log.debug("remediator: not judged", exc_info=True)
+            return left_to_airflow(f"it could not judge this failure: "
+                                   f"{type(exc).__name__}: {str(exc).strip()[:300]}")
 
     def _evaluate(self, exception, try_number, context, max_tries=None):
         run = run_identity(self.task_id, context, try_number, JOB_TYPE, self.workflow_id,
@@ -188,15 +194,18 @@ class RemediateTask(RetryPolicy):
             log.info("remediator observed %s: the rules would %s (%s); the task's own "
                      "retry settings apply", d.error_code, d.action, d.reason)
             return RetryDecision.default()
+        retries_left = max_tries is not None and try_number <= max_tries
         d = core.judge(run, log=log.info, signal=signal_of(exception),
-                       **input_size.options(run, context))
-        if d.error_code in (None, UNKNOWN) and not d.held:
+                       retries_left=retries_left, **input_size.options(run, context))
+        if config.STRICT and d.error_code in (None, UNKNOWN) and not d.held:
             log.info("remediator: no rule knows this failure (%s); the task's own retry "
                      "settings apply", d.reason)
             return RetryDecision.default()
         if d.incident_id and not d.alert:
             log.info("incident %s was already reported; this failure adds no new alert",
                      d.incident_id)
+        if d.airflow_decides:
+            return left_to_airflow(d.reason)
         if not d.retry:
             return RetryDecision.fail(reason=d.reason)
         if d.action == rules.ADJUST and job and not applies:
@@ -205,18 +214,23 @@ class RemediateTask(RetryPolicy):
             why = ("this task runs spark-submit itself and takes no setting from the "
                    "remediator: call it through `remediator spark-submit`, or add "
                    "`$(remediator spark-args)` to its command (docs/small-team-setup.md)")
+            if retries_left and not config.STRICT:
+                take_back(d)
+                return left_to_airflow(f"{d.reason}, but {why}")
             tell_held(run, d, why)
             return RetryDecision.fail(reason=f"not re-run ({d.reason}): {why}")
         if max_tries is not None and try_number > max_tries:
             return self._no_retries_left(run, d, exception)
         try:
-            refused = claim_retry(run, d)
+            refused = claim_retry(run, d, context)
         except Exception as exc:
+            if not config.STRICT:
+                return left_to_airflow(f"{d.reason}, but the re-run could not be checked "
+                                       f"({type(exc).__name__})")
             return RetryDecision.fail(reason=f"Retry check failed ({type(exc).__name__})")
         if refused:
-            return RetryDecision.fail(reason=f"not re-run ({d.reason}): {refused}")
-        delay = datetime.timedelta(seconds=d.delay_s) if d.delay_s else None
-        return RetryDecision.retry(delay=delay, reason=d.reason)
+            return not_claimed(d, refused)
+        return RetryDecision.retry(delay=retry_delay(d, context), reason=d.reason)
 
     def _no_retries_left(self, run: core.RunIdentity, d: core.Decision, exception):
         """The rules decided to re-run, but the task has no attempt left to do it with

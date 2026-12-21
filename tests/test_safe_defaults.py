@@ -110,10 +110,11 @@ CTX = {"run_id": "r1", "ti": types.SimpleNamespace(try_number=1, dag_id="d", tas
                                                    map_index=-1)}
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_judgment_that_raises_makes_no_extra_run(airflow, monkeypatch):
     adapter, action = airflow
 
-    def down(run, log, signal):
+    def down(run, log, signal, **kw):
         raise ConnectionError("ledger down")
     monkeypatch.setattr(core, "judge", down)
     monkeypatch.setattr(core, "stop_unit", lambda run, log: None)
@@ -124,6 +125,7 @@ def test_a_judgment_that_raises_makes_no_extra_run(airflow, monkeypatch):
         adapter.Remediate("orders", mode="sync").evaluate(RuntimeError("x"), 1, 3, CTX)
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_queue_that_cannot_be_written_makes_no_extra_run(airflow, monkeypatch):
     adapter, action = airflow
 

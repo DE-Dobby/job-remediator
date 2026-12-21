@@ -294,6 +294,23 @@ def identity(job: str | None, context=None, env=None, **given) -> core.RunIdenti
         map_index=int(map_index))
 
 
+def _file_guards(run: core.RunIdentity) -> bool:
+    """True when the declarations file, readable without the ledger, asks for this task's
+    output to be verified or guards its appends. Such a task is not submitted blind."""
+    try:
+        import yaml
+        for job in (yaml.safe_load(config.OUTPUTS_FILE.read_text()) or {}).get("jobs") or []:
+            if (job.get("workflow_id") or "") == run.workflow_id \
+                    and job.get("task_id") == run.task_id:
+                return any("verify" in o or o.get("write_mode") == "append"
+                           for o in job.get("outputs") or [])
+    except FileNotFoundError:
+        return False
+    except Exception:                          # noqa: BLE001 - unreadable: do not guess
+        return True
+    return False
+
+
 def use_task_log() -> None:
     """The wrapper's evidence is the task log: set the collector, and the log directory
     from Airflow's own settings when none was given."""
@@ -445,7 +462,7 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     except checks.ContractRequired:
         raise
     except Exception as exc:                   # noqa: BLE001
-        if verifying or run.identified:
+        if verifying or (run.identified and (config.STRICT or _file_guards(run))):
             raise checks.ContractRequired("submission held: output declarations unavailable") from exc
         emit(f"remediator: could not read overrides, submitting as given "
              f"({type(exc).__name__}: {exc})")

@@ -173,11 +173,22 @@ def task_failed(r: dict) -> bool:
     return r.get("level") in ("error", "critical") and r.get("logger") == "task"
 
 
+# Airflow and the remediator writing into the task's log about themselves: DAG parsing and
+# start-up, not anything the task printed. Operators and hooks (airflow.task.*) are not here:
+# they carry a command's output.
+FRAMEWORK_LOGGERS = ("airflow.dag_processing", "airflow.providers_manager",
+                     "airflow.configuration", "airflow.serialization", "airflow.settings",
+                     "airflow.plugins_manager", "airflow.sdk.", "airflow._shared",
+                     "remediator.")
+
+
 def is_output(r: dict) -> bool:
     """True if a record is something the task's own code or command printed, not the task
     runner's bookkeeping (logger 'task', group markers)."""
     event = r.get("event")
-    return (isinstance(event, str) and bool(event.strip()) and r.get("logger") not in (None, "task")
+    logger = r.get("logger")
+    return (isinstance(event, str) and bool(event.strip()) and logger not in (None, "task")
+            and not str(logger).startswith(FRAMEWORK_LOGGERS)
             and not event.startswith("::") and r.get("level") != "debug")
 
 

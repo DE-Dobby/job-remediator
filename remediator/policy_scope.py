@@ -10,6 +10,9 @@ from remediator import config
 
 OBSERVE, ACT = "observe", "act"
 TAG = "remediator"
+# The DAG author's word that running a task again is harmless: all of the DAG's tasks, or
+# with `:task_id` one of them
+SAFE_TAG = f"{TAG}:rerun-safe"
 
 
 def _matches(patterns, dag_id: str, task_id: str) -> bool:
@@ -38,9 +41,16 @@ def covers(dag_id: str, task_id: str, tags=(), *, mode: str | None = None,
         return None
     if f"{TAG}:{OBSERVE}" in tags:
         return OBSERVE
-    if TAG in tags or _matches(include, dag_id, task_id):
+    if (TAG in tags or any(t.startswith(SAFE_TAG) for t in tags)
+            or _matches(include, dag_id, task_id)):
         return mode
     return None
+
+
+def marked_safe(task_id: str, tags=()) -> bool:
+    """True if the DAG's tags mark this task safe to re-run."""
+    tags = {str(t).strip().lower() for t in tags or ()}
+    return SAFE_TAG in tags or f"{SAFE_TAG}:{str(task_id).strip().lower()}" in tags
 
 
 def managed_retry(dag_id: str, task_id: str, tags=(), *, patterns=None) -> bool:

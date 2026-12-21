@@ -89,6 +89,9 @@ class RunIdentity:
     upstream: tuple[str, ...] = ()
     inlets: tuple[str, ...] = ()
     outlets: tuple[str, ...] = ()
+    # What the task's DAG says about re-running it (tag `remediator:rerun-safe`); None
+    # when the caller did not look, and the ledger keeps what it last read.
+    tagged_safe: bool | None = None
 
     @property
     def identified(self) -> bool:
@@ -125,6 +128,9 @@ class Decision:
             a per-failure alert would repeat it.
         advice: a language model's cause and next step for an escalated or unknown
             failure (advice.py), already added to `reason`; a suggestion, never acted on.
+        airflow_decides: True when the remediator makes no run of its own and has no
+            positive reason to stop one: the scheduler's own retry settings apply.
+            Never True with REMEDIATOR_STRICT=on.
     """
 
     retry: bool
@@ -138,6 +144,7 @@ class Decision:
     incident_id: int | None = None
     alert: bool = True
     advice: str | None = None
+    airflow_decides: bool = False
 
     def __post_init__(self):
         if self.retry and self.action == rules.ESCALATE:       # built without an action
@@ -203,7 +210,8 @@ def _from_row(row: dict, failure_id: int) -> Decision:
                     row.get("error_code"), failure_id,
                     applied, action, row.get("delay_s") if action == rules.RETRY_AFTER else None,
                     row["decision_id"], row.get("incident_id"),
-                    alert=not row.get("incident_id"), advice=text)
+                    alert=not row.get("incident_id"), advice=text,
+                    airflow_decides=bool(row.get("airflow_decides")) and not config.STRICT)
 
 
 # ---------------------------------------------------------------- stop conditions
@@ -252,6 +260,49 @@ def stop_reason(attempt: int, cls: dict, sug: dict, cfg: dict, prev: dict | None
         return (f"same cause ({cls['error_code']}) with the same suggestion "
                 f"({sug['suggest_path']}={sug['suggest_to']}): no progress")
     return None
+
+
+# Failures that running the same program on the same input ends the same way again.
+# A retry is pointless, so these stop the scheduler's retries too.
+DETERMINISTIC = frozenset((
+    "auth_rejected", "data_format", "dependency_missing", "http_client_error",
+    "maintenance_guard", "non_resource", "permission_denied", "validation_failed"))
+DETERMINISTIC_MODES = frozenset((("hang_no_executors", "standalone_too_large"),
+                                 ("hang_no_executors", "executor_image")))
+# The other side may have committed although the attempt failed.
+AMBIGUOUS_WRITE = frozenset(("commit_state_unknown", "connection_lost", "hang_stuck_commit"))
+# Evidence codes (the job type's written()) that show a write had started.
+WRITE_STARTED = frozenset((
+    "write_completed", "commit_logged", "command_ran", "write_stage_started",
+    "side_effect_stage", "output_recorded", "commit_started", "committed",
+    "still_running"))
+
+
+def risk_evidence(cls: dict, written: dict, safety: str, seen: str | None) -> bool:
+    """True when this failure gives a positive reason to stop the scheduler's own retries:
+    the retry is pointless (a deterministic failure) or the evidence says it may write
+    twice. Not knowing is not a reason.
+
+    Args:
+        cls: the classification.
+        written: the job type's reading of what the attempt wrote (_written).
+        safety: the job's re-run safety: 'yes', 'no' or 'unknown'.
+        seen: the evidence code the rerun gate stored, if it was asked.
+    """
+    code = cls.get("error_code")
+    if code in DETERMINISTIC or (code, cls.get("failure_mode")) in DETERMINISTIC_MODES:
+        return True
+    if written["verdict"] == "none":
+        return False
+    if code in AMBIGUOUS_WRITE:
+        return True
+    if safety == "yes":
+        return False
+    if written["verdict"] == "some" or written["code"] in WRITE_STARTED or seen == "committed":
+        return True
+    # Declared unsafe to write twice, and it is not known that nothing was written. A
+    # failure no rule knows keeps the scheduler's retries, as it always has.
+    return safety == "no" and code != shadow.UNKNOWN
 
 
 # ---------------------------------------------------------------- safety net
@@ -885,7 +936,8 @@ def _memory_retry(jt, cls, sug, proof, stop, gate, scores, stored, versions, pol
 
 def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
           llm_client="env",
-          signal: str | None = None, *, input_rows: int | None = None) -> Decision:
+          signal: str | None = None, *, input_rows: int | None = None,
+          retries_left: bool = False) -> Decision:
     """Judge one failed attempt: collect, classify, store, score in shadow, decide.
 
     The rule's action is followed unless a stop condition turns it into 'escalate'. One
@@ -914,6 +966,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             for 'adjust'. See observe().
         input_rows: optional pre-retry count of a complete, immutable batch. Supply
             it only when record sizes are comparable across runs of this workload.
+        retries_left: True when the scheduler has a retry of its own left. A decision it
+            is left to (Decision.airflow_decides) then tells nobody: it is not over.
         signal: why the scheduler ended the attempt, when the job did not fail by
             itself: 'timeout' if its deadline passed. The job type then collects from
             the job as it is, possibly still running, and classifies a hang instead of
@@ -939,7 +993,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             log(f"the unit is gone; already decided (decision_id={earlier.decision_id}): "
                 f"{earlier.action}")
             return earlier
-        return Decision(False, f"no {jt.name} job found for {jt.unit_name(run)}")
+        return Decision(False, f"no {jt.name} job found for {jt.unit_name(run)}",
+                        airflow_decides=not config.STRICT)
 
     ev = jt.collect(app, signal=signal, strict=True)
     cls = jt.classify(ev)
@@ -947,6 +1002,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
     conn = ledger.connect()
     try:
         ids = ledger.ensure_run(conn, run)
+        if run.tagged_safe is not None:
+            ledger.set_tagged_safe(conn, ids.job_id, run.tagged_safe)
         sug, rule, retryable = _suggest(conn, jt, cls, ev["config"],
                                         ledger.read_overrides(conn, ids))
         sd = ledger.stepdown_of(conn, ids)
@@ -1192,6 +1249,24 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
 
         action = rules.ESCALATE if stop else sug["action"]
         applied = delay_s = override = None
+        # May the scheduler's own retries go ahead although the remediator does not act?
+        # A safety hold, an operator's pause, a judge the owner switched on and positive
+        # evidence say no. Budgets and the automatic trip limit the remediator's own runs.
+        airflow_decides = bool(
+            stop and not config.STRICT and not hold and not gate.stop
+            and not (proof and snapshot != outputs)
+            and not (governed and governed.kind == "paused")
+            and not risk_evidence(cls, _written(jt, ev, cls), safety, write_seen))
+        # A person's pause also covers a failure whose re-run the rules wanted and
+        # something else refused first
+        if airflow_decides and not record_only and sug.get("action") != rules.ESCALATE:
+            held_by = next((p for p in ledger.govern_snapshot(
+                conn, run.workflow_id or "", cls["error_code"], config.ENV,
+                max(config.TRIP_WINDOW_S, 1))["pauses"] if p["source"] != "auto"), None)
+            if held_by:
+                airflow_decides = False
+                stop = (f"paused: {held_by.get('reason') or 'by a person'}; not re-run, "
+                        f"`remediator resume` ends a pause")
         if stop:
             reason = stop
             if stepdown:
@@ -1248,11 +1323,12 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
             "rerun_evidence": write_seen, "output_snapshot": snapshot,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,
-            "env": config.ENV, "usage": (ev["state"], *jt.usage(ev)), "advice": advised})
+            "env": config.ENV, "usage": (ev["state"], *jt.usage(ev)), "advice": advised,
+            "airflow_decides": airflow_decides})
         if not made:                       # another call decided this failure first
             return _from_row(row, fid)
         text = advised["text"] if advised else None
-        if not record_only:
+        if not record_only and not (airflow_decides and retries_left):
             _tell(conn, run, cls, row, fid, action, reason, refused, group, text, log,
                   getattr(jt, "own_alert", lambda c: True)(cls), governed)
         return Decision(not stop, with_advice(reason, text), cls["error_code"], fid, applied,
@@ -1260,7 +1336,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         group["incident_id"] if group else None,
                         alert=(not (group and group["incident_id"] and not group["alert"])
                                and getattr(jt, "own_alert", lambda c: True)(cls)),
-                        advice=text)
+                        advice=text, airflow_decides=airflow_decides)
     finally:
         conn.close()
 

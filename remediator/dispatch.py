@@ -63,7 +63,9 @@ def evidence(run, row, outputs):
         return False, "write already observed"
     observed = (ev.get("history") or {}).get("sql_writes") or []
     observed = [*observed, *(row["previous_targets"] or [])]
-    if set(map(tuple, observed)) - {(o["kind"], o["identifier"]) for o in outputs}:
+    # A DAG's rerun-safe mark names no target: it covers whatever the task writes
+    if not any(o["kind"] == "task" for o in outputs) and \
+            set(map(tuple, observed)) - {(o["kind"], o["identifier"]) for o in outputs}:
         return False, "undeclared Spark write"
     proof = row.get("verification")
     if proof:
@@ -111,7 +113,22 @@ def evidence(run, row, outputs):
     return False, f"external effects or late commit unresolved, {detail}"
 
 
-def check(conn, run, did, via, approval):
+# Why a recheck refused a re-run, when the reason is evidence that running again is wrong:
+# a write, a commit that may have landed, a second run of the same attempt, a safety hold.
+# Every other refusal only means the remediator cannot vouch for its own change.
+RISK = ("previously observed completed write", "write already observed",
+        "output verification held", "batch committed", "final rejection or exclusive fence",
+        "late commit unresolved", "pre-write evidence", "unit still running",
+        "re-run already claimed", "execution check already consumed", "paused (")
+
+
+def risky(why: str) -> bool:
+    """True when a refusal from validate() or claim() must also stop the scheduler's own
+    retry. A pause the mass-failure trip made stops only the remediator's runs."""
+    return why.startswith(RISK) and "automatic trip" not in why
+
+
+def check(conn, run, did, via, approval, ti_facts=None):
     from remediator import rerun_guard
     row = decision(conn, did)
     if (not row or run.scheduler != config.SCHEDULER
@@ -133,7 +150,10 @@ def check(conn, run, did, via, approval):
     ok, detail = evidence(run, row, outputs)
     if not ok:
         return ok, detail
-    ti = airflow_api.task_instance(run.workflow_id, run.run_key, run.task_id, run.map_index)
+    # Inside the task, Airflow has already told the worker what the API would say: which
+    # task instance it is and which try it is on. Outside it (the side judge), ask.
+    ti = ti_facts or airflow_api.task_instance(run.workflow_id, run.run_key, run.task_id,
+                                               run.map_index)
     if ti and type(ti.get("try_number")) is not int:
         return False, "scheduler try number missing or invalid"
     if starting and (not ti or ti.get("state") != "running"):
@@ -168,12 +188,12 @@ def check(conn, run, did, via, approval):
     return True, detail
 
 
-def validate(conn, run, did, via, approval):
+def validate(conn, run, did, via, approval, ti_facts=None):
     # Session lock survives ledger commits. Held through the clear by the caller.
     with conn.cursor() as cur:
         cur.execute("SELECT pg_advisory_lock(7203951126)")
     try:
-        allowed, detail = check(conn, run, did, via, approval)
+        allowed, detail = check(conn, run, did, via, approval, ti_facts)
     except Exception as exc:
         conn.rollback()
         allowed, detail = False, f"recheck unavailable ({type(exc).__name__})"

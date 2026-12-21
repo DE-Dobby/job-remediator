@@ -6,9 +6,13 @@ call to Airflow that could change something is a dry run.
 
     ledger        the database answers, and every migration of this version is applied
     history       the Spark History Server answers (for Spark jobs; the write evidence)
-    airflow api   a URL, credentials, and permission to clear a task (the side judge)
+    airflow api   a URL, credentials, and permission to clear a task; needed only where
+                  the remediator clears tasks or reads logs over the API
     policy        REMEDIATOR_POLICY is a mode, and which DAGs and tasks it covers
-    safety        outputs declared, notification channel, pauses
+    safety        outputs declared, notification channel, pauses, a side judge running
+
+FAIL is every state in which the remediator would do nothing, or could not do what it is
+set up to do.
 
 `--task DAG_ID.TASK_ID` checks one task's output verification instead (taskcheck.py).
 
@@ -115,15 +119,23 @@ def airflow_checks() -> tuple[list[Check], list[dict]]:
     """Airflow's REST API: URL, credentials, and permission to clear a task. Returns the
     checks and the DAGs the API listed (for the policy scope)."""
     from remediator.jobtypes import airflow_api
-    need = config.JUDGE_MODE == "async"
+    needs = [why for on, why in (
+        (config.JUDGE_MODE == "async", "REMEDIATOR_JUDGE_MODE=async"),
+        (bool(config.MANAGED_RETRY), "REMEDIATOR_MANAGED_RETRY"),
+        (config.AIRFLOW_LOG_SOURCE == "api" or config.SPARK_COLLECTOR == "airflow_api",
+         "reading task logs over the API")) if on]
+    need = bool(needs)
     if not config.AIRFLOW_API_URL:
-        level = FAIL if need else WARN
-        return [Check(level, "airflow api",
-                      "REMEDIATOR_AIRFLOW_API_URL is not set"
-                      + (" and REMEDIATOR_JUDGE_MODE=async needs it" if need else
-                         " (only needed for REMEDIATOR_JUDGE_MODE=async and for reading task "
-                         "logs over the API)"),
-                      "set REMEDIATOR_AIRFLOW_API_URL=http://<airflow>:8080")], []
+        if need:
+            return [Check(FAIL, "airflow api",
+                          f"REMEDIATOR_AIRFLOW_API_URL is not set, and {', '.join(needs)} "
+                          f"needs it: that part does nothing",
+                          "set REMEDIATOR_AIRFLOW_API_URL=http://<airflow>:8080 and "
+                          "REMEDIATOR_AIRFLOW_API_USER/_PASSWORD (or _TOKEN)")], []
+        return [Check(OK, "airflow api",
+                      "REMEDIATOR_AIRFLOW_API_URL is not set: not needed to judge and retry "
+                      "inside the task. A DAG tagged `remediator:retry` (managed retries) "
+                      "would need it")], []
     out: list[Check] = []
     try:
         airflow_api.token()
@@ -159,7 +171,7 @@ def policy_checks(dags: list[dict]) -> list[Check]:
     raw = (config.get("REMEDIATOR_POLICY", "off") or "off").strip()
     if config.POLICY not in ("observe", "act"):
         typo = raw.lower() not in ("off", "")
-        return [Check(FAIL if typo else WARN, "policy",
+        return [Check(FAIL, "policy",
                       f"REMEDIATOR_POLICY={raw!r} is {'not a mode: treated as off' if typo else 'off'}"
                       ": no task is judged",
                       "set REMEDIATOR_POLICY=observe (record only), then act, where Airflow runs "
@@ -192,11 +204,27 @@ def policy_checks(dags: list[dict]) -> list[Check]:
                          + ", ".join(f"{d} ({m})" for d, m in covered[:8])
                          + (" ..." if len(covered) > 8 else "")))
     else:
-        out.append(Check(WARN, "policy scope", f"none of the {len(dags)} DAG(s) is covered",
+        out.append(Check(FAIL, "policy scope", f"none of the {len(dags)} DAG(s) is covered",
                          "tag a DAG `remediator` (or `remediator:observe`), or set "
                          "REMEDIATOR_POLICY_INCLUDE=dag_id,dag_id.task_id,... "
                          "(docs/airflow.md#which-tasks)"))
     return out
+
+
+def runtime_checks() -> list[Check]:
+    """The Airflow this interpreter has can run a retry policy."""
+    try:
+        import airflow
+    except ImportError:
+        return [Check(WARN, "airflow", "not installed in this Python: run doctor where the "
+                      "workers run to check the Airflow version",
+                      "pip install 'job-remediator[airflow]' there")]
+    try:
+        from airflow.sdk import RetryPolicy  # noqa: F401
+    except ImportError:
+        return [Check(FAIL, "airflow", f"Airflow {airflow.__version__} has no retry policy: "
+                      f"nothing is judged", "use Airflow 3.3 or 3.4")]
+    return [Check(OK, "airflow", f"Airflow {airflow.__version__}")]
 
 
 def safety_checks(conn) -> list[Check]:
@@ -205,24 +233,41 @@ def safety_checks(conn) -> list[Check]:
     if conn is not None:
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT count(DISTINCT job_id) FROM job_output WHERE valid_to IS NULL")
+                cur.execute("""SELECT count(*) FROM job j WHERE tagged_safe OR EXISTS (
+                               SELECT FROM job_output o WHERE o.job_id = j.job_id
+                               AND o.source = 'declared' AND o.valid_to IS NULL)""")
                 declared = cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM pause WHERE resumed_at IS NULL")
-                paused = cur.fetchone()[0]
+                cur.execute("""SELECT count(*) FILTER (WHERE source <> 'auto'), count(*)
+                               FROM pause WHERE resumed_at IS NULL
+                               AND (expires_at IS NULL OR expires_at > now())""")
+                manual, paused = cur.fetchone()
+                cur.execute("""SELECT count(*) FROM judge_queue WHERE state = 'pending'
+                               AND queued_at < now() - interval '10 minutes'""")
+                stuck = cur.fetchone()[0]
             conn.commit()
             if declared:
-                out.append(Check(OK, "declared outputs", f"{declared} job(s) declare their outputs"))
+                out.append(Check(OK, "declared outputs",
+                                 f"{declared} job(s) are declared or tagged for re-running"))
             else:
                 out.append(Check(
                     WARN, "declared outputs",
-                    "no job declares its outputs, so every re-run of a failure that may have "
-                    "written is held (REMEDIATOR_RERUN_UNKNOWN=escalate)",
-                    f"list the jobs in {config.OUTPUTS_FILE.name} and run `remediator "
-                    f"declare-outputs` (docs/rerun-safety.md); `remediator report` lists the "
-                    f"jobs that failed without a declaration"))
+                    "no job is marked safe to re-run yet: the remediator changes no setting "
+                    "and adds no attempt"
+                    + (", and holds every re-run that may write twice (REMEDIATOR_STRICT=on)"
+                       if config.STRICT else "; Airflow's own retries run as configured"),
+                    "tag a DAG `remediator:rerun-safe` where running a task again is "
+                    "harmless, or list its outputs with `remediator declare-outputs` "
+                    "(docs/rerun-safety.md); `remediator report` lists the jobs that failed "
+                    "without it"))
+            if stuck:
+                out.append(Check(FAIL, "side judge", f"{stuck} failure(s) have waited over 10 "
+                                 f"minutes: nothing is judging the queue",
+                                 "keep `remediator judge-pending --loop` running"))
             if paused:
-                out.append(Check(WARN, "pause", f"{paused} pause(s) active: automatic re-runs "
-                                                f"are stopped there",
+                out.append(Check(FAIL if manual else WARN, "pause",
+                                 f"{paused} pause(s) active: " +
+                                 ("re-runs are stopped there" if manual else
+                                  "the remediator's own runs are stopped (mass-failure trip)"),
                                  "`remediator paused` lists them, `remediator resume` ends them"))
         except psycopg2.Error:
             conn.rollback()
@@ -251,7 +296,7 @@ def run(log=print, task: str | None = None, date: str | None = None,
     else:
         checks.append(history_check())
         air, dags = airflow_checks()
-        checks += air + policy_checks(dags) + safety_checks(conn)
+        checks += runtime_checks() + air + policy_checks(dags) + safety_checks(conn)
     if conn is not None:
         conn.close()
     for c in checks:

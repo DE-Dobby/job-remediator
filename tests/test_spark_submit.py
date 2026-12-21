@@ -227,6 +227,7 @@ def test_a_missing_program_is_a_failure_with_no_exit_code(stub):
     assert airflow_log.SUBMIT_RE.match(stub["lines"][-1])
 
 
+@pytest.mark.usefixtures("strict")
 def test_named_job_requires_declarations(stub, monkeypatch):
     def broken(run, log=print, **kw):
         raise RuntimeError("ledger down")

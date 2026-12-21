@@ -28,7 +28,7 @@ def one_rerun_claim(monkeypatch):
     """The decisions here are not stored in a ledger: the claim (rerun_guard.py, tested in
     test_rerun_guard.py) always succeeds, and the calls are kept in `claims`."""
     claims = []
-    def claim(run, d):
+    def claim(run, d, context=None):
         claims.append((run.attempt, d.action))
         return None
     monkeypatch.setattr(adapter, "claim_retry", claim)
@@ -295,6 +295,7 @@ def test_act_follows_an_escalation(recorded, logdir):
     assert d["mode"] != "observe"
 
 
+@pytest.mark.usefixtures("strict")
 def test_act_waits_as_the_rule_says_then_stops(recorded, logdir):
     """service_unreachable: re-run after 300s, twice, then left for a human."""
     outs = []
@@ -382,6 +383,7 @@ def test_a_judgment_that_fails_leaves_the_task_to_airflow_when_re_runs_are_allow
     assert _evaluate(mode).action == RetryAction.DEFAULT
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_judgment_that_fails_holds_an_acting_task_and_leaves_an_observed_one(
         recorded, logdir, monkeypatch):
     """By default no re-run is made for a failure nobody judged; observing changes nothing."""
@@ -505,6 +507,7 @@ def test_a_managed_task_with_no_retries_is_cleared_by_the_side_judge(recorded, t
     assert told["queued"] == [(1, "retry_after", 120)] and not told["held"]
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_task_with_retries_left_keeps_airflows_own_retry(recorded, team_log, told):
     team_log(team_samples.log(team_samples.SAMPLES["http_503_airflow"]))
     out = _evaluate_with("act", max_tries=2, managed=True)
@@ -519,6 +522,7 @@ def test_managed_retry_never_re_runs_what_the_rules_escalate(recorded, team_log,
     assert out.action == RetryAction.FAIL and not told["queued"]
 
 
+@pytest.mark.usefixtures("strict")
 def test_managed_retry_keeps_the_hold_on_a_job_nobody_declared_safe(recorded, team_log, told,
                                                                    monkeypatch):
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
@@ -528,6 +532,7 @@ def test_managed_retry_keeps_the_hold_on_a_job_nobody_declared_safe(recorded, te
     assert "not declared re-run safe" in out.reason
 
 
+@pytest.mark.usefixtures("strict")
 @pytest.mark.parametrize("name, action", [("timeout_silent", RetryAction.RETRY),
                                           ("timeout_progressing", RetryAction.FAIL)])
 def test_an_execution_timeout_is_told_hung_from_slow(recorded, team_log, told, name, action):
@@ -538,6 +543,7 @@ def test_an_execution_timeout_is_told_hung_from_slow(recorded, team_log, told, n
     assert d["action"] == ("retry_after" if action == RetryAction.RETRY else "escalate")
 
 
+@pytest.mark.usefixtures("strict")
 def test_an_execution_timeout_is_not_re_run_when_nobody_declared_the_task_safe(
         recorded, team_log, told, monkeypatch):
     monkeypatch.setattr(config, "RERUN_UNKNOWN", "escalate")
@@ -557,6 +563,7 @@ def spark_task(world, team_log, monkeypatch):
     return team_log
 
 
+@pytest.mark.usefixtures("strict")
 def test_a_plain_spark_submit_is_judged_as_spark_but_takes_no_setting(spark_task, told):
     spark_task(team_spark.log(team_spark.OOM_EXECUTOR))
     out = _evaluate_with("act", max_tries=2)

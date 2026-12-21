@@ -1014,7 +1014,7 @@ def get_decision(conn, failure_id: int) -> dict | None:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT d.decision_id, d.action, d.reason, d.error_code, d.decided_by, d.mode,
-                   d.advice, c.target_path, c.to_value, c.delay_s,
+                   d.airflow_decides, d.advice, c.target_path, c.to_value, c.delay_s,
                    (SELECT max(m.incident_id) FROM incident_member m
                     WHERE m.failure_id = d.failure_id) AS incident_id
             FROM decision d LEFT JOIN candidate c ON c.candidate_id = d.candidate_id
@@ -1062,15 +1062,15 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             INSERT INTO decision (failure_id, action, candidate_id, decided_by, policy_id, mode,
                                   reason, suggestion_id, error_code, failure_mode, classifier_ver,
                                   rerun_safe, rerun_refused, rerun_evidence, original_value,
-                                  advice, output_snapshot)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                  advice, output_snapshot, airflow_decides)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (failure_id) DO NOTHING RETURNING decision_id""",
                     (failure_id, d["action"], d.get("candidate_id"), d.get("decided_by", "rule"),
                      d.get("policy_id"), d.get("mode", "shadow"), d["reason"],
                      d.get("suggestion_id"), d.get("error_code"), d.get("failure_mode"),
                      d.get("classifier_ver"), d.get("rerun_safe"), d.get("rerun_refused"),
                      d.get("rerun_evidence"), d.get("original"), _json(d.get("advice")),
-                     _json(d.get("output_snapshot"))))
+                     _json(d.get("output_snapshot")), bool(d.get("airflow_decides"))))
         row = cur.fetchone()
         if row is None:
             conn.rollback()
@@ -1132,6 +1132,34 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
 
 # ---------------------------------------------------------------- write targets
 
+def set_tagged_safe(conn, job_id: int, safe: bool) -> None:
+    """Store what the job's DAG says about re-running it (tag `remediator:rerun-safe`)."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE job SET tagged_safe = %s WHERE job_id = %s AND tagged_safe <> %s",
+                    (safe, job_id, safe))
+    conn.commit()
+
+
+def _tagged(cur, job_id: int) -> str | None:
+    """The job's "workflow.task" when its DAG marks it safe to re-run and nothing is
+    declared for it in the file, else None. A loaded declaration always governs: where the
+    two differ, it can only be the more careful one."""
+    cur.execute("""SELECT workflow_id || '.' || task_id FROM job j
+                   WHERE job_id = %s AND tagged_safe AND NOT EXISTS (
+                       SELECT FROM job_output o WHERE o.job_id = j.job_id
+                       AND o.source = 'declared' AND o.valid_to IS NULL)""", (job_id,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def drop_override(conn, decision_id: int) -> None:
+    """Take back the setting a decision added, when its re-run is left to the scheduler."""
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM job_overrides WHERE decision_id = %s AND succeeded_at IS NULL",
+                    (decision_id,))
+    conn.commit()
+
+
 def rerun_safety(conn, job_id: int, at) -> dict:
     """Return whether a job's outputs are declared and whether a re-run is safe, as of `at`.
 
@@ -1150,6 +1178,8 @@ def rerun_safety(conn, job_id: int, at) -> dict:
                        WHERE job_id = %s AND source = 'declared' AND valid_from <= %s
                          AND (valid_to IS NULL OR valid_to > %s)""", (job_id, at, at))
         n, yes, no = cur.fetchone()
+        if not n and _tagged(cur, job_id):
+            n = yes = 1
     conn.commit()
     safe = "no" if no else "yes" if n and yes == n else "unknown"
     return {"declared": n > 0, "rerun_safe": safe}
@@ -1170,6 +1200,13 @@ def job_outputs(conn, job_id: int, at) -> list[dict]:
                  "write_evidence": w, "external_writes": e, "write_mode": m,
                  "revision": str(t), **({"verify": v} if v else {})}
                 for k, i, s, c, w, e, m, t, v in cur.fetchall()]
+        name = None if rows else _tagged(cur, job_id)
+        if name:
+            # The DAG's mark covers everything the task does, so no target is named
+            rows = [{"kind": "task", "identifier": name, "rerun_safe": "yes",
+                     "commit_check": None, "write_evidence": "on",
+                     "external_writes": "idempotent", "write_mode": "unknown",
+                     "revision": "dag-tag"}]
     conn.commit()
     return rows
 

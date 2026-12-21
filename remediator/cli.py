@@ -786,8 +786,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("job")
     p.add_argument("run_key")
     p.add_argument("attempt", type=int)
-    p.add_argument("--scheduler", default="manual",
-                   help="scheduler deployment that submitted it, e.g. airflow:local")
+    p.add_argument("--scheduler", default=None,
+                   help="scheduler deployment that submitted it (default: REMEDIATOR_SCHEDULER "
+                        "when --workflow is given, else 'manual')")
     p.add_argument("--workflow", default="", help="workflow id (Airflow dag_id)")
     p.add_argument("--task", default="", help="task id; defaults to the job name")
     p.add_argument("--map-index", type=int, default=-1)
@@ -1030,10 +1031,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.input_rows is not None and not 0 <= args.input_rows < 2**63:
             ap.error("--input-rows requires a nonnegative 64-bit count")
         run = core.RunIdentity(args.job, args.run_key, args.attempt, job_type=args.job_type,
-                               scheduler=args.scheduler, workflow_id=args.workflow,
-                               task_id=args.task, map_index=args.map_index)
+                               scheduler=args.scheduler or (config.SCHEDULER if args.workflow
+                                                            else "manual"),
+                               workflow_id=args.workflow, task_id=args.task,
+                               map_index=args.map_index)
         opts = {} if args.input_rows is None else {"input_rows": args.input_rows}
-        print(json.dumps(dataclasses.asdict(core.judge(run, **opts)), ensure_ascii=False, indent=2))
+        try:
+            d = core.judge(run, **opts)
+        except psycopg2.errors.UniqueViolation:
+            raise SystemExit(
+                f"remediator: this attempt's log is already recorded for another job than "
+                f"scheduler={run.scheduler!r} workflow={run.workflow_id!r} "
+                f"task={run.task_id or run.job!r}. Give the --scheduler, --workflow and --task "
+                f"it was judged with (`remediator report` lists the jobs); nothing was changed")
+        print(json.dumps(dataclasses.asdict(d), ensure_ascii=False, indent=2))
     return 0
 
 
