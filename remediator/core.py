@@ -869,7 +869,8 @@ def _memory_retry(jt, cls, sug, proof, stop, gate, scores, stored, versions, pol
                 None, size_veto)
     if not proof:
         return ("no output verification: a retried result could not be checked, so no "
-                "memory retry (docs/oom-retry.md)", None, size_veto)
+                "memory retry (docs/oom-retry.md: declare `verify:` and run Spark with "
+                "`remediator spark-submit`)", None, size_veto)
     spec = (snapshot or {}).get("step_by") or {}
     tops = [model.mib(spec.get("ceiling"))] if spec.get("ceiling") else []
     origin = model.mib(sug.get("original") or sug.get("suggest_from"))
@@ -958,7 +959,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         certified = False
         hold = None
         if proof:
-            outputs = _outputs(conn, ids.job_id, ledger.now(conn), log)
+            outputs = verification.for_run(
+                _outputs(conn, ids.job_id, ledger.now(conn), log), proof)
             w = _written(jt, ev, cls)
             ambiguous = cls["error_code"] in ("connection_lost", "commit_state_unknown")
             if (not verification.matches(outputs, proof) or proof["result"] != "pristine"
@@ -996,6 +998,11 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         log(f"judged {app} -> {cls['error_code']}"
             f"{'/' + cls['failure_mode'] if cls.get('failure_mode') else ''}"
             f" (failure_id={fid})")
+        if not proof and any(o.get("verify") for o in
+                             _outputs(conn, ids.job_id, ledger.now(conn), log) or []):
+            log("this task declares `verify:` but this attempt was not verified: run Spark "
+                "with `remediator spark-submit -- …` where `spark-submit` was "
+                "(docs/verification.md#quick-start)")
         earlier = ledger.get_decision(conn, fid)
         if earlier:
             log(f"already decided (decision_id={earlier['decision_id']}): {earlier['action']}")
@@ -1019,7 +1026,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         # Re-run safety: asked only when a re-run is what would happen next.
         rerun = _rerun_safety(conn, ids.job_id, as_of, log)
         safety = (rerun or {}).get("rerun_safe", shadow.UNKNOWN)
-        snapshot = _outputs(conn, ids.job_id, as_of, log)
+        snapshot = verification.for_run(_outputs(conn, ids.job_id, as_of, log), proof)
         refused = note = write_seen = None
         if proof and snapshot != outputs:
             stop = "output declaration changed during verification"

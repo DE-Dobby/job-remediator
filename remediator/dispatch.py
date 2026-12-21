@@ -39,6 +39,7 @@ def target(row):
 
 
 def evidence(run, row, outputs):
+    outputs = verification.for_run(outputs, row.get("verification"))
     if outputs is None or outputs != row["output_snapshot"]:
         return False, "output declaration missing or changed since judgment"
     jt = jobtypes.get(run.job_type)

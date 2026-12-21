@@ -1,5 +1,118 @@
 # Verify declared loads and reconcile uncertain writes
 
+## Quick start
+
+For a task whose Spark job writes one new Iceberg table per input. You declare it once;
+every later run resolves its own table and expected rows. With this in place a run that
+runs out of memory is retried with more, and only counts as done when its output is exactly
+what was expected ([memory retry](oom-retry.md)).
+
+**1. Install** where tasks run, and create the ledger:
+
+```sh
+pip install "job_remediator-0.1.0-py3-none-any.whl[airflow,iceberg]"   # docs/install.md
+remediator db-init --create-db
+```
+
+**2. Settings** for every Airflow process (scheduler, DAG processor, workers), then restart:
+
+```sh
+export REMEDIATOR_DB_DSN=postgresql://user@host:5432/ops
+export REMEDIATOR_POLICY=act
+export REMEDIATOR_POLICY_INCLUDE=orders                 # your DAG ids
+export REMEDIATOR_HISTORY_URL=http://history:18080/api/v1   # Spark event logs must be on
+export REMEDIATOR_AIRFLOW_API_URL=http://airflow:8080
+export REMEDIATOR_AIRFLOW_API_USER=remediator
+export REMEDIATOR_AIRFLOW_API_PASSWORD=...              # from your secret store
+export REMEDIATOR_OOM_RETRY_MAX=8g                      # optional: the largest memory a retry may use
+export PYICEBERG_CATALOG__LAKE__TYPE=rest               # the catalog Spark writes to, as `lake`
+export PYICEBERG_CATALOG__LAKE__URI=http://catalog:8181
+```
+
+And in `$AIRFLOW_HOME/config/airflow_local_settings.py`:
+
+```python
+def task_policy(task):
+    from remediator.adapters import airflow_policy
+    airflow_policy.task_policy(task)
+```
+
+**3. Declare the task, once.** `job_outputs.yaml` (it lists every declared task):
+
+```yaml
+jobs:
+  - workflow_id: orders          # dag_id
+    task_id: load
+    external_writes: none        # your statement: the task writes nothing but this table
+    outputs:
+      - identifier: lake.sales.orders_{ds_nodash}
+        verify:
+          expected: /data/manifests/orders_{ds}.json
+          create_like: lake.sales.orders_template   # an empty table with the right columns
+```
+
+```sh
+remediator declare-outputs job_outputs.yaml
+```
+
+**4. Your upstream step writes the manifest** for each date, from the source data, never
+from the output:
+
+```json
+{"rows": [{"shop": "a", "total": 120}, {"shop": "b", "total": 75}]}
+```
+
+**5. The task.** Put `remediator spark-submit --` where `spark-submit` was, and give the
+task at least one retry:
+
+```python
+BashOperator(task_id="load", retries=1,
+             bash_command="remediator spark-submit -- --master spark://master:7077 "
+                          "/jobs/orders.py {{ ds }}")
+```
+
+In the job, write the final result to the run's table, with one `append()`, after
+everything else:
+
+```python
+result.writeTo(os.environ["JR_TARGET"]).append()
+```
+
+**6. Check before running**, where the tasks run:
+
+```sh
+remediator doctor --task orders.load --date 2026-03-01
+```
+
+Every `FAIL` and `warn` line says what is missing and what to do. A run that is held prints
+the same reason in its task log, after `submission held:`.
+
+## What a `verify:` declaration covers
+
+| | |
+|---|---|
+| Output | one Iceberg table per input, new and empty before the run, written by one final append. Partitions of a shared table, overwrite, merge, files and JDBC tables are **not** verified this way (a PostgreSQL batch table has its own [explicit form](#receipt-free-postgresql-example)) |
+| Submission | `remediator spark-submit` or `spark_submit.submit`, client mode. A `.py` application writing with `df.writeTo(...).append()` needs no other code; any other job must set `snapshot-property.jr-request` to `$JR_REQUEST` itself |
+| `identifier` | `catalog.namespace.table` with at least one of `{ds}`, `{ds_nodash}`, `{run_id}`, `{conf.NAME}`, `{params.NAME}` |
+| `expected` | an absolute path to a JSON file with `rows` or `digest` (and optionally `version`), or `module:function` called with the placeholder values, returning either. The path takes the same placeholders |
+| `version` | optional. When given (here or in the manifest) the job must also set `snapshot-property.jr-input` to `$JR_INPUT_VERSION` |
+| `create_like` | optional. Without it your upstream step creates the empty table |
+| `seconds` | optional, 25: the time limit of each verification read |
+
+Everything else (`kind`, `write_mode`, `rerun_safe: "no"`, `commit_check`, `write_evidence`,
+`scheduler`) is filled in.
+
+Each run fills the placeholders from its own context, so runs of one task may overlap; no
+`max_active_runs=1` and no reload between runs. Two runs that resolve to **one** table (the
+same date triggered twice) cannot both be verified: the second is held. A missing value,
+an unreadable manifest, a table that already has data or a manifest changed between
+attempts hold the run too; nothing is guessed. After fixing a setup problem, clear the task.
+
+`{ds}` is the run's logical date (UTC); a manual trigger without one has no `{ds}`. A
+`BashOperator` has the date and run id from Airflow's own variables; other values are
+passed as `--var conf.day={{ dag_run.conf['day'] }}`. A job that produced no rows on purpose
+prints `JR_EMPTY <request> <version or ->`, as [below](#airflow-task-and-driver).
+
 Run `remediator db-init` before upgrading all workers and judges. Migration 27
 adds attempt evidence and reserves each exclusive Iceberg table. Migration 28
 adds the optional PostgreSQL batch table. The wrapper now requires the ledger
@@ -157,9 +270,9 @@ and the History Server. Keep the default hold on unjudged failures.
 The entry must read exactly like the one above apart from the names: in particular
 `rerun_safe: "no"`. With anything else the submission is held as `unverified`.
 
-A declaration belongs to a DAG task, and the file takes one entry per task. A task that
-gets a new table for each input therefore needs its declaration reloaded before every
-run, and its runs one at a time (`max_active_runs=1`).
+A declaration belongs to a DAG task, and the file takes one entry per task. With a fixed
+table name as here, a task that gets a new table for each input needs its declaration
+reloaded before every run, one run at a time: use [`verify:`](#quick-start) instead.
 
 ## Airflow task and driver
 

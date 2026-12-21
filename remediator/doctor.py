@@ -10,6 +10,8 @@ call to Airflow that could change something is a dry run.
     policy        REMEDIATOR_POLICY is a mode, and which DAGs and tasks it covers
     safety        outputs declared, notification channel, pauses
 
+`--task DAG_ID.TASK_ID` checks one task's output verification instead (taskcheck.py).
+
 Exit status 1 when anything is FAIL; warnings do not fail it.
 """
 from __future__ import annotations
@@ -237,12 +239,19 @@ def safety_checks(conn) -> list[Check]:
     return out
 
 
-def run(log=print) -> int:
-    """Run every check, print them, and return the exit status."""
+def run(log=print, task: str | None = None, date: str | None = None,
+        variables: dict | None = None) -> int:
+    """Run every check, print them, and return the exit status. With `task` (DAG_ID.TASK_ID),
+    check the ledger and whether that task is set up for a verified retry."""
     checks, conn = ledger_checks()
-    checks.append(history_check())
-    air, dags = airflow_checks()
-    checks += air + policy_checks(dags) + safety_checks(conn)
+    if task:
+        from remediator import taskcheck
+        if conn is not None and not any(c.level == FAIL for c in checks):
+            checks += taskcheck.checks(conn, task, date, variables)
+    else:
+        checks.append(history_check())
+        air, dags = airflow_checks()
+        checks += air + policy_checks(dags) + safety_checks(conn)
     if conn is not None:
         conn.close()
     for c in checks:

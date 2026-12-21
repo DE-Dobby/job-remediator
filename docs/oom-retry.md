@@ -11,6 +11,9 @@ retry with more memory. Every other rule and safety check still applies first: t
 [re-run safety](rerun-safety.md) gate, the kill switch and budgets, the attempt cap and,
 when a policy is in force, the judge.
 
+To set up the verification a retry needs, see the
+[quick start](verification.md#quick-start).
+
 ## When it retries
 
 All of these must hold, otherwise a person takes the run:

@@ -85,9 +85,10 @@ if sys.argv[1:2] == ["diagnose"] and (__name__ == "__main__" or
 import psycopg2
 import yaml
 
-from remediator import (commit_check, config, core, dbinit, demo, doctor, governor, jev_eval,
-                        jobtypes, kube, learn, ledger, model, notify, promotion, report, rules,
-                        sidejudge)
+from remediator import (commit_check, config, core, dbinit, declared, demo, doctor, governor,
+                        jev_eval, jobtypes, kube, learn, ledger, model,
+                        notify, promotion, report, rules, sidejudge,
+                        verification)
 from remediator.errors import JobNotFound
 from remediator.graph import cli as graph_cli
 from remediator.jobtypes import airflow_api
@@ -192,6 +193,36 @@ def reclassify(apply: bool) -> int:
     return 0
 
 
+def _verify_defaults(path: pathlib.Path, job: dict) -> None:
+    """Fill in what a `verify:` declaration does not have to say: verification works for one
+    kind of output only, so everything but the table and the expectation has one value."""
+    where = f"{path}: {job.get('task_id')}"
+    outputs = job.get("outputs") or []
+    if len(outputs) != 1:
+        raise ValueError(f"{where}: a task with verify declares exactly one output")
+    if job.get("external_writes") != "none":
+        raise ValueError(f"{where}: verify needs `external_writes: none`, your statement that "
+                         "the task writes nothing but this table")
+    job.setdefault("scheduler", config.SCHEDULER)
+    output = outputs[0]
+    bad = declared.problems(output["verify"])
+    if bad:
+        raise ValueError(f"{where}: {bad}")
+    for key, value in verification.SCOPE.items():
+        if key == "external_writes":
+            continue
+        given = output.get(key, value)
+        if isinstance(given, bool):            # a bare YAML yes/no, on/off
+            given = ("yes" if given else "no") if key == "rerun_safe" else (
+                "on" if given else "off")
+        if given != value:
+            raise ValueError(f"{where}: with verify, {key} must be {value!r} (or left out)")
+        output[key] = value
+    if not declared.placeholders(output.get("identifier") or ""):
+        raise ValueError(f"{where}: the table name needs a per-run placeholder such as "
+                         "{ds_nodash} or {run_id}: each input needs its own new table")
+
+
 def load_outputs(path: pathlib.Path) -> list[dict]:
     """Read the declared write targets file into the list ledger.sync_outputs() takes.
 
@@ -206,6 +237,8 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
         raise ValueError("review the draft before loading it")
     seen = set()
     for j in jobs:
+        if any(isinstance(o, dict) and "verify" in o for o in j.get("outputs") or []):
+            _verify_defaults(path, j)
         key = (j.get("scheduler"), j.get("workflow_id") or "", j.get("task_id"))
         if key in seen or j.get("external_writes", "unknown") not in (
                 "unknown", "none", "unsafe", "idempotent"):
@@ -224,6 +257,9 @@ def load_outputs(path: pathlib.Path) -> list[dict]:
             # YAML reads a bare yes/no as a boolean.
             if isinstance(o.get("rerun_safe"), bool):
                 o["rerun_safe"] = "yes" if o["rerun_safe"] else "no"
+            if (o.get("kind") == "iceberg_table" and "verify" not in o
+                    and declared.placeholders(str(o.get("identifier") or ""))):
+                raise ValueError(f"{where}: a table name with {{...}} needs `verify:`")
             if o.get("kind") not in kinds or not o.get("identifier"):
                 raise ValueError(f"{where}: an output needs kind ({', '.join(kinds)}) "
                                  f"and identifier")
@@ -652,9 +688,15 @@ def main(argv: list[str] | None = None) -> int:
                                      "what each answered")
     n.add_argument("--channel", choices=["log", *notify.CHANNELS],
                    help="only this channel, even when REMEDIATOR_NOTIFY does not name it")
-    sub.add_parser("doctor", help="check the ledger, its migrations, the History Server, "
-                                  "Airflow's API and the policy's scope; print the fix for "
-                                  "what is wrong")
+    p = sub.add_parser("doctor", help="check the ledger, its migrations, the History Server, "
+                                      "Airflow's API and the policy's scope; print the fix for "
+                                      "what is wrong")
+    p.add_argument("--task", metavar="DAG_ID.TASK_ID",
+                   help="instead: is this task set up so each run's output is verified?")
+    p.add_argument("--date", help="with --task: the logical date to fill {ds} with "
+                                  "(YYYY-MM-DD, default today)")
+    p.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
+                   help="with --task: a value for a placeholder, e.g. conf.day=2026-01-01")
     p = sub.add_parser("report", help="the last N days from the ledger: errors by type, "
                                       "decisions, blocks and why, re-run success rate, jobs "
                                       "without declared outputs, overrides and pauses")
@@ -849,7 +891,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "notify":
         return notify_command(args)
     if args.cmd == "doctor":
-        return doctor.run()
+        given = dict(v.split("=", 1) for v in args.var if "=" in v)
+        return doctor.run(task=args.task, date=args.date, variables=given)
     if args.cmd == "report":
         try:
             conn = ledger.connect()

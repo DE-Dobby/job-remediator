@@ -27,6 +27,7 @@ airflow_log.blocked().
 from __future__ import annotations
 
 import collections
+import configparser
 import json
 import os
 import pathlib
@@ -39,7 +40,7 @@ import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 
-from remediator import config, core, input_size, verification as checks
+from remediator import config, core, declared as declarations_of, input_size, verification as checks
 from remediator.jobtypes import tasklog
 
 # spark-submit's own options that take a value, and the ones that do not
@@ -304,11 +305,20 @@ def use_task_log() -> None:
 
 
 def _airflow_log_dir() -> str | None:
+    """Airflow's log directory, read from its settings file.
+
+    Not `import airflow`: inside a task the metadata database is refused, so the import
+    fails half way and leaves the process unable to import what comes after it.
+    """
+    home = os.path.expanduser(os.environ.get("AIRFLOW_HOME") or "~/airflow")
+    parser = configparser.ConfigParser(interpolation=None)
     try:
-        from airflow.configuration import conf
-        return conf.get("logging", "base_log_folder")
-    except Exception:                          # noqa: BLE001 - Airflow is optional here
-        return None
+        parser.read(os.environ.get("AIRFLOW_CONFIG") or os.path.join(home, "airflow.cfg"))
+        folder = parser.get("logging", "base_log_folder", fallback=None)
+    except (OSError, UnicodeError, configparser.Error):
+        folder = None
+    folder = os.path.expanduser(os.path.expandvars(folder or os.path.join(home, "logs")))
+    return folder if os.path.isdir(folder) else None
 
 
 @dataclass
@@ -365,10 +375,26 @@ def _history(name: str, app_id: str | None, tail: str, url: str, emit, verified=
     return {**hist, "write_evidence": writes}
 
 
+def _launcher(folder: str, program: str, cmd_args: list, target: str, extra: dict) -> list:
+    """For a local .py application, run it through observed_append.py, which puts this
+    submission's request id on the job's append to `target`. Other submissions are left as
+    they are: the job sets snapshot-property.jr-request itself."""
+    resource = parse(cmd_args).resource
+    if not (pathlib.Path(program).name == "spark-submit" and resource
+            and resource[0].endswith(".py") and pathlib.Path(resource[0]).is_file()):
+        return cmd_args
+    extra["JR_OBSERVATION_FILE"] = str(pathlib.Path(folder) / "append.jsonl")
+    extra["JR_OBSERVATION_TARGET"] = target
+    # Preserve Spark's default application name and the driver's import path.
+    script = pathlib.Path(folder) / pathlib.Path(resource[0]).name
+    script.write_bytes(pathlib.Path(__file__).with_name("observed_append.py").read_bytes())
+    return [*cmd_args[:-len(resource)], str(script), *resource]
+
+
 def submit(job: str | None, args: list[str], context=None, *, spark_submit: str | None = None,
            history_url: str | None = None, echo: bool = True, env=None, run=None,
            emit=_emit, verification=None, expected_rows=None, input_rows=None,
-           **given) -> Result:
+           variables=None, **given) -> Result:
     """Run spark-submit with the remediator's settings applied for this job and attempt.
 
     Named submissions need a readable ledger for output declarations. Check Result.ok for
@@ -387,6 +413,8 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
         run: a core.RunIdentity, instead of reading one.
         emit: where log lines go (default: print, which an Airflow task logs).
         verification: optional final append contract (docs/verification.md).
+        variables: {name: value} for the placeholders of a `verify:` declaration, beyond
+            those the run itself gives (ds, run_id, conf.*, params.*).
         expected_rows: independent post-filter count for a declared Iceberg append.
         input_rows: the row count of the complete input, measured before this run
             (default: REMEDIATOR_INPUT_ROWS if set). It is written into the task log
@@ -401,16 +429,23 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     run = run or identity(job, context, **given)
     name = run.job
     declarations = []
+    by_declaration = False
+    if verification is None and run.identified:
+        try:
+            by_declaration = checks.declared_verification(run)
+        except Exception:                      # noqa: BLE001 - overrides_for says why
+            pass
+    verifying = verification is not None or by_declaration
     if expected_rows is not None and (type(expected_rows) is not int or expected_rows < 0
-                                      or verification is not None or not run.identified):
+                                      or verifying or not run.identified):
         raise checks.ContractRequired("expected_rows needs a named ordinary load and nonnegative count")
     try:
-        settings = (core.overrides_for(run, log=emit, verifying=True) if verification is not None
+        settings = (core.overrides_for(run, log=emit, verifying=True) if verifying
                     else core.overrides_for(run, log=emit, declarations=declarations))
     except checks.ContractRequired:
         raise
     except Exception as exc:                   # noqa: BLE001
-        if verification is not None or run.identified:
+        if verifying or run.identified:
             raise checks.ContractRequired("submission held: output declarations unavailable") from exc
         emit(f"remediator: could not read overrides, submitting as given "
              f"({type(exc).__name__}: {exc})")
@@ -433,17 +468,30 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
     with closing(checks.Reader()) as reader, ExitStack() as scratch:
         batch_path = observation_path = None
         proof = None
-        if verification is not None:
+        if verifying:
             try:
-                proof = checks.prepare(run, verification, cfg.get("deploy_mode"), reader)
+                proof = checks.prepare(
+                    run, verification, cfg.get("deploy_mode"), reader,
+                    declarations_of.variables(run, context, env, variables)
+                    if by_declaration else None)
                 extra["JR_REQUEST"] = proof["request"]
                 if checks.atomic_batch.is_atomic(proof):
                     folder = scratch.enter_context(tempfile.TemporaryDirectory())
                     batch_path = extra["JR_RESULT_FILE"] = os.path.join(folder, "result.json")
+                elif by_declaration:
+                    # What the job needs to know about this run, without new arguments
+                    extra["JR_TARGET"] = proof["contract"]["target"]
+                    extra["JR_INPUT_VERSION"] = proof["contract"]["version"] or "-"
+                    folder = scratch.enter_context(tempfile.TemporaryDirectory())
+                    cmd_args = _launcher(folder, program, cmd_args, extra["JR_TARGET"], extra)
+                    emit(f"remediator: verifying this run's output in {extra['JR_TARGET']}")
             except checks.ContractRequired:
                 raise
             except Exception as exc:
-                emit(f"remediator: output unverified, submission held ({type(exc).__name__})")
+                why = (str(exc) if isinstance(exc, declarations_of.Held) else
+                       f"{type(exc).__name__}: check the ledger and catalog settings "
+                       "(`remediator doctor --task`)")
+                emit(f"remediator: output unverified, submission held: {why}")
                 emit(f"spark-submit {name}: rc=1 0s")
                 core.record_attempt(run, settings, succeeded=False, log=emit)
                 return Result(1, 0, settings, [])
@@ -455,17 +503,12 @@ def submit(job: str | None, args: list[str], context=None, *, spark_submit: str 
                 core.record_attempt(run, settings, succeeded=False, log=emit)
                 raise
             extra["JR_REQUEST"] = declared["request"]
-            resource = parse(cmd_args).resource
-            if (expected_rows is None and pathlib.Path(program).name == "spark-submit"
-                    and resource and resource[0].endswith(".py") and pathlib.Path(resource[0]).is_file()):
+            if expected_rows is None:
                 folder = scratch.enter_context(tempfile.TemporaryDirectory())
-                observation_path = pathlib.Path(folder) / "append.jsonl"
-                extra["JR_OBSERVATION_FILE"] = str(observation_path)
-                extra["JR_OBSERVATION_TARGET"] = declared["contract"]["target"]
-                # Preserve Spark's default application name and the driver's import path.
-                script = pathlib.Path(folder) / pathlib.Path(resource[0]).name
-                script.write_bytes(pathlib.Path(__file__).with_name("observed_append.py").read_bytes())
-                cmd_args = [*cmd_args[:-len(resource)], str(script), *resource]
+                cmd_args = _launcher(folder, program, cmd_args, declared["contract"]["target"],
+                                     extra)
+                if "JR_OBSERVATION_FILE" in extra:
+                    observation_path = pathlib.Path(extra["JR_OBSERVATION_FILE"])
         command = [program, *cmd_args]
         emit(f"spark-submit {name}: running {shlex.join(command[:1] + _safe(cmd_args))}")
         started, kept, rc = time.monotonic(), collections.deque(maxlen=KEEP_LINES), None
@@ -599,6 +642,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--no-echo", action="store_true", help="do not print the driver's output")
     ap.add_argument("--input-rows", type=int, help="rows of the complete input, counted before "
                     "the run (default: REMEDIATOR_INPUT_ROWS)")
+    ap.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
+                    help="a value for a placeholder of a `verify:` declaration, such as "
+                         "conf.day={{ dag_run.conf['day'] }} (repeatable)")
     ap.add_argument("--workflow-id", help="dag_id, outside Airflow's own variables")
     ap.add_argument("--task-id")
     ap.add_argument("--run-id")
@@ -608,9 +654,13 @@ def main(argv: list[str]) -> int:
     rest = a.args[1:] if a.args[:1] == ["--"] else a.args
     if not rest:
         ap.error("give spark-submit's arguments after --")
+    pairs = [v.partition("=") for v in a.var]
+    if not all(name and eq for name, eq, _ in pairs):
+        ap.error("--var takes NAME=VALUE")
     res = submit(a.job, rest, spark_submit=a.spark_submit, history_url=a.history_url,
                  echo=not a.no_echo, input_rows=a.input_rows, workflow_id=a.workflow_id, task_id=a.task_id,
-                 run_key=a.run_id, attempt=a.try_number)
+                 run_key=a.run_id, attempt=a.try_number,
+                 variables={name: value for name, _, value in pairs})
     return 1 if res.rc is None else res.rc
 
 

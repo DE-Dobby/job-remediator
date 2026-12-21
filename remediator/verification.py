@@ -15,7 +15,9 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from remediator import atomic_batch, config, ledger
+import psycopg2.errors
+
+from remediator import atomic_batch, config, declared, ledger
 
 SCOPE = {
     "kind": "iceberg_table",
@@ -275,7 +277,8 @@ def inspect_table(proof):
     summary = snap.summary.additional_properties
     if (
         summary.get("jr-request") != proof["request"]
-        or summary.get("jr-input") != spec["version"]
+        # A declaration without a version binds the input through the expected output alone
+        or (spec["version"] is not None and summary.get("jr-input") != spec["version"])
         or not proof.get("app")
         or summary.get("spark.app.id") != proof["app"]
         or summary.get("app-id", proof["app"]) != proof["app"]
@@ -427,7 +430,18 @@ def save(conn, ids, run, proof, reserve=False):
     conn.commit()
 
 
+def for_run(outputs, proof):
+    """The declared outputs as they read for this proof's run: a `verify:` declaration names
+    its table with placeholders, and each run's proof holds what they were filled with."""
+    template = (proof or {}).get("template")
+    target = template and proof["contract"].get("target")
+    if not target or outputs is None:
+        return outputs
+    return [dict(o, identifier=target) if o["identifier"] == template else o for o in outputs]
+
+
 def matches(outputs, proof):
+    outputs = for_run(outputs, proof)
     return (
         len(outputs or []) == 1
         and outputs == proof["outputs"]
@@ -487,80 +501,161 @@ def execution_checked(conn, ids, run):
         return cur.fetchone() is not None
 
 
-def prepare(run, contract, deploy_mode, reader):
+def declared_verification(run) -> bool:
+    """True when this task's declaration has `verify:`, so every run is verified."""
+    with closing(ledger.connect()) as conn:
+        ids = ledger.ensure_run(conn, run)
+        return any(o.get("verify") for o in ledger.job_outputs(conn, ids.job_id, ledger.now(conn)))
+
+
+def prepare(run, contract, deploy_mode, reader, variables=None):
+    """Admit one verified submission: reserve the attempt, resolve the contract (from the
+    declaration when `contract` is None) and require the target to be untouched.
+
+    Raises:
+        declared.Held: the reason the submission may not be made. It is stored with the
+            attempt, so the judgment of the failure says it too.
+    """
     from dataclasses import replace
 
     with closing(ledger.connect()) as conn:
         ids = ledger.ensure_run(conn, run)
         outputs = ledger.job_outputs(conn, ids.job_id, ledger.now(conn))
+        previous = None
+        if run.attempt > 1:
+            previous = ledger.verification_for(conn, ids, replace(run, attempt=run.attempt - 1))
+        # An attempt whose preflight failed never started spark-submit and wrote nothing
+        unstarted = run.attempt == 1 or bool(previous and previous.get("never_started"))
         proof = {
             "request": uuid.uuid4().hex,
             "outputs": outputs,
             "result": "unverified",
             "contract": {},
         }
+        if unstarted:
+            proof["never_started"] = True
         save(conn, ids, run, proof, reserve=True)
-        atomic = contract.get("target") == atomic_batch.TARGET
-        identity = "business_key" if atomic else "table_uuid"
-        if (
-            deploy_mode != "client"
-            or config.commit_check_command("iceberg")
-            or run.attempt < 1
-            or run.job_kind != "batch"
-            or run.job_type != "spark"
-            or run.generation
-            or set(contract)
-            != {
-                "run_key",
-                "version",
-                "target",
-                identity,
-                "expected",
-                "seconds",
-                "exclusive_final_append",
-            }
-            or contract["run_key"] != run.run_key
-            or contract["exclusive_final_append"] is not True
-            or type(contract["seconds"]) is not int
-            or not 2 <= contract["seconds"] <= 120
-            or not all(
-                isinstance(contract[k], str) and contract[k].strip()
-                for k in ("version", "target", identity, "expected")
-            )
-            or not re.fullmatch("[0-9a-f]{64}", contract["expected"])
-            or (not atomic and len(contract["target"].split(".")) < 3)
-            or (atomic and contract["expected"] == digest([]))
-        ):
-            raise ValueError("invalid verification contract")
-        active_budget(contract["seconds"])
-        proof["contract"] = dict(contract)
-        if not matches(outputs, proof):
-            raise ValueError("one reviewed exclusive output required")
-        if run.attempt > 1:
-            prev = ledger.verification_for(conn, ids, replace(run, attempt=run.attempt - 1))
-            if (
-                not execution_checked(conn, ids, run)
-                or not prev
-                or prev["contract"] != contract
-                or prev["outputs"] != outputs
-            ):
-                raise ValueError("retry not checked or contract changed")
-            # The preflight below rechecks the same table after the receipt.
-            if atomic:
-                if not atomic_batch.retryable(prev):
-                    raise ValueError("batch no longer pending")
-            elif prev.get("authority"):
-                if not receipt_matches(prev):
-                    raise ValueError("final receipt unavailable")
-            elif prev.get("prewrite") not in ("no_write_query", "write_stage_not_started"):
-                raise ValueError("missing pre-write proof")
-        if atomic:
-            if atomic_batch.read(proof) not in ("pristine", "equivalent batch"):
-                raise ValueError("conflicting business key")
-        elif reader.read(proof, preflight=True) != "pristine":
-            raise ValueError("target not pristine or unavailable")
-        save(conn, ids, run, proof)
-        return proof
+        try:
+            template = None
+            declaring = [o for o in outputs if o.get("verify")]
+            if declaring:
+                if contract is not None:
+                    raise declared.Held("this task's declaration has `verify:`: remove the "
+                                        "verification= argument from the call")
+                if len(outputs) != 1:
+                    raise declared.Held(f"a `verify:` task declares exactly one output, not "
+                                        f"{len(outputs)}")
+                template = declaring[0]["identifier"]
+                contract = declared.build(run, declaring[0]["verify"], template, variables or {})
+                outputs = for_run(outputs, {"template": template, "contract": contract})
+            admitted = dict(proof, outputs=outputs)
+            if template:
+                admitted["template"] = template
+                if unstarted:                  # one run per table; its retries keep it
+                    admitted["reserves"] = contract["target"]
+            _admit(run, contract, deploy_mode, admitted, outputs)
+            if not unstarted:
+                if (
+                    not execution_checked(conn, ids, run)
+                    or not previous
+                    or previous["contract"] != contract
+                    or previous["outputs"] != outputs
+                ):
+                    raise declared.Held(
+                        "retry not checked or contract changed: the expected output, input "
+                        "version, table or declaration differs from the previous attempt, or "
+                        "the retry did not pass the pre-execute check (the cluster policy in "
+                        "act mode, or pre_execute=before_retry)")
+                # The preflight below rechecks the same table after the receipt.
+                if atomic_batch.is_atomic(admitted):
+                    if not atomic_batch.retryable(previous):
+                        raise declared.Held("batch no longer pending")
+                elif previous.get("authority"):
+                    if not receipt_matches(previous):
+                        raise declared.Held("final receipt unavailable")
+                elif previous.get("prewrite") not in ("no_write_query", "write_stage_not_started"):
+                    raise declared.Held(
+                        "missing pre-write proof: nothing shows the previous attempt stopped "
+                        "before its write (REMEDIATOR_HISTORY_URL and Spark event logs)")
+            if atomic_batch.is_atomic(admitted):
+                if atomic_batch.read(admitted) not in ("pristine", "equivalent batch"):
+                    raise declared.Held("conflicting business key")
+            else:
+                seen = reader.read(admitted, preflight=True)
+                if seen != "pristine":
+                    raise declared.Held(_not_pristine(contract["target"], seen))
+            admitted.pop("never_started", None)
+            try:
+                save(conn, ids, run, admitted)
+            except psycopg2.errors.UniqueViolation:
+                conn.rollback()
+                raise declared.Held(
+                    f"another run already uses the table {contract['target']}: give each "
+                    "input its own table (put {ds_nodash} or {run_id} in the name)") from None
+        except declared.Held as exc:
+            proof["result"] = str(exc)
+            save(conn, ids, run, proof)
+            raise
+        return admitted
+
+
+def _not_pristine(target: str, seen: str) -> str:
+    if seen in (UNAVAILABLE, "verification unavailable"):
+        return (f"the table {target} cannot be read: it must exist and the catalog settings "
+                "(PYICEBERG_CATALOG__*) must be set where the task runs")
+    return (f"the table {target} is not new and empty ({seen}): each input needs its own "
+            "table (put {ds_nodash} or {run_id} in the name)")
+
+
+def _admit(run, contract, deploy_mode, proof, outputs) -> None:
+    """The conditions on the submission itself, each with its own reason."""
+    atomic = contract.get("target") == atomic_batch.TARGET
+    identity = "business_key" if atomic else "table_uuid"
+    keys = {"run_key", "version", "target", identity, "expected", "seconds",
+            "exclusive_final_append"}
+
+    def require(ok, why):
+        if not ok:
+            raise declared.Held(why)
+
+    require(deploy_mode == "client", "verification needs client deploy mode")
+    require(not config.commit_check_command("iceberg"),
+            "REMEDIATOR_COMMIT_CHECK_ICEBERG is set: verification uses the built-in check, "
+            "unset it")
+    require(run.attempt >= 1 and run.job_kind == "batch" and run.job_type == "spark"
+            and not run.generation, "only one batch Spark submission per task can be verified")
+    require(set(contract) == keys,
+            f"the verification contract needs exactly the keys {', '.join(sorted(keys))}")
+    require(contract["run_key"] == run.run_key,
+            "verification.run_key must be this run's id (context['run_id'])")
+    require(contract["exclusive_final_append"] is True,
+            "verification.exclusive_final_append must be True")
+    require(type(contract["seconds"]) is int and 2 <= contract["seconds"] <= 120,
+            "verification.seconds must be a whole number from 2 to 120")
+    text = ["target", identity, "expected"]
+    if "template" not in proof or contract["version"] is not None:
+        text.append("version")
+    for k in text:
+        require(isinstance(contract[k], str) and contract[k].strip(),
+                f"verification.{k} is empty")
+    require(re.fullmatch("[0-9a-f]{64}", contract["expected"]),
+            "verification.expected must be remediator.verification.digest(rows)")
+    require(atomic or len(contract["target"].split(".")) >= 3,
+            "verification.target must be catalog.namespace.table")
+    require(not (atomic and contract["expected"] == digest([])),
+            "an empty batch cannot be verified")
+    active_budget(contract["seconds"])
+    proof["contract"] = dict(contract)
+    require(len(outputs or []) == 1,
+            f"this task needs exactly one declared output, found {len(outputs or [])}: load "
+            "it with `remediator declare-outputs`, then `remediator doctor --task`")
+    require(outputs[0]["identifier"] == contract["target"],
+            f"the contract's target {contract['target']} is not the declared output "
+            f"{outputs[0]['identifier']}")
+    scope = atomic_batch.SCOPE if atomic else SCOPE
+    wrong = [f"{k}: {v!r}" for k, v in scope.items() if outputs[0].get(k) != v]
+    require(not wrong, f"the declared output must say {', '.join(wrong)}")
+    require(matches(outputs, proof), "output declaration changed")
 
 
 def finish_batch(run, proof, history, path, emit):
@@ -618,7 +713,7 @@ def finish(run, proof, app, rc, emit, lines, history, reader, batch_path=None):
         if result == "pristine" and rc == 0:
             result = "missing output"
             if proof["contract"]["expected"] == digest([]):
-                marker = f"JR_EMPTY {proof['request']} {proof['contract']['version']}"
+                marker = f"JR_EMPTY {proof['request']} {proof['contract']['version'] or '-'}"
                 result = "complete" if app and marker in lines else "empty input unverified"
         proof["result"] = result
         if result == "complete":

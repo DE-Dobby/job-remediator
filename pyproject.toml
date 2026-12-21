@@ -28,7 +28,7 @@ kubernetes = ["kubernetes>=28"]
 # The built-in commit check for Iceberg tables (remediator/iceberg_check.py). A REST
 # catalog needs nothing more; a SQL catalog also needs PyIceberg's own extras, e.g.
 # "pyiceberg[sql-postgres,pyarrow]" (docs/rerun-safety.md).
-iceberg = ["pyiceberg>=0.12"]
+iceberg = ["pyiceberg>=0.12", "pyarrow>=17"]
 # Training the small classifier's logistic model (`remediator model train`,
 # docs/classifier.md). Scoring, the counts baseline and the stored features need nothing.
 model = ["scikit-learn>=1.4"]

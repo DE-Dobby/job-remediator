@@ -7,6 +7,14 @@ All notable changes are listed here. The format follows
 
 ### Added
 
+- [`verify:` declarations](docs/verification.md#quick-start): declare a task's output
+  verification once, with a table name such as `lake.sales.orders_{ds_nodash}`; each run
+  resolves its own table and expected rows. `remediator doctor --task DAG.TASK` says what
+  is missing, and a held submission now states its reason. Run `remediator db-init`
+  (migration 32). The `iceberg` extra now installs PyArrow.
+- Fixed: `remediator spark-submit` run by a BashOperator stopped with
+  `REMEDIATOR_AIRFLOW_LOG_DIR is not set`, because Airflow cannot be imported there. The
+  log directory is now read from Airflow's settings file.
 - [Input row counts](docs/classifier.md#measuring-the-input) can refine retry
   scores when the effect of batch size holds up on later, verified examples.
 - [Bounded recovery](docs/partitioned.md) stages separately authorized

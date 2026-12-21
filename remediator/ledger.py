@@ -1160,14 +1160,16 @@ def job_outputs(conn, job_id: int, at) -> list[dict]:
     commit_check, write_evidence}], in a fixed order."""
     with conn.cursor() as cur:
         cur.execute("""SELECT ds.kind, ds.identifier, o.rerun_safe, o.commit_check,
-                              o.write_evidence, o.external_writes, o.write_mode, extract(epoch FROM o.valid_from)
+                              o.write_evidence, o.external_writes, o.write_mode, extract(epoch FROM o.valid_from),
+                              to_jsonb(o)->'verify'
                        FROM job_output o JOIN dataset ds USING (dataset_id)
                        WHERE o.job_id = %s AND o.source = 'declared' AND o.valid_from <= %s
                          AND (o.valid_to IS NULL OR o.valid_to > %s)
                        ORDER BY ds.kind, ds.identifier""", (job_id, at, at))
         rows = [{"kind": k, "identifier": i, "rerun_safe": s, "commit_check": c,
                  "write_evidence": w, "external_writes": e, "write_mode": m,
-                 "revision": str(t)} for k, i, s, c, w, e, m, t in cur.fetchall()]
+                 "revision": str(t), **({"verify": v} if v else {})}
+                for k, i, s, c, w, e, m, t, v in cur.fetchall()]
     conn.commit()
     return rows
 
@@ -1202,9 +1204,9 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
                 want[(job_id, cur.fetchone()[0])] = (
                     o.get("write_mode") or "unknown", o.get("rerun_safe") or "unknown",
                     o.get("commit_check"), o.get("write_evidence") or "on",
-                    j.get("external_writes", "unknown"))
+                    j.get("external_writes", "unknown"), o.get("verify"))
         cur.execute("""SELECT job_id, dataset_id, valid_from, write_mode, rerun_safe, commit_check,
-                              write_evidence, external_writes
+                              write_evidence, external_writes, to_jsonb(job_output)->'verify'
                        FROM job_output WHERE source = 'declared' AND valid_to IS NULL""")
         for job_id, dataset_id, valid_from, *props in cur.fetchall():
             if want.get((job_id, dataset_id)) == tuple(props):
@@ -1215,12 +1217,13 @@ def sync_outputs(conn, declared: list[dict]) -> dict:
                            WHERE job_id = %s AND dataset_id = %s AND source = 'declared'
                              AND valid_from = %s""", (job_id, dataset_id, valid_from))
             stats["closed"] += 1
-        for (job_id, dataset_id), (mode, safe, check, evidence, external) in want.items():
+        for (job_id, dataset_id), (mode, safe, check, evidence, external, verify) in want.items():
             cur.execute("""INSERT INTO job_output (job_id, dataset_id, valid_from, source,
                                                    write_mode, rerun_safe, commit_check,
-                                                   write_evidence, external_writes)
-                           VALUES (%s,%s, now(), 'declared', %s,%s,%s,%s,%s)""",
-                        (job_id, dataset_id, mode, safe, check, evidence, external))
+                                                   write_evidence, external_writes, verify)
+                           VALUES (%s,%s, now(), 'declared', %s,%s,%s,%s,%s,%s)""",
+                        (job_id, dataset_id, mode, safe, check, evidence, external,
+                         json.dumps(verify) if verify else None))
             stats["opened"] += 1
     conn.commit()
     return stats

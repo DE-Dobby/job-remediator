@@ -68,7 +68,7 @@ remediator db-init --create-db
 
 ```
 database created: ops on host:5432
-ops on host:5432: schema created, 28 migration(s) run, 55 error types, 67 rules
+ops on host:5432: schema created, 29 migration(s) run, 55 error types, 67 rules
 ```
 
 - **Where.** `--dsn` (a libpq connection string or URL), else `REMEDIATOR_DB_DSN`, else

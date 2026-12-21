@@ -116,7 +116,9 @@ remediator spark-submit --job orders_daily -- \
     --master local[4] --driver-memory 2g /opt/jobs/orders.py --date {{ ds }}
 ```
 
-The wrapper also checks [declared append results](verification.md). Always check the wrapper result.
+The wrapper also checks [declared append results](verification.md), and verifies each run's
+output exactly for a task declared with [`verify:`](verification.md#quick-start). Always check
+the wrapper result.
 
 What it does, in order:
 
