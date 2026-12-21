@@ -178,3 +178,167 @@ def test_equal_values_of_different_types_cannot_hide_verifier_mutation(before, a
 
     with pytest.raises(p.Blocked):
         recover([[2, before]], verify=verify)
+
+
+# ---------------------------------------------------------------- consistent messages
+
+@pytest.mark.parametrize("raised", [RuntimeError("source detail"), p.Blocked("source detail"),
+                                    KeyError("source detail")])
+@pytest.mark.parametrize("where", ["source", "process", "verify", "authorize"])
+def test_callback_errors_of_any_kind_read_the_same_and_leak_nothing(where, raised):
+    def fail(*args):
+        raise raised
+
+    def broken(rows):
+        yield from rows
+        fail()
+
+    options = {"source": {"rows": broken(ROWS)}, "process": {"process": broken},
+               "verify": {"verify": fail}, "authorize": {"authorize": fail}}
+    with pytest.raises(p.Blocked) as error:
+        recover(**options[where])
+    message = str(error.value)
+    assert "source detail" not in message and where in message
+    assert error.value.__cause__ is None
+
+
+def test_our_own_refusals_keep_their_clear_messages():
+    with pytest.raises(p.Blocked, match="too many rows"):
+        recover(ROWS + [(9, 9), (10, 10)])
+    with pytest.raises(p.Blocked, match="duplicate row key"):
+        recover(ROWS + [ROWS[0]])
+    with pytest.raises(p.Blocked, match="not authorized"):
+        recover(authorize=lambda: False)
+
+
+# ---------------------------------------------------------------- not a per-row calculation
+
+@pytest.mark.parametrize("kind", ["join", "aggregate", "window", "filter", "", None, 1])
+@pytest.mark.parametrize("entry", ["recover", "stream"])
+def test_declared_non_per_row_work_is_refused_before_any_row_is_read(kind, entry):
+    seen, process = [], Mock()
+    rows = (seen.append(r) or r for r in ROWS)
+    call = recover if entry == "recover" else stream
+    with pytest.raises(p.Blocked, match="cannot be verified chunk by chunk") as error:
+        call(rows, process=process, computation=kind)
+    assert "joins, aggregations" in str(error.value)
+    assert seen == [] and process.call_count == 0
+
+
+def test_an_aggregate_or_filter_changes_the_row_set_and_is_blocked_with_a_reason():
+    total = lambda chunk: [(chunk[0][0], sum(v for _, v in chunk))]   # noqa: E731
+    for call in (recover, stream):
+        with pytest.raises(p.Blocked, match="one result per input row"):
+            call(process=total)
+        with pytest.raises(p.Blocked, match="one result per input row"):
+            call(process=lambda chunk: chunk[:1])
+
+
+def test_a_calculation_that_looks_at_its_neighbours_is_blocked_by_the_probe():
+    # one result per row, but each row also carries its chunk's total: a window function
+    def windowed(chunk):
+        total = sum(v for _, v in chunk)
+        return [(k, v, total) for k, v in chunk]
+
+    def check(source, result):
+        return True
+    with pytest.raises(p.Blocked, match="depend on the other rows"):
+        stream(sorted(ROWS)[:2], process=windowed, verify=check, chunk_size=2)
+    # the probe is off in recover(): the caller's verify() is then the only check
+    assert len(recover(process=windowed, verify=check)) == 3
+
+
+# ---------------------------------------------------------------- recover_stream
+
+def stream(rows=None, **overrides):
+    rows = sorted(ROWS) if rows is None else rows
+    kept = []
+    plan = dict(chunk_size=2, max_chunks=2, process=lambda chunk: chunk,
+                verify=lambda source, result: source == result, authorize=lambda: True,
+                stage=lambda i, records: kept.append((i, records)), computation="per_row")
+    got = p.recover_stream(rows, **{**plan, **overrides})
+    return got if overrides.get("stage") else (got, kept)
+
+
+def test_stream_stages_each_verified_chunk_in_order():
+    count, kept = stream()
+    assert count == 3 and kept == [(0, [(1, -5), (4, 6)]), (1, [(7, 3)])]
+
+
+def test_stream_needs_ascending_keys_of_one_type_so_duplicates_cannot_hide():
+    for rows in ([(4, 6), (1, -5)], [(1, 1), (1, 2)], [(1, 1), ("2", 2)], [("b", 1), ("a", 2)]):
+        discarded = []
+        with pytest.raises(p.Blocked, match="strictly ascending"):
+            stream(rows, discard=lambda: discarded.append(1))
+        assert discarded == [1]
+    assert stream([("a", 1), ("b", 2)], key=0)[0] == 2
+
+
+def test_stream_discards_what_it_staged_when_a_late_chunk_fails():
+    staged, discarded = [], []
+
+    def process(chunk):
+        return chunk if chunk[0][0] != 7 else [(7, 99)]
+
+    with pytest.raises(p.Blocked, match="unverified"):
+        stream(process=process, stage=lambda i, r: staged.append(i),
+               discard=lambda: discarded.append(len(staged)))
+    assert staged == [0] and discarded == [1]
+
+
+def test_stream_reads_at_most_one_row_past_the_limit():
+    seen = []
+
+    def endless():
+        for i in range(1, 1000):
+            seen.append(i)
+            yield i, i
+
+    with pytest.raises(p.Blocked, match="too many rows"):
+        stream(endless(), chunk_size=2, max_chunks=2)
+    assert len(seen) == 5
+
+
+@pytest.mark.parametrize("deny, staged", [(0, 0), (1, 0), (2, 1), (3, 2)])
+def test_stream_rechecks_permission_before_each_chunk_and_at_the_end(deny, staged):
+    permit = Mock(side_effect=[True] * deny + [False])
+    kept = []
+    with pytest.raises(p.Blocked, match="not authorized"):
+        stream(authorize=permit, stage=lambda i, r: kept.append(i))
+    assert len(kept) == staged
+
+
+@pytest.mark.parametrize("raised", [RuntimeError("secret detail"), p.Blocked("secret detail")])
+def test_stream_stage_and_discard_errors_leak_nothing(raised):
+    def fail(*args):
+        raise raised
+
+    with pytest.raises(p.Blocked) as error:
+        stream(stage=fail)
+    assert "secret detail" not in str(error.value) and "stage" in str(error.value)
+    with pytest.raises(p.Blocked) as error:
+        stream([(2, 1), (1, 1)], discard=fail)
+    assert "strictly ascending" in str(error.value)
+
+
+def test_stream_memory_is_bounded_by_the_chunk_not_the_batch():
+    import tracemalloc
+
+    def rows(n):
+        return ((i, "x" * 200) for i in range(n))
+
+    def peak(call):
+        tracemalloc.start()
+        try:
+            call()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    n, size = 20000, 100
+    common = dict(process=lambda c: c, verify=lambda s, r: s == r, authorize=lambda: True,
+                  chunk_size=size, max_chunks=n // size)
+    held = peak(lambda: p.recover(rows(n), **common))
+    streamed = peak(lambda: p.recover_stream(rows(n), stage=lambda i, r: None,
+                                             computation="per_row", probe=False, **common))
+    assert streamed * 10 < held
