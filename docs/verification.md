@@ -29,13 +29,9 @@ export PYICEBERG_CATALOG__LAKE__TYPE=rest               # the catalog Spark writ
 export PYICEBERG_CATALOG__LAKE__URI=http://catalog:8181
 ```
 
-And in `$AIRFLOW_HOME/config/airflow_local_settings.py`:
-
-```python
-def task_policy(task):
-    from remediator.adapters import airflow_policy
-    airflow_policy.task_policy(task)
-```
+Installing the package registers the policy with Airflow
+([airflow.md](airflow.md#enable-it)). The API settings are used by `doctor --task` to read
+the DAG; judging inside the task does not need them.
 
 **3. Declare the task, once.** `job_outputs.yaml` (it lists every declared task):
 

@@ -5,6 +5,56 @@ All notable changes are listed here. The format follows
 
 ## Unreleased
 
+### Changed: turning the remediator on no longer makes a task worse off
+
+Run `remediator db-init` (migration 33). Set `REMEDIATOR_STRICT=on` where Airflow runs to
+keep the earlier behaviour. See [when Airflow decides](docs/airflow.md#when-airflow-decides).
+
+What behaves differently for an existing `act` setup:
+
+- A task that is not declared safe to re-run keeps its own Airflow retries. It used to
+  fail after the first attempt whenever a rule wanted a re-run.
+- A failure that cannot be judged (ledger down, log missing, no run id, an error in the
+  policy or in `Remediate`) keeps the task's own retries, with one warning in the task
+  log. It used to fail the task.
+- A retry whose final check cannot be made runs, without the changed setting. A retry of a
+  verified output is still stopped.
+- A rule's attempt cap, a budget and the mass-failure trip stop only what the remediator
+  would add. They no longer end a task's remaining Airflow retries. A manual pause still
+  does, for a failure the rules would re-run.
+- A retry waits the task's own `retry_delay`, not the rule's delay. A commit conflict waits
+  the longer of the two.
+- A plain Spark task whose setting cannot be applied uses its remaining retries unchanged.
+- While Airflow still has retries, a failure left to it sends no notification. The last
+  attempt does.
+- `remediator spark-submit` submits the job as given when the ledger does not answer,
+  unless the job's outputs are verified or appended to according to `job_outputs.yaml`.
+- Connection loss and unknown commit state stop the task **also when it is declared safe**,
+  if a write may have started. Failures that cannot succeed on a re-run (permission,
+  credentials, wrong data, missing module, HTTP 4xx, failed validation) still stop it.
+- `remediator doctor` now fails when `REMEDIATOR_POLICY` is `off`, no DAG is covered, the
+  installed Airflow has no retry policy, a manual pause is active or queued failures are
+  not being judged. A missing API URL fails it only where something needs the API.
+- `remediator judge --workflow` uses `REMEDIATOR_SCHEDULER` unless `--scheduler` is given.
+
+`async` judging is unchanged: it replaces Airflow's retries, so a task it does not re-run
+is not re-run at all.
+
+### Less to set up
+
+- Installing the package registers the cluster policy as an Airflow plugin; no
+  `airflow_local_settings.py` to copy.
+- The DAG tag `remediator:rerun-safe` (or `remediator:rerun-safe:<task_id>`) marks tasks
+  safe to run again. Where `job_outputs.yaml` lists the task too, the file governs.
+- Judging and retrying inside the task needs no Airflow API URL or credentials.
+
+### Fixed
+
+- A task that printed nothing and timed out could be labelled `timeout_slow`, because
+  lines Airflow wrote into its log counted as the task's output.
+- `remediator judge` crashed with `UniqueViolation` on an attempt recorded under another
+  scheduler or DAG name.
+
 ### Added
 
 - [`verify:` declarations](docs/verification.md#quick-start): declare a task's output

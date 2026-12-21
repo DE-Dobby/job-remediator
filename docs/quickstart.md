@@ -99,7 +99,7 @@ docker compose exec airflow cat /opt/airflow/out/charges.log
 
 ## 4. Who is told (notify to the log)
 
-Every escalation and every held re-run is a message. With nothing configured it goes to the
+Every task the remediator stops or leaves failed for a person is a message. With nothing configured it goes to the
 log channel, which is a line in the task's log:
 
 ```sh
@@ -146,13 +146,13 @@ docker rmi remediator-quickstart:local        # and the image, if you want it go
 
 ## Going on from here
 
-1. Install the package where your Airflow runs ([install.md](install.md)), create the ledger
-   (`remediator db-init --create-db`), and copy
-   [`infra/airflow/config/airflow_local_settings.py`](../infra/airflow/config/airflow_local_settings.py)
-   to `$AIRFLOW_HOME/config/`.
-2. Set `REMEDIATOR_POLICY=observe`, tag one DAG `remediator`, and run `remediator doctor`.
-3. After a few days read `remediator report`. Write the outputs of the jobs it lists under
-   "no declared outputs" into `config/job_outputs.yaml` ([rerun-safety.md](rerun-safety.md)),
-   load them with `remediator declare-outputs`, and only then set `act`.
+1. Install the package where your Airflow runs ([install.md](install.md)) and create the
+   ledger (`remediator db-init --create-db`). Installing registers the cluster policy.
+2. Set `REMEDIATOR_DB_DSN` and `REMEDIATOR_POLICY=observe` for the DAG processor and the
+   workers, tag one DAG `remediator`, and run `remediator doctor`.
+3. After a few days read `remediator report`. For the jobs it lists under "no declared
+   outputs" that are harmless to run again, add the DAG tag `remediator:rerun-safe`; write
+   the ones that need more care into `config/job_outputs.yaml`
+   ([rerun-safety.md](rerun-safety.md)). Then set `act`.
 4. Keep the budgets and the kill switch in mind from the first day of `act`:
    [safety-limits.md](safety-limits.md).

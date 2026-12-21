@@ -19,7 +19,7 @@ either: its Makefile runs the code from the checkout.
 
 | Extra | Adds | For |
 |---|---|---|
-| `airflow` | `apache-airflow`, `apache-airflow-providers-cncf-kubernetes` | `remediator.adapters`: the retry policy, `RemediatedSparkJob`, the cluster policy |
+| `airflow` | `apache-airflow`, `apache-airflow-providers-cncf-kubernetes` | `remediator.adapters`: the retry policy, `RemediatedSparkJob`, the cluster policy (registered as an Airflow plugin when installed) |
 | `kubernetes` | `kubernetes` (the official Python client) | the `kubernetes` collector and `remediator cleanup` ([Kubernetes access](kubernetes.md)); the `airflow` extra brings it too |
 | `model` | `scikit-learn` | training the logistic model of the small classifier, `remediator model train` ([classifier.md](classifier.md)); scoring and the counts baseline need nothing |
 | `iceberg` | `pyiceberg` | the built-in commit check for Iceberg tables, `commit_check: iceberg` ([rerun-safety.md](rerun-safety.md)) |
@@ -68,7 +68,7 @@ remediator db-init --create-db
 
 ```
 database created: ops on host:5432
-ops on host:5432: schema created, 29 migration(s) run, 55 error types, 67 rules
+ops on host:5432: schema created, 30 migration(s) run, 55 error types, 67 rules
 ```
 
 - **Where.** `--dsn` (a libpq connection string or URL), else `REMEDIATOR_DB_DSN`, else

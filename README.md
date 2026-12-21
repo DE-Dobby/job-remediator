@@ -91,14 +91,16 @@ work independently of Airflow.
 1. [Install the adapter](docs/install.md) and [initialize or upgrade the ledger](docs/upgrade.md).
 2. Enable [observe mode](docs/airflow.md) for selected tasks. Inspect
    `remediator doctor` and `remediator report --days 7`.
-3. [Declare writes](config/job_outputs.yaml), including [external effects](docs/review.md),
-   and review [retry limits](docs/safety-limits.md) before enabling `act`.
+3. Mark safe tasks in their DAGs or [declare writes](config/job_outputs.yaml), including
+   [external effects](docs/review.md), and review [retry limits](docs/safety-limits.md) before enabling `act`.
 
-The policy starts disabled. In acting mode a rule can delay a retry, retry
-unchanged, adjust a Spark setting or escalate. When an attempt may already
-have written data, the [write checks](docs/rerun-safety.md) can block a retry.
+The policy starts disabled. In acting mode a task keeps its own Airflow
+retries unless there is [evidence against running it again](docs/airflow.md#when-airflow-decides),
+such as a write that may already have happened. For a task you
+[mark safe to run again](docs/rerun-safety.md#marking-a-task-in-the-dag), a rule
+can also delay a retry, retry unchanged or adjust a Spark setting.
 [Attempt claims](docs/rerun-guarantee.md) limit duplicate dispatch.
-`remediator pause` stops automatic retries.
+`remediator pause` stops retries.
 
 For comparable batches, an [optional input count](docs/classifier.md#measuring-the-input)
 lets the local classifier check how similar retry sizes fared across jobs.

@@ -1328,7 +1328,10 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         if not made:                       # another call decided this failure first
             return _from_row(row, fid)
         text = advised["text"] if advised else None
-        if not record_only and not (airflow_decides and retries_left):
+        # Nothing is told while Airflow still has retries, except a budget or a trip,
+        # which is one message per window and reports many jobs failing at once
+        if not record_only and (not (airflow_decides and retries_left)
+                                or (governed and governed.key)):
             _tell(conn, run, cls, row, fid, action, reason, refused, group, text, log,
                   getattr(jt, "own_alert", lambda c: True)(cls), governed)
         return Decision(not stop, with_advice(reason, text), cls["error_code"], fid, applied,

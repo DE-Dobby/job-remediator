@@ -178,8 +178,10 @@ spark-submit --master spark://spark-master:7077 --executor-memory 2g \
     /opt/jobs/orders.py
 ```
 
-Without it, a plain Spark task whose decision is `adjust` is **held**: it fails as Airflow
-would have, and a person is told which setting would have been raised and how to allow it.
+Without it, a plain Spark task whose decision is `adjust` gets no new setting. While it has
+Airflow retries it uses them unchanged; when it has none it fails, and a person is told
+which setting would have been raised and how to allow it (with `REMEDIATOR_STRICT=on` it
+fails at once).
 
 ### Reading the log over the REST API
 
@@ -196,8 +198,8 @@ Spark, `REMEDIATOR_SPARK_COLLECTOR=airflow_api` says the same) with
   auth on `/api/v2`. A read-only account is enough.
 - A missing log (404) is "no such attempt", not an error; a timeout
   (`REMEDIATOR_AIRFLOW_API_TIMEOUT_S`, default 10) or a refusal ends the judgment with
-  an error. The task is then held, or with `REMEDIATOR_RERUN_UNKNOWN=allow` the
-  scheduler's own retry settings apply ([rerun-safety.md](rerun-safety.md#final-dispatch-check)).
+  an error. The task's own retry settings then apply ([when Airflow
+  decides](#when-airflow-decides)).
 
 Checked by hand against a local Airflow 3.3.2 and 3.4.1; the tests use a fake server.
 
@@ -298,27 +300,28 @@ policy gives the tasks it covers a `retry_policy`
 
 ### Enable it
 
-Airflow imports a module named `airflow_local_settings` from its Python path. The one
-here is
-[`infra/airflow/config/airflow_local_settings.py`](../infra/airflow/config/airflow_local_settings.py);
-`infra/airflow/env.sh` puts its directory on `PYTHONPATH`, so the local stack already
-loads it. On another deployment copy it to `$AIRFLOW_HOME/config/` and make the
-`remediator` package importable. The file is not part of the wheel: take it from a
-checkout. Then set the mode where Airflow runs (the DAG
-processor and every worker) and restart it:
+Install the package where Airflow runs (the DAG processor and every worker). That is all
+Airflow needs: the package registers the policy as an
+[Airflow plugin](https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/plugins.html),
+so no file is copied into Airflow's configuration. Then set the ledger and the mode in the
+same places and restart them:
 
 ```sh
+export REMEDIATOR_DB_DSN="postgresql://user:password@host:5432/ops"
 export REMEDIATOR_POLICY=observe      # off (default) | observe | act
-make airflow-up
 ```
 
-In `act` mode the workers also need the Airflow API:
-`REMEDIATOR_AIRFLOW_API_URL` and `REMEDIATOR_AIRFLOW_API_TOKEN` (or `_USER` and
-`_PASSWORD`). A retry is checked against the scheduler's record before it runs, and is
-held when that record cannot be read. `remediator doctor` checks the access.
+Installing changes nothing: with `REMEDIATOR_POLICY` unset or `off` (or any word that is
+not a mode) no task is touched.
 
-Loading the file changes nothing: with `REMEDIATOR_POLICY` unset or `off` (or any word
-that is not a mode) no task is touched.
+Judging and retrying inside the task needs no Airflow API URL or credentials: the worker
+already knows which attempt it is running. They are needed where the remediator clears a
+task (`REMEDIATOR_JUDGE_MODE=async`, `remediator:retry`, `REMEDIATOR_MANAGED_RETRY`) and
+to read logs over the API.
+
+A checkout that runs the code without installing it loads the policy from
+[`infra/airflow/config/airflow_local_settings.py`](../infra/airflow/config/airflow_local_settings.py)
+instead. Both at once is harmless: a task that already has a policy is left alone.
 
 ### Which tasks
 
@@ -328,6 +331,7 @@ Turning it on still covers nothing until a DAG or a setting says so:
 |---|---|
 | a DAG, by its owner | tag it `remediator` |
 | a DAG, held at recording only | tag it `remediator:observe`, even where the deployment acts |
+| a DAG whose tasks are harmless to run again | tag it `remediator:rerun-safe`, or `remediator:rerun-safe:<task_id>` ([rerun-safety.md](rerun-safety.md#marking-a-task-in-the-dag)) |
 | DAGs or tasks, with no edit at all | `REMEDIATOR_POLICY_INCLUDE`: comma separated patterns of a `dag_id` or a `dag_id.task_id` (`etl_*`, `*.load`); `*` is every task |
 | out, by setting | `REMEDIATOR_POLICY_EXCLUDE`, the same patterns; wins over a tag and an inclusion |
 | out, by the DAG's owner | tag it `remediator:off`; wins over everything |
@@ -346,19 +350,36 @@ Airflow decides the task's next state:
 | Mode | What happens after a failure |
 |---|---|
 | `observe` | the failure and the decision the rules would have made are stored (`decision.mode = 'observe'`, as [`observe`](#recording-only) stores them); Airflow's own retry settings decide |
-| `act` | the decision is followed: `escalate` fails the task without its remaining retries, `retry_after` replaces the task's `retry_delay` for that retry, `retry` re-runs it. A failure no rule knows (`unknown`) is stored and the task keeps its own retries, unless a safety check holds the run (an output that could not be [verified](verification.md), or a used [memory retry](oom-retry.md)): then the task fails |
+| `act` | the decision is followed, as [below](#when-airflow-decides) |
 
-A task that cannot be judged keeps Airflow's own retry behaviour in `observe` mode, and in
-`act` mode too when there is nothing to judge: no run
-id, no failure in the task log within `REMEDIATOR_POLICY_LOG_WAIT_S` (default 5), a
-ledger that does not answer within `REMEDIATOR_DB_CONNECT_TIMEOUT_S` (default 10), or
-any error in the policy. The policy itself never raises, so a DAG always loads. An error
-while judging in `act` mode is the exception to "keeps Airflow's own retry": by default
-the task fails, since no run should be made that nobody judged;
-`REMEDIATOR_RERUN_UNKNOWN=allow` restores the fallback
-([rerun-safety.md](rerun-safety.md#final-dispatch-check)). The
-task log is read from Airflow's own `[logging] base_log_folder` unless
-`REMEDIATOR_AIRFLOW_LOG_DIR` or the REST API source is set.
+The policy never raises, so a DAG always loads. The task log is read from Airflow's own
+`[logging] base_log_folder` unless `REMEDIATOR_AIRFLOW_LOG_DIR` or the REST API source is
+set.
+
+### When Airflow decides
+
+Turning the remediator on should never leave a task worse off than plain Airflow. So in
+`act` mode it ends a task's retries only on positive evidence, adds anything of its own only
+for a task marked safe to run again, and otherwise leaves the task's `retries` and
+`retry_delay` to decide.
+
+| The failure | What happens |
+|---|---|
+| running again cannot help: bad credentials or permission, wrong data or schema, missing module, HTTP 4xx, failed validation, a maintenance guard, an executor that can never start | the task fails now |
+| a write may have happened and the other side may have kept it: commit state unknown, connection lost while writing | the task fails now, even for a task marked safe |
+| the evidence shows a write had started, or the task is declared unsafe (`no`) and nothing shows it wrote nothing | the task fails now, unless it is declared safe |
+| an output could not be [verified](verification.md), or the one [memory retry](oom-retry.md) was used | the task fails now |
+| you paused it (`remediator pause`) and the rules wanted a re-run | the task fails now |
+| a re-run the rules want, for a task marked safe | retried, with the changed setting if the rule makes one; `retry_delay` as the task sets it, except a commit conflict, which waits the rule's spread delay where that is longer |
+| anything else: not declared, unknown error, an attempt cap or budget reached, a setting that cannot be applied | the task's own retries, unchanged |
+| it cannot be judged: ledger down, log missing, no run id, any error in the policy | the task's own retries, and one warning in the task log with what to fix |
+
+While Airflow still has retries, a failure left to it sends no notification; the alert comes
+when the task has none left. (A budget or mass-failure message is still sent.)
+
+`REMEDIATOR_STRICT=on` holds for a person every failure that cannot be shown safe instead:
+a task not declared safe, a failure that could not be judged, a rule's attempt cap or a
+budget all fail the task, and a rule's delay replaces `retry_delay`.
 
 ### Tasks with `retries=0`, and `REMEDIATOR_MANAGED_RETRY`
 
@@ -378,10 +399,10 @@ task through the REST API after the rule's delay. Same gates as any re-run
   `remediator spark-args`, and a job left running by a timed-out task is not stopped. A
   SparkApplication needs `RemediatedSparkJob`: applying overrides needs the manifest
   rendered at submit time, which a policy cannot add to someone else's operator.
-- In `act` it can only end a task's retries early or change the wait. It cannot add
-  attempts (apart from the opt-in [managed retry](#tasks-with-retries0-and-remediator_managed_retry)), and the remediator's own caps apply on top of the task's `retries`
-  (`REMEDIATOR_MAX_TRIES`, default 3: a task with `retries=5` is stopped after its
-  third attempt once a rule matched).
+- In `act` it cannot add attempts (apart from the opt-in
+  [managed retry](#tasks-with-retries0-and-remediator_managed_retry)). Its own caps
+  (`REMEDIATOR_MAX_TRIES`, default 3) limit only what it adds: a task with `retries=5`
+  still gets five retries, unless `REMEDIATOR_STRICT=on`.
 - A failure Airflow does not ask a retry policy about is not seen: `AirflowFailException`,
   a sensor's timeout, a task killed from outside, a worker that died.
 - The task waits for the judgment: reading its log, a few ledger queries and, in `act`
@@ -459,9 +480,14 @@ can be asked to re-run. `--observe` needs neither.
 | worker slot during judgment | held | released at once |
 | who re-runs | Airflow's own retry (`retries`, `retry_delay`) | the side judge, by clearing the task; `REMEDIATOR_MAX_TRIES` is the cap and `retries` is not used |
 | between failure and re-run | the task is `up_for_retry` | the task and the DAG run are `failed` until cleared: failure callbacks and alerts fire for every failure, including ones that are re-run, and with `max_active_runs` the next run may start first |
-| when the remediator is down | the task fails (held); `REMEDIATOR_RERUN_UNKNOWN=allow`: the task's own retry settings | the same if the failure cannot be queued; a queued one waits for the side judge |
+| when the remediator is down | the task's own retry settings | the same if the failure cannot be queued; a queued one waits for the side judge |
 | a hung job | stopped right after it is read | keeps running until the side judge reads and stops it |
-| a cluster that does not answer | not judged: held, or with `allow` Airflow's own retry | judged later, when it answers |
+| a cluster that does not answer | not judged: the task's own retry settings, unless its job is still running and cannot be stopped | judged later, when it answers |
+
+`async` takes over retrying: every failure fails the task at once, and only the side judge
+brings it back, under its own rules. A task that is not marked safe, or whose failure no
+rule knows, is then **not** re-run, although Airflow's `retries` would have re-run it. Use
+it only for tasks where that is what you want.
 
 The cluster policy (`RemediateTask`) judges in the task in either mode.
 

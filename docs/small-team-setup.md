@@ -36,18 +36,19 @@ You can run all of it, small, with Docker:
 Every error type is in [failure types](failure-types.md#a-common-small-team-setup); the
 waits are in the ledger and you can change them like any rule.
 
-Everything above is held back for a task whose outputs are not declared safe to run twice
+The remediator adds an attempt or changes a setting only for a task marked safe to run twice
 ([re-run safety](rerun-safety.md)): a monitor reads and writes nothing, but only you know
-that. List your monitors and checks in `job_outputs.yaml` and review
-[external writes and final dispatch requirements](review.md).
+that. Tag such DAGs `remediator:rerun-safe`, or list the tasks in `job_outputs.yaml`, and
+review [external writes and final dispatch requirements](review.md). A task that is not
+marked keeps its own Airflow retries, except where there is evidence against running it
+again ([when Airflow decides](airflow.md#when-airflow-decides)).
 
 ## Turning it on
 
-1. Install the package into the Airflow image and enable the cluster policy
-   ([airflow.md](airflow.md#cluster-policy-no-dag-changes)). Airflow 3.4 reads the policy from
-   `airflow_local_settings.py`, the same as 3.3; the quick start builds that image.
-2. Create the ledger (`remediator db-init`) and declare what your tasks write
-   (`remediator declare-outputs`).
+1. Install the package into the Airflow image; installing it registers the cluster policy
+   ([airflow.md](airflow.md#cluster-policy-no-dag-changes)).
+2. Create the ledger (`remediator db-init`) and mark the tasks that are safe to run again
+   (the DAG tag, or `remediator declare-outputs`).
 3. Start with `REMEDIATOR_POLICY=observe`: it records what it would have done and changes
    nothing. Read `remediator report`. Switch to `act` when the list looks right.
 4. For Spark, one of the three ways below.
@@ -76,8 +77,8 @@ could start.
 
 That is enough to *decide* "raise `executor.memory` from 512m to 768m". It is not enough to
 *apply* it: a policy cannot add an option to somebody else's command. A plain `BashOperator`
-therefore ends as **held**, with a message that says what it would have set and how to let
-it (the task fails as it would have, and a person is told). To get the adjustment applied,
+therefore gets no new setting: its own retries run unchanged, and when it has none left a
+message says what would have been set and how to let it. To get the adjustment applied,
 use one of:
 
 - **The wrapper**: `remediator spark-submit --job orders_daily -- --master … app.py`. It
@@ -117,7 +118,7 @@ can do about it depends on the task:
 - **Opt-in: remediator-managed retry.** For a task you say may be run again, the remediator
   clears it itself: it queues the decision for the side judge, which waits the rule's delay
   and calls Airflow's `clearTaskInstances`. Opt in with the DAG tag `remediator:retry`, or the setting `REMEDIATOR_MANAGED_RETRY="dag.task_glob,…"`. The tag
-  `remediator:off` still wins. The ordinary gates apply as for any re-run: outputs declared
+  `remediator:off` still wins. The ordinary gates apply as for any re-run: marked or declared
   safe, the attempt cap (`REMEDIATOR_MAX_TRIES`), budgets, pauses. A task that is not
   declared safe is held and told about, never cleared.
 

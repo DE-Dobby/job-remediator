@@ -35,6 +35,12 @@ integrations. The [Batch API](batch.md) uses separate local SQLite files.
    Airflow policy and adapters read the ledger on each decision, but a restarted
    scheduler is the simple way to pick up new code.
 
+Since migration 33 a failure is left to the task's own Airflow retries unless there is
+evidence against running it again ([when Airflow decides](airflow.md#when-airflow-decides)).
+To keep failing such tasks as before, set `REMEDIATOR_STRICT=on` where Airflow runs before
+restarting. A copy of `airflow_local_settings.py` made for an earlier version keeps working
+and is no longer needed.
+
 There is no downgrade. Running older code against a newer ledger has not been tested;
 keep a backup for rollback.
 
@@ -71,6 +77,9 @@ keep a backup for rollback.
 | 28 `migrate-atomic-batch` | optional PostgreSQL batch table with unique business and request keys |
 | 29 `migrate-resolution` | link a resolution to a specific retry and record its independent review |
 | 30 `migrate-feedback` | match reviewed actions to candidates and date outcome feedback |
+| 31 `migrate-oom-retry` | the one memory retry after an out-of-memory failure |
+| 32 `migrate-declared-verify` | output verification declared once per task |
+| 33 `migrate-airflow-decides` | a decision left to Airflow's retries; a job marked safe in its DAG |
 
 File 25 is unused. Earlier branches used 19 for notifications and 20 for result size.
 Run `remediator db-init` even on those databases. It replays migrations by full

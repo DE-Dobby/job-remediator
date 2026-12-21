@@ -2,7 +2,7 @@
 
 The rules decide per failure. Nothing in them knows that two hundred DAGs failed at once, or
 that this hour's re-runs already cost more than a person would approve. This page is about the
-three things that stop an automatic re-run *whatever the rules say*:
+three things that stop the remediator's own re-run *whatever the rules say*:
 
 | What | Scope | Set with |
 |---|---|---|
@@ -13,6 +13,13 @@ three things that stop an automatic re-run *whatever the rules say*:
 They only ever **stop** a re-run. They never start one and never loosen re-run safety
 ([rerun-safety.md](rerun-safety.md)): a decision that was already an escalation is left as it
 is, and a decision recorded in observe mode is not touched.
+
+What they stop is what the remediator would add: an extra attempt, a changed setting, a task
+cleared by the side judge. A task that still has Airflow retries keeps them when a budget or
+the trip is reached: hitting a limit says nothing about whether running that task again is
+risky, and without the remediator Airflow would run it. A **pause** you set yourself does
+stop them in `act` mode, for a failure whose re-run the rules wanted: you asked for it.
+`REMEDIATOR_STRICT=on` makes budgets and the trip fail the task as well.
 
 When one of them stops a re-run, the decision is stored as `escalate` with the reason in it
 (so `remediator report`, the ledger and the notification all say why), no override is written
@@ -44,9 +51,9 @@ notified like any escalation, one message per failure
 Pausing a scope that is already paused changes nothing. `--for` takes `90s`, `30m`, `12h` or
 `2d`. A pause without `--for` stays until somebody resumes it.
 
-Pausing does not stop what is already running, and it does not stop the scheduler's own
-retries if a task has `retries` set outside the remediator: it only decides what the
-remediator asks for.
+Pausing does not stop what is already running, and it does not reach a task the policy does
+not cover or only observes: those keep Airflow's own retries. A failure the rules would
+have escalated anyway is not turned into anything else by a pause.
 
 ## Budgets
 

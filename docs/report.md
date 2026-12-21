@@ -18,7 +18,7 @@ remediator report --json             # the same numbers, for a script
 | by error type | per type: failures, how many a rule re-runs, how many go to a person, how many were observed |
 | blocks | failures a rule *would have re-run* that something stopped, with the reason: a job not declared re-run safe, a cap, a recurring failure, a judge's rejection, a [pause or a budget](safety-limits.md). Reasons are grouped with their numbers replaced by `N` |
 | re-run success rate | of the re-runs whose result is known: succeeded / (succeeded + failed the same way + failed another way) |
-| jobs without declared outputs | jobs that failed in the window and have no valid declared output (`config/job_outputs.yaml`): their re-runs are held. The list to work through before switching to `act` |
+| jobs without declared outputs | jobs that failed in the window and have no valid declared output (`config/job_outputs.yaml`): the remediator re-runs none of them itself. The list to work through before switching to `act` |
 | in force | kept overrides (settings the remediator changed and verified), active and recently ended pauses, and re-run claims that never finished ([rerun-guarantee.md](rerun-guarantee.md)) |
 
 What it does not know:
@@ -44,10 +44,13 @@ is a dry run of Airflow's clear-task endpoint.
 | ledger connection | the database cannot be reached or the credentials are not set | |
 | ledger migrations | a file of this version's `infra/sql` was never applied (`remediator db-init` fixes it) | the schema is there but its versions were not recorded (made by an older version: `db-init` records them) |
 | history server | | `REMEDIATOR_HISTORY_URL` does not answer (Spark jobs only) |
-| airflow api | `REMEDIATOR_AIRFLOW_API_URL` is set and the credentials are refused, or `REMEDIATOR_JUDGE_MODE=async` and it is not set | no URL (only needed for the side judge and for reading logs over the API) |
-| airflow clear permission | `async` and the account may not clear task instances | the same, in sync mode |
-| policy | `REMEDIATOR_POLICY` is a word that is not a mode (it is treated as off) | it is `off` |
-| policy scope | | no DAG the API lists is covered (needs a tag or `REMEDIATOR_POLICY_INCLUDE`) |
-| declared outputs | | no job declares its outputs, so re-runs after a possible write are held |
+| airflow | the installed Airflow has no retry policy (older than 3.3) | Airflow is not installed where `doctor` runs |
+| airflow api | the credentials are refused; or no URL while something needs it (`async`, managed retry, logs over the API) | |
+| airflow clear permission | something needs it (the same list) and the account may not clear task instances | the same, when nothing needs it |
+| policy | `REMEDIATOR_POLICY` is `off`, or a word that is not a mode | |
+| policy scope | no DAG the API lists is covered (needs a tag or `REMEDIATOR_POLICY_INCLUDE`) | the DAGs cannot be listed (no API) |
+| declared outputs | | no job is tagged or declared safe: the remediator adds no attempt and changes no setting |
+| side judge | queued failures have waited over 10 minutes: `judge-pending --loop` is not running | |
+| pause | a pause you set is active | the mass-failure trip is active |
 | notifications | | the log is the only channel |
-| pause, re-run safety | | something is paused; `REMEDIATOR_RERUN_UNKNOWN=allow` is set |
+| re-run safety | | `REMEDIATOR_RERUN_UNKNOWN=allow` is set |

@@ -2,13 +2,41 @@
 
 `adjust`, `retry` and `retry_after` all run the whole job again. After a failure that
 left a partial write, that can duplicate rows, so before a rule's re-run goes ahead the
-job's declared outputs (`config/job_outputs.yaml`, loaded with `make outputs`) are read:
+job's declared outputs are read: the [DAG tag](#marking-a-task-in-the-dag) or
+`config/job_outputs.yaml`, loaded with `remediator declare-outputs`.
 
 | Declared `rerun_safe` | What the rule's re-run becomes |
 |---|---|
 | `yes` on every output | the re-run, as before |
 | `no` on any output | `escalate`, unless the attempt cannot have written anything |
 | `unknown`, or the job is not listed | `REMEDIATOR_RERUN_UNKNOWN`: `escalate` (default, also written `hold`) treats it like `no`; `allow` re-runs as before |
+
+The table is about the remediator's own re-runs: an attempt Airflow would not have made, a
+changed setting, a clear. For an Airflow task that still has retries, `escalate` for "not
+declared" alone does not fail the task; see
+[when Airflow decides](airflow.md#when-airflow-decides).
+
+## Marking a task in the DAG
+
+For an ordinary task, one tag in the DAG is enough, with no file and no load command:
+
+```python
+with DAG("daily_report", tags=["remediator", "remediator:rerun-safe"]):        # every task
+with DAG("daily_orders", tags=["remediator:rerun-safe:extract"]):              # one task
+```
+
+It says: running this task again is harmless, everything it does included (tables, files,
+messages, calls to other systems). It covers the DAG by itself, so `remediator` is not
+needed next to it. Mark a task only when that is true; a task that appends, sends or
+charges is not.
+
+**When the tag and the file differ, the more careful one wins.** A task listed in
+`job_outputs.yaml` is judged by the file alone, so `rerun_safe: "no"` there stays `no`
+whatever the tag says. The tag counts only for a task the file does not list. Removing the
+tag takes effect at the task's next judged failure.
+
+Use the file instead for what a tag cannot say: which table a job writes, commit checks,
+write evidence and [output verification](verification.md).
 
 ## Final dispatch check
 
@@ -219,8 +247,9 @@ had committed. The check inside a whole judgment on the cluster is the Airflow r
 ## Limits
 
 - Every re-run is of the whole job. The rules refuse it only for a job somebody declared
-  `rerun_safe: "no"` or did not declare anything: a job that is not listed is held
-  unless `REMEDIATOR_RERUN_UNKNOWN=allow`. The declaration is written by hand and nothing
+  `rerun_safe: "no"` or did not declare anything: a job that is neither tagged nor listed
+  gets no re-run of the remediator's own unless `REMEDIATOR_RERUN_UNKNOWN=allow`. The
+  declaration is written by hand and nothing
   checks it against what the job does.
 - Only a write through Spark's own writers is seen. A job that writes any other way has
   to be declared `write_evidence: "off"` ([above](#a-job-that-writes-outside-spark));
