@@ -20,11 +20,15 @@ See [late recovery](docs/late-recovery.md).
 
 ### Added: `remediator dbt`, a retried dbt task runs only what failed
 
-Write `remediator dbt build …` where an Airflow task runs `dbt build` (also `run`,
+With dbt Core 1.x (with dbt v2 the command runs as written), write `remediator dbt build …` where an Airflow task runs `dbt build` (also `run`,
 `test`, `seed`, `snapshot`). The retry runs `dbt retry` on the previous attempt's
 `run_results.json`; the task succeeds only when every node of the selection has succeeded.
 Where the Airflow policy acts, errors in the SQL or data stop the retries. The plugin now
 exports `AIRFLOW_CTX_MAP_INDEX` to task commands. See [dbt](docs/dbt.md).
+
+This also fixes mapped `remediator spark-submit` tasks: the wrapper recorded them as
+unmapped (-1) while the policy used the map index, so a changed setting never reached the
+retry.
 
 ### Changed: turning the remediator on no longer makes a task worse off
 

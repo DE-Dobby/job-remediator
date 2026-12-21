@@ -25,12 +25,20 @@ def task_policy(task) -> None:
     airflow_policy.task_policy(task)
 
 
-@hookimpl
-def get_airflow_context_vars(context) -> dict[str, str]:
-    """Add the map index to what a BashOperator's command sees (AIRFLOW_CTX_MAP_INDEX):
-    Airflow exports the DAG, run, task and try, and mapped instances of a task must not
-    resume each other's `remediator dbt` state. An airflow_local_settings.py that defines
-    this hook wins over it."""
+@hookimpl(hookwrapper=True)
+def get_airflow_context_vars(context):
+    """Add the map index to what a task's command sees (AIRFLOW_CTX_MAP_INDEX, -1 when not
+    mapped): Airflow exports the DAG, run, task and try, and the mapped instances of a task
+    must not share `remediator spark-submit` ledger rows or `remediator dbt` state.
+
+    A wrapper, so that the variables of an airflow_local_settings.py or another plugin
+    with this hook (Airflow keeps only one answer) are added to, not replaced."""
+    outcome = yield
+    if outcome.excinfo is not None:
+        return
     ti = context.get("task_instance")
+    if ti is None:
+        return
     index = getattr(ti, "map_index", None)
-    return {} if ti is None else {"map_index": str(-1 if index is None else index)}
+    outcome.force_result({"map_index": str(-1 if index is None else index),
+                          **(outcome.get_result() or {})})
