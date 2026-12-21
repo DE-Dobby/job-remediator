@@ -139,6 +139,7 @@ class FakeLedger:
         self.jobs, self.job_runs, self.attempts = {}, {}, {}
         self.failures, self.decisions, self.outcomes = [], [], {}
         self.overrides, self.candidates, self.judgments = [], [], []
+        self.oom_retries = {}
         self.outputs, self.incidents, self.checks = {}, [], {}
         self.policy = {"policy_id": 1, "mode": "shadow", "t_reject": None, "t_accept": None}
         self.provenance = provenance or {}
@@ -156,6 +157,9 @@ class FakeLedger:
 
     def verification_for(self, conn, ids, run):
         return None
+
+    def oom_retry_of(self, conn, ids):
+        return self.oom_retries.get(ids.job_run_id)
 
     # --- identity and attempts
     def ensure_run(self, conn, run):
@@ -412,6 +416,16 @@ class FakeLedger:
         if any(x["failure_id"] == failure_id for x in self.decisions):
             return self.get_decision(conn, failure_id), False
         f = self.failures[failure_id - 1]
+        if d.get("oom_retry"):
+            path, old, new, attempt = d["oom_retry"]
+            if f["ids"].job_run_id in self.oom_retries:
+                d = {**d, "action": "escalate", "override": None, "oom_retry": None,
+                     "candidate_id": None,
+                     "reason": "the one memory retry of this run is already used"}
+            else:
+                self.oom_retries[f["ids"].job_run_id] = {
+                    "try_number": attempt, "target_path": path, "from_value": old,
+                    "to_value": new}
         row = {"decision_id": len(self.decisions) + 1, "failure_id": failure_id,
                "run": f["run"], "ids": f["ids"], "decided_by": d.get("decided_by", "rule"),
                "mode": d.get("mode", "shadow"), "policy_id": d.get("policy_id"),
@@ -590,6 +604,8 @@ class FixtureJobType:
     nothing_written = staticmethod(SPARK.nothing_written)
     written = staticmethod(SPARK.written)
     commit_facts = staticmethod(SPARK.commit_facts)
+    memory_oom = staticmethod(SPARK.memory_oom)
+    memory_setting = staticmethod(SPARK.memory_setting)
 
     def __init__(self, evidence, script, blocked=None, failed_at=None, mutate=None):
         self.evidence, self.script, self.submitted = evidence, script, {}

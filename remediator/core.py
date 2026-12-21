@@ -42,7 +42,8 @@ import fnmatch
 from typing import Callable
 
 from remediator import (_workload, advice, atomic_batch, candidates, commit_check, config, governor, jev, jobtypes,
-                        ledger, llm_judge, model, notify, promotion, rules, shadow, verification)
+                        ledger, llm_judge, model, notify, oom_retry, promotion, rules, shadow,
+                        verification)
 from remediator.graph import context as graph_context
 from remediator.errors import JobNotFound, NoRunIdentity, SourceUnavailable  # noqa: F401
 
@@ -817,6 +818,58 @@ def _size_note(features: dict | None) -> str:
             f"about {plan['scaled_mib']} MiB would hold it, untested)")
 
 
+def _memory_retry(jt, cls, sug, proof, stop, gate, scores, stored, versions, policies,
+                  features, snapshot: dict) -> tuple[str | None, str | None, bool]:
+    """Apply the one-bigger-retry policy (oom_retry.py) to a memory adjustment.
+
+    Returns (why to hold or None, the value to retry with or None, True when a model
+    veto that only came from an unverified batch size was lifted). A veto the model
+    would also give without that size rule stands.
+    """
+    size_veto = bool(gate.stop) and stop == gate.stop and gate.judge == "model"
+    plan = mdl = None
+    if size_veto:
+        try:
+            mdl = model.load()
+            plan = mdl.size_plan(features) if mdl and features else None
+            if plan:
+                plain = model.Model({**mdl.data, "baseline": {**mdl.data["baseline"],
+                                                              "workload": {}}})
+                said = {**scores, "model": {**scores.get("model", {}),
+                                            stored[0]["candidate_id"]: plain.score(features)}}
+                if promotion.gate({j: p for j, p in policies.items() if p}, said, stored,
+                                  versions, cls["error_code"]).stop:
+                    plan = None
+        except Exception:                      # noqa: BLE001 - the veto then stands
+            plan = None
+        if not plan:
+            return stop, None, False
+    elif stop:
+        return stop, None, False
+    elif features:
+        try:
+            mdl = model.load()
+            plan = mdl.size_plan(features) if mdl else None
+        except Exception:                      # noqa: BLE001
+            plan = None
+    if not getattr(jt, "memory_oom", lambda c: False)(cls):
+        return ("the cause is not a confirmed out-of-memory error: no memory retry",
+                None, size_veto)
+    if not proof:
+        return ("no output verification: a retried result could not be checked, so no "
+                "memory retry (docs/oom-retry.md)", None, size_veto)
+    spec = (snapshot or {}).get("step_by") or {}
+    tops = [model.mib(spec.get("ceiling"))] if spec.get("ceiling") else []
+    origin = model.mib(sug.get("original") or sug.get("suggest_from"))
+    if spec.get("max_factor") and origin:
+        tops.append(origin * float(spec["max_factor"]))
+    value, why = oom_retry.choose(
+        sug["suggest_to"], limit=oom_retry.limit_mib(),
+        needed_mib=plan["scaled_mib"] if plan else None,
+        rule_top_mib=min(tops) if tops else None)
+    return why, value, size_veto
+
+
 def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
           llm_client="env",
           signal: str | None = None, *, input_rows: int | None = None) -> Decision:
@@ -939,6 +992,11 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         as_of = ledger.now(conn)
         prev = ledger.previous_attempt(conn, ids, run)
         asis = ledger.asis_retries(conn, ids, run)
+        used = ledger.oom_retry_of(conn, ids)
+        if used and run.attempt > used["try_number"]:
+            hold = hold or (f"the run already had its one memory retry ({used['target_path']}="
+                            f"{used['to_value']}) and it did not finish verified: a person "
+                            f"takes it")
         stop = hold or stop_reason(run.attempt, cls, sug, ev["config"], prev, jt.blocked,
                            asis_retries=asis)
         # The graph: this failure's lineage, then the questions of docs/ontology.md,
@@ -1088,6 +1146,30 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         if gated:
             policy = policies[gate.judge]
 
+        scaled = None
+        if (not stepdown and stored and sug.get("action") == rules.ADJUST
+                and (not stop or gated) and oom_retry.limit_mib()
+                and getattr(jt, "memory_setting", lambda p: False)(sug["suggest_path"])):
+            stop, scaled, lifted = _memory_retry(
+                jt, cls, sug, proof, stop, gate, scores, stored, versions, policies,
+                size_features.get(stored[0]["candidate_id"]), cands[0].get("rule_snapshot"))
+            if lifted:
+                gate, gated = promotion.Gate(), False
+                policy = ledger.active_policy(conn, cls["error_code"])
+            if scaled and scaled != sug["suggest_to"]:
+                sug = {**sug, "suggest_to": scaled}
+                if not record_only:
+                    governed = governor.check(conn, run, cls, sug, log, ledger)
+                    stop = governed.reason if governed else stop
+                stop = stop or jt.blocked(ev["config"], sug["suggest_path"], scaled)
+                if not stop:
+                    extra = {**cands[0], "to_value": scaled, "eligible": True,
+                             "ineligible_reason": None, "position": len(stored) + 1}
+                    extra["candidate_key"] = candidates.key(extra)
+                    stored = ledger.store_candidates(conn, fid, [extra])
+                    chosen = next(c["candidate_id"] for c in stored
+                                  if c["candidate_key"] == extra["candidate_key"])
+
         action = rules.ESCALATE if stop else sug["action"]
         applied = delay_s = override = None
         if stop:
@@ -1097,7 +1179,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                           f"{sug['suggest_from']}; {sug['suggest_to']} stays kept)")
             if cls.get("note"):
                 reason = f"{reason} ({cls['note']})"
-            if gate.stop and gate.judge == "model" and stored:
+            if scaled is None and gate.stop and gate.judge == "model" and stored:
                 reason += _size_note(size_features.get(stored[0]["candidate_id"]))
             log(f"escalate: {reason}")
         elif stepdown:
@@ -1141,6 +1223,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
             "classifier_ver": jt.classifier_version, "override": override,
             "original": sug.get("original") if action == rules.ADJUST else None,
             "stepdown": stepdown,
+            "oom_retry": ((sug["suggest_path"], sug["suggest_from"], sug["suggest_to"],
+                           run.attempt) if scaled and override else None),
             "rerun_safe": safety if rerun else None, "rerun_refused": refused,
             "rerun_evidence": write_seen, "output_snapshot": snapshot,
             "delay_s": delay_s, "observe_window_s": config.OBSERVE_WINDOW_S,

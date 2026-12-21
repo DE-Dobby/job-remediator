@@ -105,6 +105,10 @@ for a package installed with pip it is the working directory.
                               read at judgment time, see remediator/input_size.py.
                               REMEDIATOR_INPUT_ROWS: the same count for one
                               `remediator spark-submit` run
+    REMEDIATOR_OOM_RETRY_MAX  a memory size with a unit ('8g'): after a confirmed
+                              out-of-memory failure of a run with output verification,
+                              retry once with more memory, never above this; unset
+                              (default) changes nothing (docs/oom-retry.md)
     REMEDIATOR_JUDGE_MODE     'sync' (default): a failed task is judged inside its retry
                               policy; 'async': the task queues its failure and fails at
                               once, and `remediator judge-pending` judges and re-runs it
@@ -212,6 +216,8 @@ DB_DSN = get("REMEDIATOR_DB_DSN", "")
 # the task for the operating system's own connect timeout.
 DB_CONNECT_TIMEOUT_S = int(get("REMEDIATOR_DB_CONNECT_TIMEOUT_S", "10"))
 MAX_TRIES = int(get("REMEDIATOR_MAX_TRIES", "3"))
+# The largest memory the one out-of-memory retry may use; empty: off (oom_retry.py).
+OOM_RETRY_MAX = (get("REMEDIATOR_OOM_RETRY_MAX", "") or "").strip()
 # A re-run that changes nothing can only be justified a few times: after that the cause
 # is not transient. A rule's own max_retries overrides this.
 MAX_ASIS_RETRIES = int(get("REMEDIATOR_MAX_ASIS_RETRIES", "2"))

@@ -1024,6 +1024,15 @@ def get_decision(conn, failure_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def oom_retry_of(conn, ids: Ids) -> dict | None:
+    """The run's one memory retry ({try_number, target_path, to_value}), or None."""
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""SELECT try_number, target_path, from_value, to_value
+                       FROM oom_retry WHERE job_run_id = %s""", (ids.job_run_id,))
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
 def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
     """Record the decision for a failure, with everything that must agree with it.
 
@@ -1067,6 +1076,20 @@ def decide(conn, failure_id: int, d: dict) -> tuple[dict, bool]:
             conn.rollback()
             return get_decision(conn, failure_id), False
         decision_id = row[0]
+        if d.get("oom_retry"):
+            path, old, new, attempt = d["oom_retry"]
+            cur.execute("""
+                INSERT INTO oom_retry (job_run_id, decision_id, try_number, target_path,
+                                       from_value, to_value)
+                SELECT job_run_id, %s, %s, %s, %s, %s FROM failures WHERE failure_id = %s
+                ON CONFLICT (job_run_id) DO NOTHING RETURNING job_run_id""",
+                        (decision_id, attempt, path, old, new, failure_id))
+            if cur.fetchone() is None:            # another judgment of this run got it
+                conn.rollback()
+                return decide(conn, failure_id, {
+                    **d, "action": "escalate", "override": None, "candidate_id": None,
+                    "oom_retry": None,
+                    "reason": "the one memory retry of this run is already used"})
         if d["action"] == "escalate":
             cur.execute("INSERT INTO outcome (decision_id, status, env) VALUES (%s,'not_run',%s)",
                         (decision_id, d.get("env", config.ENV)))

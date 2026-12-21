@@ -35,6 +35,17 @@ def source():
                          f"must be one of {', '.join(COLLECTORS)}") from None
 
 
+MEMORY_OOM = frozenset({
+    ("heap", "generic_heap"), ("heap", "shuffle_spill"), ("heap", "broadcast_exchange"),
+    ("heap", "gc_overhead"), ("heap", "offheap_alloc"), ("driver", "driver_heap"),
+    ("driver", "container_sigkill"), ("python_mem", "rlimit_memoryerror"),
+    ("python_mem", "arrow_alloc"), ("python_mem", "container_sigkill"),
+    ("jvm_overhead", "container_sigkill")})
+MEMORY_SETTINGS = frozenset({
+    "executor.memory", "driver.memory", "executor.memoryOverhead", "driver.memoryOverhead",
+    "conf.spark.executor.pyspark.memory"})
+
+
 class SparkJobType:
     """JobType implementation for Spark. See jobtypes.JobType."""
 
@@ -129,6 +140,18 @@ class SparkJobType:
 
     def default_value(self, path: str, cfg: dict):
         return classifier.default_value(path, cfg)
+
+    def memory_oom(self, cls: dict) -> bool:
+        """True when the classification is of memory that ran out: a heap or process that
+        said so, or a container killed for memory. A size limit or an unexplained exit is
+        not (oom_retry.py)."""
+        code, mode = cls.get("error_code"), cls.get("failure_mode")
+        if code == "skew_partition":           # executor exit 52: an exhausted heap
+            return True
+        return (code, mode) in MEMORY_OOM
+
+    def memory_setting(self, path: str) -> bool:
+        return path in MEMORY_SETTINGS
 
     def blocked(self, cfg: dict, path: str, value: str) -> str | None:
         """Refuse a value whose executor could not fit on any node, even an empty one.
