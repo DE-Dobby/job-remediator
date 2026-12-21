@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import pathlib
 import urllib.error
 import urllib.request
 
@@ -103,7 +104,8 @@ def history_check() -> Check:
     url = f"{config.HISTORY_URL}/applications?limit=1"
     fix = ("set REMEDIATOR_HISTORY_URL to the History Server's REST base "
            "(http://host:18080/api/v1). Without it a Spark job's writes are 'unknown', so a "
-           "job not declared re-run safe is held; ignore this if you do not run Spark")
+           "job not declared re-run safe gets no re-run of the remediator's own; ignore this "
+           "if you do not run Spark")
     try:
         with urllib.request.urlopen(url, timeout=5) as r:
             json.load(r)
@@ -227,6 +229,32 @@ def runtime_checks() -> list[Check]:
     return [Check(OK, "airflow", f"Airflow {airflow.__version__}")]
 
 
+def log_checks() -> list[Check]:
+    """The task log directory: the policy judges a failure from the attempt's own log."""
+    if config.AIRFLOW_LOG_SOURCE != "dir":
+        return []
+    try:
+        from airflow.configuration import conf
+        airflows = pathlib.Path(conf.get("logging", "base_log_folder"))
+    except Exception:                          # noqa: BLE001  no Airflow here
+        airflows = None
+    path = pathlib.Path(config.AIRFLOW_LOG_DIR) if config.AIRFLOW_LOG_DIR else airflows
+    if path is None:
+        return []
+    fix = ("unset REMEDIATOR_AIRFLOW_LOG_DIR to read where Airflow writes, or point it at "
+           "that directory")
+    holds = path.is_dir() and any(path.glob("dag_id=*"))
+    if config.AIRFLOW_LOG_DIR and not path.is_dir():
+        return [Check(FAIL, "task logs", f"{path} is not a directory: nothing is judged", fix)]
+    if config.AIRFLOW_LOG_DIR and not holds and airflows and any(airflows.glob("dag_id=*")):
+        return [Check(FAIL, "task logs", f"{path} holds no task log but {airflows} does: "
+                      f"nothing is judged", fix)]
+    if not holds:
+        return [Check(WARN, "task logs", f"{path} holds no task log yet", "run a task, then "
+                      "run doctor again where the workers run")]
+    return [Check(OK, "task logs", f"read from {path}")]
+
+
 def safety_checks(conn) -> list[Check]:
     """Declared outputs, notification channels, pauses."""
     out = []
@@ -296,7 +324,8 @@ def run(log=print, task: str | None = None, date: str | None = None,
     else:
         checks.append(history_check())
         air, dags = airflow_checks()
-        checks += runtime_checks() + air + policy_checks(dags) + safety_checks(conn)
+        checks += (runtime_checks() + air + policy_checks(dags) + log_checks()
+                   + safety_checks(conn))
     if conn is not None:
         conn.close()
     for c in checks:

@@ -35,6 +35,9 @@ What behaves differently for an existing `act` setup:
 - `remediator doctor` now fails when `REMEDIATOR_POLICY` is `off`, no DAG is covered, the
   installed Airflow has no retry policy, a manual pause is active or queued failures are
   not being judged. A missing API URL fails it only where something needs the API.
+  `doctor` also fails when the set log directory has no task logs although Airflow's does.
+- A failure that is not in the task log is now reported with a warning (the task's retries
+  applied before too, silently).
 - `remediator judge --workflow` uses `REMEDIATOR_SCHEDULER` unless `--scheduler` is given.
 
 `async` judging is unchanged: it replaces Airflow's retries, so a task it does not re-run

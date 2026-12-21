@@ -57,8 +57,22 @@ def test_a_ledger_that_is_down_leaves_the_task_to_airflow_and_says_how_to_fix_it
     assert len(said) == 1 and "task's own retry settings apply" in said[0]
 
 
-def test_a_missing_log_leaves_the_task_to_airflow(recorded, team_log, told, undeclared):
+def test_a_missing_log_leaves_the_task_to_airflow(recorded, team_log, told, undeclared, caplog):
     assert _evaluate_with("act", max_tries=2).action == RetryAction.DEFAULT
+    assert "nothing was judged" in caplog.text
+
+
+def test_doctor_fails_on_a_log_directory_nothing_is_read_from(tmp_path, monkeypatch):
+    conf = pytest.importorskip("airflow.configuration").conf
+    written, empty = tmp_path / "written", tmp_path / "empty"
+    (written / "dag_id=etl").mkdir(parents=True)
+    empty.mkdir()
+    monkeypatch.setattr(conf, "get", lambda section, key, **kw: str(written))
+    monkeypatch.setattr(config, "AIRFLOW_LOG_SOURCE", "dir")
+    for directory, level in ((tmp_path / "gone", "FAIL"), (empty, "FAIL"), (written, "ok"),
+                             ("", "ok")):
+        monkeypatch.setattr(config, "AIRFLOW_LOG_DIR", str(directory))
+        assert [c.level for c in doctor.log_checks()] == [level]
 
 
 def test_a_manual_pause_still_stops_an_undeclared_task(recorded, team_log, told, undeclared,

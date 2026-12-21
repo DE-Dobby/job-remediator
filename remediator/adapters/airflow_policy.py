@@ -176,9 +176,8 @@ class RemediateTask(RetryPolicy):
             return RetryDecision.default()
         _use_airflow_log_dir()
         if not failure_logged(run):
-            log.info("remediator: the failure is not in the task log after %ss; not "
-                     "judged, the task's own retry settings apply", config.POLICY_LOG_WAIT_S)
-            return RetryDecision.default()
+            return left_to_airflow(f"no failure in the task log after "
+                                   f"{config.POLICY_LOG_WAIT_S}s, so nothing was judged")
         job, applies = _spark_job(run)
         if job:
             # The task ran spark-submit: judge it as a Spark job from the same log, with the

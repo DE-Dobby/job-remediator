@@ -372,7 +372,7 @@ for a task marked safe to run again, and otherwise leaves the task's `retries` a
 | you paused it (`remediator pause`) and the rules wanted a re-run | the task fails now |
 | a re-run the rules want, for a task marked safe | retried, with the changed setting if the rule makes one; `retry_delay` as the task sets it, except a commit conflict, which waits the rule's spread delay where that is longer |
 | anything else: not declared, unknown error, an attempt cap or budget reached, a setting that cannot be applied | the task's own retries, unchanged |
-| it cannot be judged: ledger down, log missing, no run id, any error in the policy | the task's own retries, and one warning in the task log with what to fix |
+| it cannot be judged: ledger down, log missing, no run id, any error in the policy | the task's own retries, and one line in the task log with what to check. A missing log costs up to `REMEDIATOR_POLICY_LOG_WAIT_S` (5 s) per failed attempt |
 
 While Airflow still has retries, a failure left to it sends no notification; the alert comes
 when the task has none left. (A budget or mass-failure message is still sent.)

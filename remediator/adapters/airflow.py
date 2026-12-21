@@ -157,8 +157,8 @@ def left_to_airflow(why: str):
            if "not declared re-run safe" in why else
            "" if "no setting or retry" in why else
            " `remediator doctor` checks the setup.")
-    log.warning("remediator: taking no action (%s). The task's own retry settings apply.%s",
-                why, fix)
+    log.warning("remediator: taking no action; the task's own retry settings apply. What it "
+                "found: %s.%s", why, fix)
     return RetryDecision.default()
 
 

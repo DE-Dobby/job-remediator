@@ -49,6 +49,7 @@ is a dry run of Airflow's clear-task endpoint.
 | airflow clear permission | something needs it (the same list) and the account may not clear task instances | the same, when nothing needs it |
 | policy | `REMEDIATOR_POLICY` is `off`, or a word that is not a mode | |
 | policy scope | no DAG the API lists is covered (needs a tag or `REMEDIATOR_POLICY_INCLUDE`) | the DAGs cannot be listed (no API) |
+| task logs | the set log directory does not exist, or is empty while Airflow's has logs | no task log yet |
 | declared outputs | | no job is tagged or declared safe: the remediator adds no attempt and changes no setting |
 | side judge | queued failures have waited over 10 minutes: `judge-pending --loop` is not running | |
 | pause | a pause you set is active | the mass-failure trip is active |
