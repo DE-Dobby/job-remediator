@@ -351,3 +351,20 @@ def test_a_late_run_waits_for_its_own_line_rather_than_read_the_one_before(team_
         assert recover.newest_failure(run, 1, BASH[1])[1]["error_code"] == "non_resource"
     finally:
         late.join()
+
+
+def test_a_late_run_is_not_checked_as_a_new_retry(db, team_log, on, monkeypatch):
+    """Its try's claim was checked when the try started; checked again it looks stale,
+    and REMEDIATOR_STRICT=on would fail the run."""
+    if not hasattr(RetryDecision, "reschedule"):
+        pytest.skip("Airflow 3.4 and later")
+    from remediator.adapters import airflow as adapter
+    checked = []
+    monkeypatch.setattr(adapter, "before_retry", lambda context, **kw: checked.append(1))
+    ti = types.SimpleNamespace(try_number=1, dag_id="etl", task_id="extract",
+                               run_id=RUN_ID, map_index=-1)
+    policy.BeforeRetry()({"ti": ti})
+    assert checked == [1]                          # an ordinary run is checked
+    _fail(team_log, "db_refused")
+    policy.BeforeRetry()({"ti": ti, "task_reschedule_count": 1})
+    assert checked == [1]

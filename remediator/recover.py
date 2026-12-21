@@ -253,10 +253,15 @@ def plan(run, d: core.Decision, context, exception):
         reschedule_timeout=datetime.timedelta(seconds=total + MAX_WAIT_S), reason=reason)
 
 
-def before_run(context) -> None:
-    """pre_execute: a late run does not start once a person paused re-runs."""
+def before_run(context) -> bool:
+    """pre_execute: a late run does not start once a person paused re-runs.
+
+    Returns:
+        True for a late run of a recovery. The check of the claimed re-run (before_retry)
+        was made when its try first started and does not apply to it: by now the claim is
+        that of an earlier try, which the check would refuse as stale."""
     if not window_s() or not context.get("task_reschedule_count"):
-        return
+        return False
     from airflow.sdk.exceptions import AirflowFailException
     ti = context["ti"]
     why = None
@@ -275,7 +280,7 @@ def before_run(context) -> None:
                 got = cur.fetchone()
             conn.commit()
             if not got:
-                return
+                return False
             snap = ledger.govern_snapshot(conn, ti.dag_id, None, config.ENV,
                                           max(config.TRIP_WINDOW_S, 1))
             person = next((p for p in snap["pauses"] if p["source"] != "auto"), None)
@@ -286,8 +291,10 @@ def before_run(context) -> None:
             conn.close()
     except Exception as exc:                   # noqa: BLE001 - the task is marked safe
         log.warning("remediator: could not check for a pause (%s)", type(exc).__name__)
+        return False
     if why:
         raise AirflowFailException(f"remediator: late recovery stopped: {why}")
+    return True
 
 
 # ---------------------------------------------------------------- after a success

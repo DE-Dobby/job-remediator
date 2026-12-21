@@ -78,8 +78,8 @@ class BeforeRetry:
 
     def __call__(self, context):
         from remediator.adapters.airflow import before_retry
-        before_retry(context, task_log=True)
-        recover.before_run(context)
+        if not recover.before_run(context):
+            before_retry(context, task_log=True)
         if self.previous:
             self.previous(context)
 
