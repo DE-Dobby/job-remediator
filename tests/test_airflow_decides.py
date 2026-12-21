@@ -253,8 +253,12 @@ def test_the_tasks_own_delay_is_computed_as_airflow_computes_it(delay, backoff, 
     ti = types.SimpleNamespace(retry_delay_override=None, task=ctx["ti"].task, dag_id="etl",
                                task_id="extract", logical_date=ctx["logical_date"], log=None)
     end = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
-    airflows = TaskInstance._compute_retry_deadline(ti, failed_try_number=try_number,
-                                                    failed_end_date=end) - end
+    if hasattr(TaskInstance, "_compute_retry_deadline"):             # 3.4
+        airflows = TaskInstance._compute_retry_deadline(ti, failed_try_number=try_number,
+                                                        failed_end_date=end) - end
+    else:                                                            # 3.3
+        ti.try_number, ti.end_date = try_number, end
+        airflows = TaskInstance.next_retry_datetime(ti) - end
     assert adapter.own_delay(ctx) == airflows
 
 
