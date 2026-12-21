@@ -37,6 +37,8 @@ requires an independent record of what was sent.
 - **Connect a scheduler.** Try the [Airflow demo](quickstart.md) or the
   [Spark Standalone stack](small-team-setup.md). Configure [Airflow](airflow.md)
   and, for Spark on Kubernetes, [cluster access](kubernetes.md).
+- **Retry only what failed in dbt.** Write [`remediator dbt`](dbt.md) where the
+  task says `dbt`.
 - **Decide whether to retry.** Follow the [decision process](how-it-works.md),
   [write checks](rerun-safety.md), [attempt claims](rerun-guarantee.md)
   and [verified Spark loads](verification.md).

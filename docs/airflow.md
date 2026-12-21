@@ -1,12 +1,13 @@
 # Airflow
 
-Four ways to use the remediator with Airflow:
+Five ways to use the remediator with Airflow:
 
 | Way | What it covers | DAG change |
 |---|---|---|
 | [`RemediatedSparkJob`](#in-the-dag) | SparkApplications: full evidence, overrides, hang handling | yes |
 | [`remediator spark-submit`](#spark-submit-run-by-the-task-itself) | a task that runs `spark-submit` itself (Standalone, `local[N]`, YARN): settings adjusted and kept, as for a SparkApplication | the spark-submit call |
 | [Cluster policy](#cluster-policy-no-dag-changes) | any task, judged as a plain task from its log; `observe` or `act` | no |
+| [`remediator dbt`](dbt.md) | a task that runs `dbt build/run/test/seed/snapshot`: a retry runs only the failed and skipped nodes | the command |
 | [`observe` command](#recording-only) | past failures in task logs; record only | no |
 
 In the DAG, `Remediate` can also judge [outside the task](#judging-outside-the-task), so

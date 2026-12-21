@@ -18,6 +18,14 @@ the cause is transient (Airflow 3.4), and starts again the downstream tasks an e
 failure left `upstream_failed`. Off by default. Run `remediator db-init` (migration 34).
 See [late recovery](docs/late-recovery.md).
 
+### Added: `remediator dbt`, a retried dbt task runs only what failed
+
+Write `remediator dbt build …` where an Airflow task runs `dbt build` (also `run`,
+`test`, `seed`, `snapshot`). The retry runs `dbt retry` on the previous attempt's
+`run_results.json`; the task succeeds only when every node of the selection has succeeded.
+Where the Airflow policy acts, errors in the SQL or data stop the retries. The plugin now
+exports `AIRFLOW_CTX_MAP_INDEX` to task commands. See [dbt](docs/dbt.md).
+
 ### Changed: turning the remediator on no longer makes a task worse off
 
 Run `remediator db-init` (migration 33). Set `REMEDIATOR_STRICT=on` where Airflow runs to
