@@ -62,11 +62,33 @@ def test_new_family_does_not_inherit_volume_profile(field):
         dict(data, workload={}), f)
 
 
-@pytest.mark.parametrize("size", [None, 0, 1, 780, 99999])
+@pytest.mark.parametrize("size", [None, 0, 1, 399])
 def test_unobserved_ranges_preserve_existing_score(size):
     base = model.fit_baseline(model.dataset(rows()))
     f = feature(size, "load")
     assert model.score_baseline(base, f) == model.score_baseline(dict(base, workload={}), f)
+
+
+def test_sizes_between_or_above_verified_ranges_are_not_guessed():
+    base = model.fit_baseline(model.dataset(rows()))
+    plain = dict(base, workload={})
+    for size in (600, 780, 1199):          # between the largest success and smallest failure
+        f = feature(size, "scan")
+        assert model.score_baseline(base, f) == 0.5          # no evidence: the prior
+        assert model.score_baseline(plain, f) > 0.9          # the old cell rate approved it
+        # a stage that was already refused stays refused: the gap only ever lowers a score
+        low = feature(size, "load")
+        assert model.score_baseline(base, low) == model.score_baseline(plain, low) < 0.1
+        plan = model._workload.size_plan(base, f)
+        assert plan["where"] == "gap" and plan["verified_rows"] == 550
+        assert plan["chunks"] == -(-size // 550)
+        assert plan["scaled_mib"] % 256 == 0 and plan["scaled_mib"] >= 4096 * size // 550
+    f = feature(99999, "scan")                               # larger than any failure
+    assert model.score_baseline(plain, f) > 0.9 > 0.1 > model.score_baseline(base, f)
+    assert model._workload.size_plan(base, f)["where"] == "above"
+    assert model._workload.size_plan(base, feature(500, "scan")) is None   # verified
+    assert model._workload.size_plan(base, feature(780, "other")) is None  # unknown stage
+    assert model._workload.size_plan(base, feature(None, "load")) is None
 
 
 @pytest.mark.parametrize("invalid", [-1, True, 1.0, 2**63, "123"])
@@ -125,3 +147,17 @@ def test_cli_passes_pre_retry_count(monkeypatch):
     with pytest.raises(SystemExit):
         cli.main(["judge", "demo", "d1", "1", "--input-rows", "-1"])
     assert seen == [123]
+
+
+def test_a_held_batch_of_unverified_size_tells_the_person_what_is_possible(tmp_path, monkeypatch):
+    model.save(model.train(rows()), tmp_path)
+    monkeypatch.setattr(config, "MODEL_DIR", tmp_path)
+    note = core._size_note(feature(780, "scan"))
+    assert "780 rows falls between the verified sizes" in note
+    assert "verified up to 550 rows" in note and "2 chunk(s) of at most 550" in note
+    assert "partitioned" in note and "untested" in note
+    assert "larger than any size that fit" in core._size_note(feature(5000, "scan"))
+    assert core._size_note(feature(500, "scan")) == ""      # verified: nothing to say
+    assert core._size_note(feature(None, "scan")) == core._size_note(None) == ""
+    monkeypatch.setattr(config, "MODEL_DIR", tmp_path / "missing")
+    assert core._size_note(feature(780, "scan")) == ""      # no model, no note, no error

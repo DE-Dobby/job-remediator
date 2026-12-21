@@ -164,14 +164,20 @@ def score_baseline(base: dict, f: dict) -> float:
     enough outcomes, else of all rows."""
     a, b = base.get("prior") or PRIOR
     band = _workload.match(base, f)
-    if band:
+    if band and not band.get("cap_only"):
         return (band["succeeded"] + a) / (band["outcomes"] + a + b)
+    ordinary = None
     for lv in _levels(f):
         s, n = base["cells"].get(json.dumps(lv), (0, 0))
         if n >= base.get("min_cell", MIN_CELL):
-            return (s + a) / (n + a + b)
-    s, n = base["total"]
-    return (s + a) / (n + a + b)
+            ordinary = (s + a) / (n + a + b)
+            break
+    if ordinary is None:
+        s, n = base["total"]
+        ordinary = (s + a) / (n + a + b)
+    if band:           # outside the verified sizes: this can only lower the score
+        return min(ordinary, (band["succeeded"] + a) / (band["outcomes"] + a + b))
+    return ordinary
 
 
 # ---------------------------------------------------------------- the logistic model
@@ -259,6 +265,13 @@ class Model:
 
     def types(self) -> dict:
         return self.data["types"]
+
+    def size_plan(self, f: dict) -> dict | None:
+        """For a batch size outside the verified ranges: see _workload.size_plan."""
+        try:
+            return _workload.size_plan(self.data["baseline"], f) if self.use != "logistic" else None
+        except (KeyError, TypeError):
+            return None
 
     def score(self, f: dict) -> float | None:
         """Score one candidate's features, or None: the error type had too little data,

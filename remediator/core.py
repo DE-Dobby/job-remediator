@@ -800,6 +800,23 @@ def _stored_decision(run: RunIdentity) -> Decision | None:
         return None
 
 
+def _size_note(features: dict | None) -> str:
+    """A sentence for a person when the held batch is of a size nobody verified."""
+    try:
+        plan = model.load().size_plan(features) if features else None
+    except Exception:                      # noqa: BLE001 - a note never changes a decision
+        return ""
+    if not plan:
+        return ""
+    where = ("falls between the verified sizes" if plan["where"] == "gap"
+             else "is larger than any size that fit")
+    return (f" (input of {plan['input_rows']} rows {where}; the setting was verified up "
+            f"to {plan['verified_rows']} rows. Nothing is guessed. A separately approved "
+            f"partitioned recovery needs {plan['chunks']} chunk(s) of at most "
+            f"{plan['verified_rows']} rows, docs/partitioned.md; if memory grows with rows "
+            f"about {plan['scaled_mib']} MiB would hold it, untested)")
+
+
 def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = False,
           llm_client="env",
           signal: str | None = None, *, input_rows: int | None = None) -> Decision:
@@ -976,6 +993,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
         policy = chosen = suggestion = None
         stored: list[dict] = []
         scores: dict[str, dict] = {}
+        size_features: dict[int, dict] = {}
         policies: dict[str, dict] = {}
         versions: dict[str, tuple[str, str]] = {}
         try:
@@ -1026,7 +1044,7 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                 by_key = {c["candidate_key"]: c for c in cands}
 
                 def model_features(c: dict) -> dict:
-                    return model.features(
+                    f = model.features(
                         run=run, cls=cls, signal_keys=[s[0] for s in signals], candidate=c,
                         precedent=ledger.precedents(conn, ids.job_id, ids.job_run_id,
                                                     cls["error_code"], c, as_of, env=config.ENV,
@@ -1035,6 +1053,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                         rerun_safe=safety, max_tries=config.MAX_TRIES, asis_retries=asis,
                         ladder=candidates.ladder(by_key.get(c["candidate_key"]) or c),
                         env=config.ENV, input_rows=input_rows)
+                    size_features[c["candidate_id"]] = f
+                    return f
                 mpolicy = ledger.active_policy(conn, cls["error_code"], "model")
                 policies["model"] = mpolicy or {}
                 scores["model"] = {}
@@ -1077,6 +1097,8 @@ def judge(run: RunIdentity, log=print, jev_client="env", record_only: bool = Fal
                           f"{sug['suggest_from']}; {sug['suggest_to']} stays kept)")
             if cls.get("note"):
                 reason = f"{reason} ({cls['note']})"
+            if gate.stop and gate.judge == "model" and stored:
+                reason += _size_note(size_features.get(stored[0]["candidate_id"]))
             log(f"escalate: {reason}")
         elif stepdown:
             # No override is written: the kept one is still there and applies again.

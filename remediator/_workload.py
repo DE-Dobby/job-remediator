@@ -74,11 +74,62 @@ def fit(rows, minimum, share):
     return profiles
 
 
-def match(base, features):
-    """An unknown stage or a count in the gap must not inherit a guessed capacity."""
+def place(base, features):
+    """Where this batch size lies against the verified ranges of its family, or None.
+
+    ("inside", band): in a verified range. ("above", failure band): larger than the
+    smallest size that failed in this setting, so it cannot fit where that one did not.
+    ("gap", None): between the largest verified success and the smallest verified
+    failure: nothing was observed there, and no capacity is guessed. A size below the
+    smallest verified success, an unknown stage or a family without a profile is None
+    and keeps the ordinary model.
+    """
     profile = base.get("workload", {}).get(_family(features))
-    if profile and features["cat"]["failure_mode"] in profile["modes"]:
-        for band in profile["bands"]:
-            if band["low"] <= features["num"]["input_rows"] <= band["high"]:
-                return band
+    if not profile or features["cat"]["failure_mode"] not in profile["modes"]:
+        return None
+    size = features["num"]["input_rows"]
+    good, bad = profile["bands"]
+    for band in (good, bad):
+        if band["low"] <= size <= band["high"]:
+            return "inside", band
+    if good["high"] < size < bad["low"]:
+        return "gap", None
+    if size > bad["high"]:
+        return "above", bad
     return None
+
+
+def match(base, features):
+    """The band that decides a score, or None to use the ordinary model.
+
+    Inside a verified range the band's own rate is the score. Outside (a gap between
+    the ranges, or above them) the band can only lower the ordinary score, never raise
+    it: a gap has no outcome of its own, so it counts as no evidence, and a size above a
+    failure cannot fit where the smaller one did not. The caller takes the smaller.
+    """
+    found = place(base, features)
+    if not found:
+        return None
+    where, band = found
+    return {"succeeded": 0, "outcomes": 0, "cap_only": True} if where == "gap" else (
+        {**band, "cap_only": True} if where == "above" else band)
+
+
+def size_plan(base, features):
+    """What to do with a held batch whose size was not verified, or None.
+
+    Returns the largest size verified to succeed in this setting and the chunks of at
+    most that many rows the batch would need, so an operator can approve a separate
+    partitioned recovery (docs/partitioned.md). `scaled_mib` is the memory the same
+    setting would need if memory grew in proportion to rows; it is a hint for a person
+    and nothing here applies it.
+    """
+    found = place(base, features)
+    if not found or found[0] == "inside":
+        return None
+    profile = base["workload"][_family(features)]
+    proven = profile["bands"][0]["high"]
+    size, to_mib = features["num"]["input_rows"], features["num"]["to_mib"]
+    return {"where": found[0], "input_rows": size, "verified_rows": proven,
+            "chunks": -(-size // proven),
+            "scaled_mib": int(-(-size * to_mib // proven // 256) * 256)}
