@@ -352,3 +352,11 @@ def test_probe_accepts_an_independent_calculation_with_fresh_large_values():
     count = stream([(i, i + 500) for i in range(1, 6)], chunk_size=3, max_chunks=2,
                    process=scale, verify=lambda s, r: [x[0] for x in s] == [x[0] for x in r])
     assert count[0] == 5
+
+
+def test_the_documented_example_runs():
+    import pathlib
+    import re
+    text = (pathlib.Path(__file__).resolve().parent.parent / "docs" / "partitioned.md").read_text()
+    [code] = re.findall(r"```python\n(.*?)```", text, re.S)
+    exec(compile(code, "partitioned.md", "exec"), {})
