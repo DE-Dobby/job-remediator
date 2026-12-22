@@ -2,108 +2,77 @@
 
 [![test](https://github.com/DE-Dobby/job-remediator/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DE-Dobby/job-remediator/actions/workflows/test.yml)
 
-**Check a batch before writing it. Decide whether a failed job can run again.**
+**Handles batch failures for data engineers who cannot respond themselves.**
 
-Use the Python library to catch missing rows and recover them from the sender.
-Use the CLI to diagnose a failure from a log. For scheduled retries, the
-Airflow integration checks what the failed attempt may already have written.
+When a scheduled job fails, job-remediator reads the log, finds the cause and
+acts on it. It waits out an outage, re-runs only what failed, restarts the
+downstream tasks that were stopped, and says in the morning what failed, what
+recovered and what needs a person. It runs inside Airflow and keeps its
+decisions in a Postgres ledger.
 
-[Batch recovery](docs/batch.md) · [Airflow quickstart](docs/quickstart.md) ·
-[All guides](docs/README.md) · [Limitations](docs/limitations.md)
+### What Airflow's retries do not do
 
-Pre-release. Install from a checkout with Python 3.10 or later. The examples
-use synthetic data and local services. Production behavior is unverified.
+Measured on Airflow 3.4.1 with `retries=2`, a local Postgres and dbt 1.12.8.
 
-## Try it locally
+- **A database is down for 40 minutes** (`extract >> load >> report`).
+  *Airflow alone:* `extract` failed after about 1 minute, and `load` and
+  `report` were marked `upstream_failed`. *With the tool:* `extract` was kept
+  waiting and succeeded after about 48 minutes, then `load` and `report` ran.
+  Each wrote its 100 rows once. [Late recovery](docs/late-recovery.md)
+- **3 of 50 dbt models fail.** *Airflow alone:* the retry builds all 50 again.
+  *With the tool:* `remediator dbt build` retries only the 3 that failed and
+  the 4 they stopped, and the final tables equal a clean build. [dbt](docs/dbt.md)
+- **The morning after.** *Airflow alone:* you look through the runs to find
+  what failed. *With the tool:* one message, `4 failed, 2 recovered, 2 need you`,
+  with a line for each task: the cause, what the tool did and a link. Its counts
+  matched Airflow's metadata database. [Daily summary](docs/daily-summary.md)
 
-```sh
-git clone https://github.com/DE-Dobby/job-remediator
-cd job-remediator
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install .
-remediator demo
-```
-
-The demo walks through three recorded failures. It explains a configuration
-change, a delayed retry and a blocked write without submitting a job.
-For your own log, use `remediator diagnose /path/to/task.log` or pipe it to
-`remediator diagnose -`. Diagnosis is read-only.
-
-## Check a delivery in Python
-
-A successful transfer can still drop rows. The sender records the complete
-batch **before transport**. The receiver checks the delivery before calling
-its usual writer. This example uses a temporary directory and two orders.
-
-```python
-from tempfile import TemporaryDirectory
-from remediator.batch import Batch, BatchBlocked
-
-orders = [{"id": "a", "amount": 10}, {"id": "b", "amount": 20}]
-
-with TemporaryDirectory() as state:
-    batch = Batch(state, "orders", "2026-01-02", key="id")
-    batch.seal(orders)
-    try:
-        batch.check(orders[1:])  # Order a was lost in transit.
-    except BatchBlocked:
-        print("Delivery incomplete. Hold the write.")
-```
-
-To **recover missing rows**, the sender retains a copy with
-`seal(orders, retain=True)`. The receiver calls
-`repair(delivery, allowed=may_repair, fenced=still_owner)` under an exclusive
-write lock and passes the verified rows to its writer. The application supplies
-both permission checks and owns the final commit.
-
-| What you have | Where to start |
-|---|---|
-| One local directory | [Check, recover and replay](examples/batch.py) with `python -m examples.batch` |
-| Separate sender and receiver storage | [Connect an authenticated request handler](docs/batch.md#separate-storage). Try the loopback demo with `python -m examples.batch_exchange` |
-| Corrections or gaps before the sender closed the batch | [Compare independent records](docs/intake-witness.md) and [recover by date](docs/daily-close.md) |
-| A partial write to several destinations | [Verify and resume each destination](docs/multi-sink.md) |
-| A large, row-independent transformation | [Stage and verify bounded chunks](docs/partitioned.md) before publishing once |
-| A job you want to test under interruption | [Run recovery tests with pytest](docs/recovery-testing.md) |
-
-`Batch` assumes an immutable snapshot per job and date that fits in memory.
-It cannot detect records missing from the original snapshot. Keep recovery
-state persistent and protect retained rows. See the [storage contract](docs/batch.md#input-and-storage-contract).
-
-## Investigate a failed job
+## Set up
 
 ```sh
-remediator diagnose examples/diagnose/ingest.log
-remediator diagnose examples/diagnose/failed.log --compare examples/diagnose/previous.log
+git clone https://github.com/DE-Dobby/job-remediator && cd job-remediator
+python3 -m venv .venv && source .venv/bin/activate
+pip install ".[airflow]"    # Python 3.10 or later; Airflow constraints: docs/install.md
 ```
 
-Compare a failure with a previous run, inspect the evidence and decide what
-to check next. Use `--json` for automation. See [sample logs](examples/diagnose/)
-and [reviewed cases](docs/casebook.md).
+1. Tag each DAG whose tasks are safe to run again:
+   `with DAG("daily_orders", tags=["remediator:rerun-safe"]):`
+   ([what the tag means](docs/rerun-safety.md#marking-a-task-in-the-dag)).
+2. Where Airflow runs, set these, create the ledger and restart Airflow:
 
-## Connect Airflow
+   ```sh
+   export REMEDIATOR_DB_DSN="postgresql://user:password@host:5432/ops"
+   export REMEDIATOR_POLICY=act
+   remediator db-init --create-db
+   ```
 
-Start with the [local Docker Compose walkthrough](docs/quickstart.md) or the
-[Spark Standalone example](docs/small-team-setup.md). The Airflow integration
-uses a PostgreSQL ledger. The Python delivery checks and local log diagnosis
-work independently of Airflow.
+3. Optional. `export REMEDIATOR_RECOVER_FOR=3h` keeps a tagged task alive
+   through a longer outage. Write `remediator dbt build` where a task says
+   `dbt build`. Add [one DAG file](docs/daily-summary.md) for the morning message.
 
-1. [Install the adapter](docs/install.md) and [initialize or upgrade the ledger](docs/upgrade.md).
-2. Enable [observe mode](docs/airflow.md) for selected tasks. Inspect
-   `remediator doctor` and `remediator report --days 7`.
-3. Mark safe tasks in their DAGs or [declare writes](config/job_outputs.yaml), including
-   [external effects](docs/review.md), and review [retry limits](docs/safety-limits.md) before enabling `act`.
+Run `remediator doctor` to check the setup. A task without the tag keeps its
+Airflow retries, except where the log shows that a retry cannot help or may
+repeat a write ([details](docs/airflow.md#when-airflow-decides)). To look
+first, run `remediator demo` (offline) or the
+[Docker walkthrough](docs/quickstart.md).
 
-The policy starts disabled. In acting mode a task keeps its own Airflow
-retries unless there is [evidence against running it again](docs/airflow.md#when-airflow-decides),
-such as a write that may already have happened. For a task you
-[mark safe to run again](docs/rerun-safety.md#marking-a-task-in-the-dag), a rule
-can also delay a retry, retry unchanged or adjust a Spark setting.
-[Attempt claims](docs/rerun-guarantee.md) limit duplicate dispatch.
-`remediator pause` stops retries.
+## Limits
 
-For comparable batches, an [optional input count](docs/classifier.md#measuring-the-input)
-lets the local classifier check how similar retry sizes fared across jobs.
+- Pre-release. The results above come from local services and the
+  LocalExecutor. Production behavior is unverified.
+- Late recovery needs Airflow 3.4. On 3.3 a task is not kept alive past its
+  retries.
+- dbt resume needs dbt Core 1.x. With dbt v2 the command runs as written.
+- The Airflow policy needs a Postgres ledger. `remediator dbt` alone needs none.
+- Celery and Kubernetes executors are not verified.
+- Restarting downstream tasks after a person clears a failed task needs an
+  Airflow API account ([all limits](docs/limitations.md)).
+
+## Also in this repository
+
+A Python check of one delivery before it is written ([batch](docs/batch.md)),
+`remediator diagnose` for reading a log ([casebook](docs/casebook.md)), and
+verification of job output before a retry ([verification](docs/verification.md)).
 
 [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)
